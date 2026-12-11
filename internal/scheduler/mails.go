@@ -2,7 +2,6 @@ package scheduler
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -56,85 +55,6 @@ func (s *Scheduler) digests(ctx context.Context) {
 			s.Log.Warn("邮件简报没能发出", "user", u.ID, "err", err)
 		}
 	}
-}
-
-func signedPct(cur, prev int) string {
-	if prev <= 0 {
-		return ""
-	}
-	p := float64(cur-prev) / float64(prev) * 100
-	return fmt.Sprintf("（比前一天 %+.0f%%）", p)
-}
-
-// digest 拼出一封简报。ok 为 false 表示没什么可说的。
-func (s *Scheduler) digest(ctx context.Context, u store.User, now time.Time) (msg mail.Msg, ok bool) {
-	sites, err := s.Store.Sites(ctx)
-	if err != nil {
-		return msg, false
-	}
-	plan := s.Store.PlanOf(ctx, u.ID)
-	var b strings.Builder
-	yday := now.AddDate(0, 0, -1)
-	fmt.Fprintf(&b, "这是你的网站昨天（%d 月 %d 日）的情况。\n\n", yday.Month(), yday.Day())
-	for _, site := range sites {
-		if site.Demo || plan.Paused(site) {
-			continue
-		}
-		sy := time.Now().In(site.Location()).AddDate(0, 0, -1)
-		t, prev := s.Store.Totals(ctx, site.ID, sy), s.Store.Totals(ctx, site.ID, sy.AddDate(0, 0, -1))
-		if !t.HasGA && !t.HasGSC {
-			continue
-		}
-		ok = true
-		fmt.Fprintf(&b, "▸ %s\n", site.Name)
-		if t.HasGA {
-			fmt.Fprintf(&b, "  访客 %d%s · 会话 %d · 浏览 %d\n", t.Users, signedPct(t.Users, prev.Users), t.Sessions, t.Views)
-		}
-		if t.HasGSC {
-			fmt.Fprintf(&b, "  搜索点击 %d · 曝光 %d（%d 月 %d 日，Search Console 有两三天延迟）\n", t.Clicks, t.Impressions, t.GSCDay.Month(), t.GSCDay.Day())
-		}
-		if sigs, err := s.Store.OpenSignals(ctx, site.ID, 2); err == nil {
-			for i, sg := range sigs {
-				if i == 3 {
-					fmt.Fprintf(&b, "  ……还有 %d 条需要关注\n", len(sigs)-3)
-					break
-				}
-				fmt.Fprintf(&b, "  需要关注：%s\n", sg.Title)
-			}
-		}
-		b.WriteString("\n")
-	}
-	if !ok {
-		return msg, false
-	}
-	base := s.siteURL(ctx)
-	if reps, err := s.Store.Reports(ctx, -1, "", 10); err == nil {
-		for _, r := range reps {
-			if r.Status != "done" || r.FinishedAt == nil || time.Since(*r.FinishedAt) > 24*time.Hour {
-				continue
-			}
-			var c struct {
-				Title string `json:"title"`
-			}
-			_ = json.Unmarshal(r.Content, &c)
-			name := map[string]string{"weekly": "周报", "monthly": "月报"}[r.Kind]
-			if name == "" {
-				name = "报告"
-			}
-			fmt.Fprintf(&b, "新%s：%s\n", name, strings.TrimSpace(c.Title))
-			if base != "" {
-				fmt.Fprintf(&b, "%s/reports/%d\n", base, r.ID)
-			}
-			b.WriteString("\n")
-		}
-	}
-	b.WriteString("不想再收到这封邮件：在 Pingoo 的「设置 → 报告」里关掉“每日邮件简报”。")
-	title := fmt.Sprintf("每日简报 · %d 月 %d 日", yday.Month(), yday.Day())
-	msg = mail.Msg{Kind: "digest", To: u.Email, UserID: u.ID, Subject: "Pingoo " + title, Title: title, Body: b.String()}
-	if base != "" {
-		msg.Action, msg.ActionURL = "打开 Pingoo 看详情", base+"/overview"
-	}
-	return msg, true
 }
 
 // planReminders 在付费套餐到期前 3 天提醒一次、到期后提醒一次（说清楚 7 天宽限期之后会怎样）。

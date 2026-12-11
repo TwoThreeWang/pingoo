@@ -55,13 +55,13 @@ func TestDigestAndReminders(t *testing.T) {
 		uctx := store.WithUser(ctx, uid)
 		_ = st.SetSetting(uctx, store.KeyReportTZ, tz)
 		id, _ := st.CreateSite(uctx, store.Site{Name: fmt.Sprint("网站", uid), Timezone: "UTC"})
-		for d, users := range map[int]int{1: 120, 2: 100} {
+		for d, users := range map[int]int{1: 120, 8: 100} {
 			if _, err := pool.Exec(ctx, `INSERT INTO ga_daily(site_id,date,active_users,new_users,returning_users,sessions,engaged_sessions,page_views,engagement_seconds)
-				VALUES($1,current_date - $2::int,$3,0,0,150,100,300,0)`, id, d, users); err != nil {
+				VALUES($1,(now() AT TIME ZONE 'UTC')::date - $2::int,$3,0,0,150,100,300,0)`, id, d, users); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if _, err := pool.Exec(ctx, `INSERT INTO signals(site_id,kind,severity,title,event_date,dedupe_key) VALUES($1,'traffic_drop','warn','流量下滑了',current_date - 1,$2)`, id, fmt.Sprint("s", id)); err != nil {
+		if _, err := pool.Exec(ctx, `INSERT INTO signals(site_id,kind,severity,title,event_date,dedupe_key) VALUES($1,'traffic_drop','warn','流量下滑了',(now() AT TIME ZONE 'UTC')::date - 1,$2)`, id, fmt.Sprint("s", id)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -71,8 +71,8 @@ func TestDigestAndReminders(t *testing.T) {
 	s.mails(ctx)
 	s.mails(ctx)
 	n, m := byKind("digest", "paid@example.com")
-	if n != 1 || !strings.Contains(m.Body, "访客 120（比前一天 +20%）") || !strings.Contains(m.Body, "需要关注：流量下滑了") {
-		t.Fatalf("付费用户应该收到一封简报: n=%d\n%s", n, m.Body)
+	if n != 1 || !strings.Contains(m.Text(), "访客 120（比上周 +20）") || !strings.Contains(m.Text(), "流量下滑了") {
+		t.Fatalf("付费用户应该收到一封简报: n=%d\n%s", n, m.Text())
 	}
 	if n, _ := byKind("digest", "free@example.com"); n != 0 {
 		t.Error("免费用户不发简报")
@@ -88,5 +88,69 @@ func TestDigestAndReminders(t *testing.T) {
 	s.mails(ctx)
 	if n, _ := byKind("digest", "paid@example.com"); n != 1 {
 		t.Error("关掉简报后不应该再发")
+	}
+}
+
+// 用固定统计日检查跨时区、搜索延迟、缺失基准和页面贡献，验证两种邮件格式。
+func TestDigestEvidence(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := context.Background()
+	st := store.New(pool, secret.New("0123456789abcdef0123456789abcdef"))
+	uid := testdb.User(t, pool, "owner@example.com")
+	ctx = store.WithUser(ctx, uid)
+	if err := st.SetPlan(ctx, uid, store.PlanPro, 30); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSetting(ctx, store.KeySiteURL, "https://pingoo.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	newSite := func(name, tz string) int64 {
+		t.Helper()
+		id, err := st.CreateSite(ctx, store.Site{Name: name, Timezone: tz, ExcludePaths: []string{"/hidden"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	site := newSite("电影 <站>", "Asia/Shanghai")
+	search := newSite("搜索站", "Asia/Shanghai")
+	newSite("西岸站", "America/Los_Angeles")
+	unchanged := newSite("新站", "Asia/Shanghai")
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO ga_daily(site_id,date,active_users,page_views) VALUES
+		($1,'2026-11-07',160,200),($1,'2026-11-14',110,300),($2,'2026-11-14',0,0)`, site, unchanged)
+	exec(`INSERT INTO ga_daily_pages(site_id,date,path,page_views) VALUES
+		($1,'2026-11-07','/a&b',10),($1,'2026-11-14','/a&b',70),
+		($1,'2026-11-07','/',20),($1,'2026-11-14','/',35),
+		($1,'2026-11-07','/hidden/file',10),($1,'2026-11-14','/hidden/file',120),
+		($1,'2026-11-14','/missing-before',130)`, site)
+	exec(`INSERT INTO gsc_daily(site_id,date,clicks,impressions) VALUES
+		($1,'2026-11-12',20,200),($1,'2026-11-05',60,600),($1,'2026-11-07',100,2000),
+		($2,'2026-11-14',0,5)`, search, unchanged)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	s := Scheduler{Store: st, Log: log}
+	now := time.Date(2026, 11, 15, 8, 0, 0, 0, time.FixedZone("SGT", 8*60*60))
+	msg, ok := s.digest(ctx, store.User{ID: uid}, now)
+	if !ok {
+		t.Fatal("未生成简报")
+	}
+	text, html := msg.Text(), msg.HTML()
+	for _, want := range []string{"增加 100 次", "75%", "/a&b", "点击从 60 变为 20", "曝光从 600 变为 200", "10.00% → 10.00%", "20（11月12日）", "西岸站（11月13日） · 访客 —（比上周 —）", "新站 · 访客 0（比上周 —）· 浏览量 0 · 搜索点击 0", "4 个网站中，2 个有当天的访客与浏览量，1 个有当天的 Google 搜索数据"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("缺少 %q: %s", want, text)
+		}
+	}
+	for _, bad := range []string{"/hidden", "/missing-before", "NaN", "Inf"} {
+		if strings.Contains(text, bad) {
+			t.Errorf("简报出现 %q", bad)
+		}
+	}
+	if !strings.Contains(msg.Subject, "75%") || !strings.Contains(html, "<table") || !strings.Contains(html, "电影 &lt;站&gt;") || !strings.Contains(html, "path=%2Fa%26b") || !strings.Contains(html, "range=2026-11-12_2026-11-12#search") {
+		t.Errorf("主题或 HTML 不对：%s\n%s", msg.Subject, html)
 	}
 }

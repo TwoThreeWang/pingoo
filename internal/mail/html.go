@@ -12,10 +12,10 @@ import (
 // 链接的颜色是网站的主题色（base.css 里的 --accent）。
 const siteName = "Pingoo"
 
-var tpl = template.Must(template.New("mail").Parse(`<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>{{.Title}} - {{.SiteName}}</title></head>` +
+var tpl = template.Must(template.New("mail").Parse(digestTemplate + `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>{{.Title}} - {{.SiteName}}</title></head>` +
 	`<body style="font-family: sans-serif; line-height: 1.6; color: #333;"><div style="max-width: 600px; margin: 0 auto; padding: 20px;">` +
 	`<h2 style="margin-top: 0; margin-bottom: 16px;">{{.Title}}</h2>` +
-	`<div>{{.Content}}</div>` +
+	`<div>{{if .Digest}}{{template "digest" .Digest}}{{else}}{{.Content}}{{end}}</div>` +
 	`{{if .ActionURL}}<p><a href="{{.ActionURL}}" style="` + linkStyle + `">{{.ActionText}}</a></p>{{end}}` +
 	`<p style="font-size: 12px; color: #999; margin-top: 24px;">{{.Footer}}</p>` +
 	`</div></body></html>`))
@@ -41,6 +41,9 @@ func (m Msg) footer() string {
 // Text 是邮件的纯文本版：正文、操作链接、落款。不显示 HTML 的客户端看到的是它，本地试运行时写进日志的也是它。
 func (m Msg) Text() string {
 	s := strings.TrimSpace(m.Body)
+	if m.Digest != nil {
+		s = m.Digest.text()
+	}
 	if m.ActionURL != "" {
 		s += "\n\n" + m.Action + "：" + m.ActionURL
 	}
@@ -54,7 +57,7 @@ func (m Msg) HTML() string {
 		action = m.title()
 	}
 	var b strings.Builder
-	_ = tpl.Execute(&b, map[string]any{"Title": m.title(), "SiteName": siteName, "Content": template.HTML(content(m.Body)),
+	_ = tpl.Execute(&b, map[string]any{"Title": m.title(), "SiteName": siteName, "Digest": m.Digest, "Content": template.HTML(content(m.Body)),
 		"ActionURL": m.ActionURL, "ActionText": action, "Footer": m.footer()})
 	return b.String()
 }

@@ -79,21 +79,6 @@ var aiRe = regexp.MustCompile(AIRegex)
 
 func IsAISource(source string) bool { return aiRe.MatchString(strings.ToLower(source)) }
 
-// excludePatterns 把排除路径转成 LIKE 模式。
-func excludePatterns(site store.Site) []string {
-	// GA 记不到落地页时写“(not set)”，超出表格上限时合并成“(other)”：都不是真实页面，不参与内容排行
-	out := []string{"(not set)", "(other)"}
-	for _, p := range site.ExcludePaths {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
-		}
-		p = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(p)
-		out = append(out, p+"%")
-	}
-	return out
-}
-
 // ========== 汇总数字 ==========
 
 type Totals struct {

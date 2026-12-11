@@ -276,6 +276,21 @@ func (x Site) Location() *time.Location {
 	return time.UTC
 }
 
+// ExcludedPathPatterns 把排除路径转成内容排行和邮件共用的 LIKE 模式。
+func (site Site) ExcludedPathPatterns() []string {
+	// GA 记不到落地页时写“(not set)”，超出表格上限时合并成“(other)”：都不是真实页面，不参与内容排行
+	out := []string{"(not set)", "(other)"}
+	for _, p := range site.ExcludePaths {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		p = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(p)
+		out = append(out, p+"%")
+	}
+	return out
+}
+
 const siteCols = `id,user_id,name,domain,ga_property,gsc_site,timezone,description,exclude_paths,demo,sort_order,created_at,signal_level,currency,
 	(SELECT count(*) FROM sites o WHERE o.user_id = sites.user_id AND (o.sort_order, o.id) < (sites.sort_order, sites.id))::int`
 

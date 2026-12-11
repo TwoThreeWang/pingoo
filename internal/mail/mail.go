@@ -52,10 +52,11 @@ type Msg struct {
 	ReplyTo string // 用户反馈：管理员直接点“回复”就能回给用户
 	Subject string
 	// 下面四项填进所有邮件共用的模版（见 html.go）：大标题、正文、正文下面的一个文字链接。
-	Title     string // 正文里的大标题，短一些（“重新设置密码”）；不写就用 Subject
-	Body      string // 正文，纯文本：空行分段。不用写称呼和落款，落款由模版统一加
-	Action    string // 链接上的文字（“重新设置密码”）
-	ActionURL string // 链接地址；没有要用户去做的事就不写
+	Title     string  // 正文里的大标题，短一些（“重新设置密码”）；不写就用 Subject
+	Body      string  // 正文，纯文本：空行分段。不用写称呼和落款，落款由模版统一加
+	Action    string  // 链接上的文字（“重新设置密码”）
+	Digest    *Digest // 每日早报的表格和明细，与纯文本共用同一组值
+	ActionURL string  // 链接地址；没有要用户去做的事就不写
 	IP        string
 	UserID    int64
 }

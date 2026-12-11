@@ -39,12 +39,23 @@ func (s *Store) UpsertSignal(ctx context.Context, x Signal, dedupe string) error
 
 // OpenSignals 返回最近 days 天内未忽略的信号；siteID 为 0 表示全部网站。站长在设置里关掉的类型不返回。
 func (s *Store) OpenSignals(ctx context.Context, siteID int64, days int) ([]Signal, error) {
+	return s.OpenSignalsAt(ctx, siteID, days, time.Time{})
+}
+
+// OpenSignalsAt 供早报按统计日期取提醒。零值保留概览使用数据库当天日期的行为。
+func (s *Store) OpenSignalsAt(ctx context.Context, siteID int64, days int, end time.Time) ([]Signal, error) {
+	var cutoff *string
+	if !end.IsZero() {
+		date := end.Format(time.DateOnly)
+		cutoff = &date
+	}
 	rows, err := s.Pool.Query(ctx, `SELECT g.id,g.site_id,st.name,g.kind,g.severity,g.title,g.evidence,g.event_date,g.created_at
 		FROM signals g JOIN sites st ON st.id=g.site_id
-		WHERE g.dismissed_at IS NULL AND g.event_date >= current_date - $2::int AND ($1=0 OR g.site_id=$1)
+		WHERE g.dismissed_at IS NULL AND g.event_date >= coalesce($5::date,current_date) - $2::int
+		  AND ($5::date IS NULL OR g.event_date <= $5) AND ($1=0 OR g.site_id=$1)
 		  AND NOT (g.kind = ANY($3::text[])) AND st.user_id=$4
 		ORDER BY CASE g.severity WHEN 'critical' THEN 0 WHEN 'warn' THEN 1 WHEN 'chance' THEN 2 WHEN 'good' THEN 3 ELSE 4 END, g.event_date DESC, g.id DESC`,
-		siteID, days, s.MutedSignals(ctx), UserID(ctx))
+		siteID, days, s.MutedSignals(ctx), UserID(ctx), cutoff)
 	if err != nil {
 		return nil, err
 	}

@@ -18,6 +18,11 @@ type releaseGroup struct {
 }
 
 var changelog = []release{
+	{Version: "2.3.0", Date: "2026-12-11", Summary: "每日早报先告诉你哪家网站变了，再列各站数据。",
+		Groups: []releaseGroup{{"改进", []string{
+			"早报与上周同一天对比，列出影响浏览量的页面，以及 Google 搜索点击、曝光和点击率的变化。",
+			"各站数据放到同一张表里，搜索数据晚到时单独标日期，缺失和零分开显示。",
+		}}}},
 	{Version: "2.2.0", Date: "2026-11-15", Summary: "时间显示统一按你的时区，核心指标多了浏览量。",
 		Groups: []releaseGroup{
 			{"新增", []string{

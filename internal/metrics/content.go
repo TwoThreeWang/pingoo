@@ -42,7 +42,7 @@ func (m *Svc) pageAgg(ctx context.Context, site store.Site, r period.Range, minV
 		GROUP BY path
 		HAVING greatest(coalesce(sum(page_views) FILTER (WHERE date BETWEEN $2 AND $3),0),
 		                coalesce(sum(page_views) FILTER (WHERE date BETWEEN $4 AND $5),0)) >= $7`,
-		site.ID, r.Start, r.End, r.PrevStart, r.PrevEnd, excludePatterns(site), minViews)
+		site.ID, r.Start, r.End, r.PrevStart, r.PrevEnd, site.ExcludedPathPatterns(), minViews)
 	if err != nil {
 		return nil, err
 	}
@@ -300,7 +300,7 @@ func (m *Svc) evergreen(ctx context.Context, site store.Site) ([]PageRow, error)
 		  GROUP BY path, wk)
 		SELECT path, '', count(*) FILTER (WHERE v >= 10), sum(v), sum(e)
 		FROM w GROUP BY path HAVING count(*) FILTER (WHERE v >= 10) >= 11
-		ORDER BY sum(v) DESC LIMIT 10`, site.ID, start, end, excludePatterns(site))
+		ORDER BY sum(v) DESC LIMIT 10`, site.ID, start, end, site.ExcludedPathPatterns())
 	if err != nil {
 		return nil, err
 	}
@@ -342,7 +342,7 @@ func (m *Svc) fresh(ctx context.Context, site store.Site, r period.Range) ([]Pag
 		  ORDER BY v DESC LIMIT 10)
 		SELECT f.path, coalesce((SELECT title FROM ga_daily_pages t WHERE t.site_id=$1 AND t.path=f.path AND t.date BETWEEN $2 AND $3
 		         ORDER BY t.page_views DESC LIMIT 1),''), f.first, f.v, f.e
-		FROM f ORDER BY f.v DESC`, site.ID, r.Start, r.End, excludePatterns(site))
+		FROM f ORDER BY f.v DESC`, site.ID, r.Start, r.End, site.ExcludedPathPatterns())
 	if err != nil {
 		return nil, err
 	}
@@ -378,7 +378,7 @@ func (m *Svc) landing(ctx context.Context, site store.Site, r period.Range, only
 		FROM l LEFT JOIN LATERAL (
 		  SELECT (array_agg(title ORDER BY page_views DESC))[1] AS title, sum(engagement_seconds)/nullif(sum(page_views),0) AS dwell
 		  FROM ga_daily_pages WHERE site_id=$1 AND path=l.path AND date BETWEEN $2 AND $3) p ON true
-		ORDER BY l.s DESC`, site.ID, r.Start, r.End, excludePatterns(site))
+		ORDER BY l.s DESC`, site.ID, r.Start, r.End, site.ExcludedPathPatterns())
 	if err != nil {
 		return nil, err
 	}
