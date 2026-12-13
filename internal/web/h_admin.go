@@ -351,9 +351,9 @@ func (s *Server) adminModelTest(w http.ResponseWriter, r *http.Request) {
 	}
 	res = append(res, testResult{"ok", fmt.Sprintf("连接成功，响应 %.1f 秒", time.Since(start).Seconds()), who})
 	if len(resp.Message.ToolCalls) > 0 {
-		res = append(res, testResult{"ok", "支持工具调用", "可以用于洞察、诊断、问答和报告"})
+		res = append(res, testResult{"ok", "支持工具调用", "可以在诊断和问答时按需补查数据"})
 	} else {
-		res = append(res, testResult{"error", "不支持工具调用", "这个模型没有调用工具。洞察、诊断、问答和报告都需要工具调用，请换一个支持 function calling 的模型"})
+		res = append(res, testResult{"error", "不支持工具调用", "这个模型没有调用工具。诊断和问答补查数据需要支持 function calling 的模型"})
 	}
 	resp2, err := c.Chat(ctx, llm.Request{Messages: []llm.Message{{Role: "user", Content: "用一句中文回答：1+1 等于几？"}}})
 	if err == nil {

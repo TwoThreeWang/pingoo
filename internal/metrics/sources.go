@@ -33,6 +33,15 @@ var channelNames = map[string]string{
 	"AI": "AI 助手",
 }
 
+func ChannelKey(label string) (string, bool) {
+	for key, name := range channelNames {
+		if label == name || label == key {
+			return key, true
+		}
+	}
+	return "", false
+}
+
 func ChannelName(c string) string {
 	if v, ok := channelNames[c]; ok {
 		return v

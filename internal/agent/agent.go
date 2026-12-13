@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime/debug"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -147,12 +149,7 @@ func (a *Agent) begin(ctx context.Context, kind string) (*llm.Client, *bill, err
 }
 
 // settle 按任务的结果结算：成功照常扣，失败全额退回。ok 表示拿到了能用的结果（例如回答解析成功）。
-// 例外是被服务商内容审核拦截的任务：没有结果，但查数据用掉的 token 已经实实在在花出去了，照常计费，并在明细里注明原因。
 func (b *bill) settle(u llm.Usage, err error, ok bool) {
-	if errors.Is(err, llm.ErrContentFilter) {
-		b.close(u, false, "被服务商的内容审核拦截，没有结果；已经用掉的 token 照常计费")
-		return
-	}
 	b.finish(u, err != nil || !ok)
 }
 
@@ -182,78 +179,23 @@ func (b *bill) close(u llm.Usage, failed bool, note string) {
 // 只用来挡住偶尔失控的输出：出现过一份洞察“想”了 6 万多 token 的情况。
 const maxOutput = 16000
 
-// newRunner 默认最多 11 轮：前 9 轮可以查数据，第 10 轮要求收尾（工具还带着，保住提示缓存），
-// 模型不听的话第 11 轮不给工具。
-func (a *Agent) newRunner(c *llm.Client, b *bill, onTool func(name, trace string, done bool)) *llm.Agent {
-	return &llm.Agent{Client: c, Tools: toolDefs(), Handlers: a.handlers(), MaxSteps: 11, MaxOutput: maxOutput, OnTool: onTool, Budget: b.near}
+func (e *toolEnv) runner(c *llm.Client, b *bill, onTool func(string, string, bool)) *llm.Agent {
+	defs := toolDefs()
+	hasGA := slices.ContainsFunc(e.sites, func(s store.Site) bool { return !s.Demo && s.GAProperty != "" })
+	hasGSC := slices.ContainsFunc(e.sites, func(s store.Site) bool { return !s.Demo && s.GSCSite != "" })
+	hs := e.handlers()
+	defs = slices.DeleteFunc(defs, func(t llm.Tool) bool {
+		n := t.Function.Name
+		if n == "ga_report" && !hasGA || n == "gsc_query" && !hasGSC {
+			delete(hs, n)
+			return true
+		}
+		return false
+	})
+	return &llm.Agent{Client: c, Tools: defs, Handlers: hs, MaxSteps: 6, MaxCalls: 5, MaxOutput: maxOutput, OnTool: onTool, Budget: b.near}
 }
 
-// insightTools 是生成洞察时给 AI 的工具：去掉 site_overview / list_signals，
-// 这些内容已经直接写在提示里了，再调一次只会让后面每一轮都多发一遍。
-func insightTools() []llm.Tool {
-	var out []llm.Tool
-	for _, t := range toolDefs() {
-		switch t.Function.Name {
-		case "site_overview", "list_signals":
-			continue
-		}
-		out = append(out, t)
-	}
-	return out
-}
-
-// systemPrompt 是所有任务共用的规则。
-func (a *Agent) systemPrompt(ctx context.Context, extra string) string {
-	sites, _ := a.Store.Sites(ctx)
-	var sb strings.Builder
-	now := time.Now() // “今天”按后台设置的默认时区算，和全站每日上限、界面展示保持一致
-	if loc, err := time.LoadLocation(a.Store.DefaultTZ(ctx)); err == nil {
-		now = now.In(loc)
-	}
-	// 不变的部分（身份、规则）放最前面，日期、网站列表这些会变的放后面：服务商按“开头相同的部分”命中提示缓存，
-	// 开头一样的话，不同任务、不同用户的第一次调用也能命中，缓存部分的价格一般只有原价的 1/4～1/10。
-	sb.WriteString(`你是 Pingoo 的数据分析助手，帮一位独立开发者看懂他的网站数据。
-
-规则：
-1. 只用中文回答，说人话：用“访客”“认真阅读比例”“搜索点击”这样的词，不要用 GA 的英文术语；必须用术语时加一句解释。
-2. 所有数字都必须来自已经给出的数据或工具返回的数据，不能编造。引用数字时带上对比（比上期多/少多少）。
-   数字写成人能直接读的样子：比例写“41.7%”，不要写“0.417”；大数字写“12,400”。变化幅度直接引用给出的结果，不要自己换算；
-   “腰斩”“翻倍”“暴跌”这类词只在真的减半、翻倍、跌一半以上时用，比例的变化说“下降了 12.6 个百分点”。
-3. 区分“事实”和“推测”。推测原因时要说明依据，并标明是推测。
-4. 你只能看到这位站长自己网站的 GA 和 Search Console 数据，看不到竞争对手和其他网站。被问到这类问题时如实说明，再从已有数据里找线索。
-5. 查数据要省：已经给出或查过的直接用，不重复查；先想清楚要验证什么，把互不依赖的查询放在同一轮里一起发（一次调用多个工具）。
-   优先用本地数据的工具（又快又省配额），不够时再用 ga_report / gsc_query。
-   想知道“变化从哪天开始、出在哪个渠道 / 来源 / 页面”，用 daily_breakdown 一次查出每天的数，不要把日期切成几段反复查。
-   工具是你自己用的：写给站长看的内容里不要出现工具的名字，要他自己去看的话说“在来源页看每天的变化”这样的人话。
-6. 搜索数据（Search Console）通常有 2~3 天延迟。
-7. 建议要具体、可执行，说清楚做什么、为什么、怎么判断有没有效果。
-8. 网站有广告收益（AdSense 等）的数据时，收入的变化要拆成两部分讲：流量（浏览量）的变化，和每千次浏览收入（RPM）的变化。RPM 变了、流量没变，问题多半在广告本身（单价、广告位、加载），不在内容。
-`)
-	fmt.Fprintf(&sb, "\n今天是 %s（%s）。\n\n站长的网站：\n", now.Format("2006-01-02"), []string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}[now.Weekday()])
-	// 写明每个网站的 id、数据截至哪天、有没有 Search Console：AI 不用再花一次调用去“列出网站”，也不会去查没连的 Search Console
-	for _, s := range sites {
-		fmt.Fprintf(&sb, "- id=%d %s（%s）", s.ID, s.Name, s.Domain)
-		if s.Demo {
-			sb.WriteString("（演示数据）")
-		}
-		if t := a.M.GALatest(ctx, s.ID); !t.IsZero() {
-			fmt.Fprintf(&sb, "；GA 数据截至 %s", period.D(t))
-		}
-		if s.GSCSite == "" && !s.Demo {
-			sb.WriteString("；没有连接 Search Console（不要查它的搜索数据）")
-		} else if t := a.M.GSCLatest(ctx, s.ID); !t.IsZero() {
-			fmt.Fprintf(&sb, "；Search Console 数据截至 %s", period.D(t))
-		}
-		if s.Description != "" {
-			fmt.Fprintf(&sb, "。站长写的背景：%s", s.Description)
-		}
-		sb.WriteString("\n")
-	}
-	if extra != "" {
-		sb.WriteString("\n" + extra)
-	}
-	return sb.String()
-}
+const systemPrompt = `你帮站长解读网站统计，用中文回答。只引用本次的日期、数据和对象，原样保留 [[S1]] 等编号；工具的 site_id 是 S 后的数字。先说影响最大的变化和证据，再给能验证的下一步。比较需注明对比期；缺失不能算零，近似人数不能当作去重总人数。相关性不能证明原因，有推测要标明；没有异常或证据时可以少写或不给建议。只查询回答所缺的维度；过滤值用同维度的对象编号，渠道和设备也可直接用已显示的名称。`
 
 // finishCtx 专门用来把任务结果写回数据库。任务自己的 ctx 这时可能已经超时或被取消，
 // 再用它写会立刻失败，记录就一直停在“进行中”（问答会因此拒绝后面所有的新问题）。
@@ -271,25 +213,75 @@ func (a *Agent) recovered(task string, v any) bool {
 	return true
 }
 
-// parseOrRepair 把模型的最终回答解析成 T。解析不出来、或者缺了关键字段（valid 返回 false）时，
-// 把这份回答连同格式要求再发给模型一次，只让它整理格式。模型偶尔会在 JSON 外面加解释、漏括号，
-// 或者干脆用文字回答；这时数据已经查完了，多花一次不带工具的小调用，
-// 比直接报“格式不对”、让站长点“重新生成”再从头查一遍数据划算得多。
-// 整理用掉的 token 会加进 res.Usage。
-func parseOrRepair[T any](ctx context.Context, c *llm.Client, res *llm.RunResult, format string, valid func(T) bool) (T, bool) {
+// A brief needs one model call. Evidence fields are references: the user sees
+// the measured line from the application, never a model's transcription.
+type factLines []string
+
+func (f factLines) text() string { return strings.Join(f, "\n") }
+func (f factLines) lookup(ref string) string {
+	n, err := strconv.Atoi(strings.TrimPrefix(strings.TrimSpace(ref), "E"))
+	if err != nil || n < 1 || n > len(f) {
+		return ""
+	}
+	return f[n-1]
+}
+
+func brief[T any](ctx context.Context, c *llm.Client, b *bill, factGroups []string, task string, valid func(T) bool) (T, factLines, llm.Usage, bool, error) {
+	var out T
+	var lines factLines
+	var req strings.Builder
+	for _, group := range factGroups {
+		for _, line := range strings.Split(group, "\n") {
+			if line != "" {
+				lines = append(lines, line)
+				fmt.Fprintf(&req, "E%d %s\n", len(lines), line)
+			}
+		}
+	}
+	if len(lines) == 0 {
+		b.finish(llm.Usage{}, true)
+		return out, factLines{"没有可分析的网站"}, llm.Usage{}, false, nil
+	}
+	facts := req.String()
+	resp, err := c.Chat(ctx, llm.Request{Messages: []llm.Message{{Role: "system", Content: systemPrompt}, {Role: "user", Content: facts + task}}, MaxTokens: maxOutput, Temperature: 0.3})
+	res := llm.RunResult{}
+	ok := false
+	if resp != nil {
+		res.Content, res.Usage = resp.Message.Content, resp.Usage
+		if resp.FinishReason == "content_filter" {
+			err = llm.ErrContentFilter
+		}
+	}
+	if err == nil {
+		out, ok = parseOrRepair(ctx, c, &res, task, facts, valid)
+	}
+	b.settle(res.Usage, err, ok)
+	if errors.Is(err, llm.ErrContentFilter) {
+		err = nil
+	}
+	return out, lines, res.Usage, ok, err
+}
+
+// Malformed output gets one retry using the allowlisted evidence and schema.
+func parseOrRepair[T any](ctx context.Context, c *llm.Client, res *llm.RunResult, format, facts string, valid func(T) bool) (T, bool) {
 	var out T
 	if llm.ExtractJSON(res.Content, &out) == nil && valid(out) {
 		return out, true
 	}
 	var zero T
+	if len(res.ToolResults) > 0 {
+		facts += "\n补充查询：\n" + strings.Join(res.ToolResults, "\n")
+	}
 	resp, err := c.Chat(ctx, llm.Request{Thinking: c.Light, MaxTokens: maxOutput, Messages: []llm.Message{
-		{Role: "system", Content: "你负责把一段分析结论整理成指定的 JSON 格式。只做格式整理：不要增加、删除或改动任何数字和结论。只输出 JSON，不要输出别的文字。"},
-		{Role: "user", Content: "格式要求：\n" + format + "\n\n需要整理的回答：\n" + res.Content},
+		{Role: "system", Content: "把给定的统计证据整理成指定的 JSON 格式。只能引用这些证据及编号，区分事实和推测。只输出 JSON。"},
+		{Role: "user", Content: "格式要求：\n" + format + "\n\n已核实的证据：\n" + facts},
 	}})
-	if err != nil {
+	if resp != nil {
+		res.Usage.Add(resp.Usage)
+	}
+	if err != nil || resp.FinishReason == "content_filter" {
 		return zero, false
 	}
-	res.Usage.Add(resp.Usage)
 	var fixed T
 	if llm.ExtractJSON(resp.Message.Content, &fixed) == nil && valid(fixed) {
 		return fixed, true
@@ -365,23 +357,4 @@ func rangeText(r period.Range) string {
 // bg 给后台 goroutine 用：不跟着请求结束而取消，但带上同一个用户。
 func bg(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(store.WithUser(context.Background(), store.UserID(ctx)), 6*time.Minute)
-}
-
-// googleUpdates 列出这段时间 Google 搜索的算法更新和故障，供 AI 排查原因时参考。
-func (a *Agent) googleUpdates(ctx context.Context, from, to time.Time) string {
-	gs, err := a.Store.Annotations(ctx, 0, from.AddDate(0, 0, -14), to)
-	if err != nil || len(gs) == 0 {
-		return ""
-	}
-	var sb strings.Builder
-	sb.WriteString("\n这段时间（含之前两周）Google 搜索的更新和故障，来自 Google 搜索状态页：\n")
-	for _, g := range gs {
-		end := "进行中"
-		if g.EndDate != nil {
-			end = period.D(*g.EndDate)
-		}
-		fmt.Fprintf(&sb, "- %s ~ %s：%s（%s）\n", period.D(g.Date), end, g.Detail, g.Label)
-	}
-	sb.WriteString("搜索流量的变化如果和这些时间重合，要考虑是算法更新的影响。\n")
-	return sb.String()
 }

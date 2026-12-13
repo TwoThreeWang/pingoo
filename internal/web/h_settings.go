@@ -603,7 +603,7 @@ func (s *Server) siteSave(w http.ResponseWriter, r *http.Request) {
 			s.Sched.SyncNow(site.ID)
 			toast(w, "已保存。数据源换了，旧数据已清除，正在后台重新同步")
 		} else {
-			toast(w, "已保存。新的背景说明从下一次 AI 分析开始生效")
+			toast(w, "网站设置已保存")
 		}
 	}
 	redirect(w, r, "/settings#sites")

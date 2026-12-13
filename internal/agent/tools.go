@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -12,7 +14,6 @@ import (
 
 	"pingoo/internal/google"
 	"pingoo/internal/llm"
-	"pingoo/internal/metrics"
 	"pingoo/internal/period"
 	"pingoo/internal/store"
 )
@@ -27,7 +28,7 @@ func obj(props map[string]any, required ...string) map[string]any {
 }
 
 var (
-	pSite  = map[string]any{"type": "integer", "description": "网站 id（见系统提示里的网站列表）"}
+	pSite  = map[string]any{"type": "integer", "description": "网站临时编号（[[S1]] 对应 1）"}
 	pStart = map[string]any{"type": "string", "description": "开始日期 YYYY-MM-DD"}
 	pEnd   = map[string]any{"type": "string", "description": "结束日期 YYYY-MM-DD（含）"}
 )
@@ -37,28 +38,26 @@ func toolDefs() []llm.Tool {
 		return llm.Tool{Type: "function", Function: llm.ToolFunction{Name: name, Description: desc, Parameters: params}}
 	}
 	return []llm.Tool{
-		def("site_overview", "某个网站一段时间的核心数字，并和紧挨着的上一段等长时间对比：访客（去重）、新访客、会话、浏览量、认真阅读比例、平均停留、搜索点击/曝光/排名，有广告收益的网站还有广告收入。数字已经格式化好、变化已经算好，引用时直接用，不要自己换算；平均排名越小越好；搜索数据有 2~3 天延迟，已自动截到最新日期。", obj(map[string]any{
+		def("site_overview", "某个网站一段时间的核心数字，并和指定对比期对比：访客（去重）、新访客、会话、浏览量、认真阅读比例、平均停留、搜索点击，有广告收益的网站还有广告收入。数字已经格式化好、变化已经算好，引用时直接用，不要自己换算；平均排名越小越好；搜索数据有 2~3 天延迟，已自动截到最新日期。", obj(map[string]any{
 			"site_id": pSite, "start_date": pStart, "end_date": pEnd}, "site_id", "start_date", "end_date")),
 		def("daily_metric", "某个指标每天的数值，用来找出变化从哪天开始。", obj(map[string]any{
 			"site_id": pSite, "start_date": pStart, "end_date": pEnd,
 			"metric": map[string]any{"type": "string", "enum": []string{"visitors", "new_visitors", "sessions", "engaged_sessions", "page_views", "search_clicks", "search_impressions", "search_position", "ad_revenue", "ad_rpm"}},
 		}, "site_id", "metric", "start_date", "end_date")),
-		def("breakdown", "按某个维度拆分，同时给出本期和上一段等长时间的对比（来自本地同步数据）。dimension：pages 是页面浏览，landing 是入口页，channels 是渠道，sources 是来源网站，queries 是搜索词（Search Console），search_pages 是搜索带来的页面。",
+		def("breakdown", "按某个维度拆分，同时给出本期和对比期的数字（来自本地同步数据）。dimension：pages 是页面浏览，landing 是入口页，channels 是渠道，sources 是来源网站，queries 是搜索词（Search Console），search_pages 是搜索带来的页面。",
 			obj(map[string]any{
 				"site_id": pSite, "start_date": pStart, "end_date": pEnd,
 				"dimension": map[string]any{"type": "string", "enum": []string{"pages", "landing", "channels", "sources", "countries", "devices", "browsers", "queries", "search_pages"}},
-				"filter":    map[string]any{"type": "string", "description": "可选。pages/landing/search_pages/queries 时按路径过滤（包含匹配）；sources 时按来源过滤；queries 时也可按搜索词过滤，写成 query:xxx"},
-				"limit":     map[string]any{"type": "integer", "description": "最多返回几行，默认 15，最多 50"},
+				"filter":    map[string]any{"type": "string", "description": "可选。使用同维度的编号、渠道名或设备类型精确过滤，queries 也可用页面编号"},
+				"limit":     map[string]any{"type": "integer", "description": "最多返回几行，默认 8，最多 20"},
 			}, "site_id", "dimension", "start_date", "end_date")),
 		def("daily_breakdown", "按某个维度看每天的数值：一行一天，一列是这个维度里的一个成员（按整段时间的合计取前几名）。用来一次看清变化从哪天开始、出在哪个渠道 / 来源 / 页面 / 搜索词。channels、sources、landing（入口页）、countries、devices 的数值是访问次数，pages 是浏览量，queries、search_pages 是搜索点击。最多 92 天。",
 			obj(map[string]any{
 				"site_id": pSite, "start_date": pStart, "end_date": pEnd,
-				"dimension": map[string]any{"type": "string", "enum": []string{"channels", "sources", "landing", "countries", "devices", "pages", "queries", "search_pages"}},
-				"filter":    map[string]any{"type": "string", "description": "可选。只看名字里包含这段文字的成员，例如某个页面路径、某个来源、某个搜索词"},
+				"dimension": map[string]any{"type": "string", "enum": []string{"channels", "sources", "landing", "countries", "devices", "browsers", "pages", "queries", "search_pages"}},
+				"filter":    map[string]any{"type": "string", "description": "可选。使用同维度的编号、渠道名或设备类型精确过滤，queries 也可用页面编号"},
 				"top":       map[string]any{"type": "integer", "description": "最多几列，默认 6，最多 10"},
 			}, "site_id", "dimension", "start_date", "end_date")),
-		def("list_signals", "规则引擎检测到的“需要关注”的信号（异常、飙升、排名下滑、机会等），一行一条，带日期和证据。", obj(map[string]any{
-			"site_id": map[string]any{"type": "integer", "description": "可选，不填表示全部网站"}})),
 		def("ga_report", "实时调用 GA4 Data API 的 runReport，可以用任意 GA4 维度和指标（例如 dimensions=[\"sessionSource\",\"landingPage\"]，metrics=[\"sessions\",\"engagementRate\"]）。只有本地数据不够时才用，会消耗配额。",
 			obj(map[string]any{
 				"site_id": pSite, "start_date": pStart, "end_date": pEnd,
@@ -67,7 +66,7 @@ func toolDefs() []llm.Tool {
 				"filter": map[string]any{"type": "object", "description": "可选的维度过滤", "properties": map[string]any{
 					"field": map[string]any{"type": "string"}, "match": map[string]any{"type": "string", "enum": []string{"EXACT", "CONTAINS", "BEGINS_WITH", "FULL_REGEXP"}},
 					"value": map[string]any{"type": "string"}, "not": map[string]any{"type": "boolean"}}},
-				"limit": map[string]any{"type": "integer", "description": "默认 20，最多 100"},
+				"limit": map[string]any{"type": "integer", "description": "默认 8，最多 20"},
 			}, "site_id", "start_date", "end_date", "metrics")),
 		def("gsc_query", "实时查询 Search Console 的搜索数据。dimensions 可选 date、query、page、device、country。", obj(map[string]any{
 			"site_id": pSite, "start_date": pStart, "end_date": pEnd,
@@ -76,26 +75,23 @@ func toolDefs() []llm.Tool {
 				"dimension":  map[string]any{"type": "string", "enum": []string{"query", "page", "device", "country"}},
 				"operator":   map[string]any{"type": "string", "enum": []string{"equals", "contains", "notContains", "includingRegex"}},
 				"expression": map[string]any{"type": "string"}}},
-			"limit": map[string]any{"type": "integer", "description": "默认 20，最多 100"},
+			"limit": map[string]any{"type": "integer", "description": "默认 8，最多 20"},
 		}, "site_id", "start_date", "end_date", "dimensions")),
 	}
 }
 
-type toolEnv struct {
-	a *Agent
-}
-
-func (a *Agent) handlers() map[string]llm.ToolFunc {
-	e := toolEnv{a: a}
-	return map[string]llm.ToolFunc{
-		"site_overview":   e.siteOverview,
-		"daily_metric":    e.dailyMetric,
-		"breakdown":       e.breakdown,
-		"daily_breakdown": e.dailyBreakdown,
-		"list_signals":    e.listSignals,
-		"ga_report":       e.gaReport,
-		"gsc_query":       e.gscQuery,
+func (e *toolEnv) handlers() map[string]llm.ToolFunc {
+	hs := map[string]llm.ToolFunc{"site_overview": e.siteOverview, "daily_metric": e.dailyMetric, "breakdown": e.breakdown, "daily_breakdown": e.dailyBreakdown, "ga_report": e.gaReport, "gsc_query": e.gscQuery}
+	for name, h := range hs {
+		hs[name] = func(ctx context.Context, args json.RawMessage) (string, string, error) {
+			out, trace, err := h(ctx, args)
+			if err != nil {
+				return "", name, errors.New("无法取得该数据，请检查网站编号、日期、维度或对象编号")
+			}
+			return out, trace, nil
+		}
 	}
+	return hs
 }
 
 type baseArgs struct {
@@ -104,8 +100,8 @@ type baseArgs struct {
 	EndDate   string `json:"end_date"`
 }
 
-func (e toolEnv) siteAndRange(ctx context.Context, b baseArgs) (store.Site, period.Range, error) {
-	site, err := e.a.Store.Site(ctx, b.SiteID)
+func (e *toolEnv) siteAndRange(ctx context.Context, b baseArgs) (store.Site, period.Range, error) {
+	site, err := e.site(b.SiteID)
 	if err != nil {
 		return site, period.Range{}, fmt.Errorf("没有 id 为 %d 的网站", b.SiteID)
 	}
@@ -118,6 +114,22 @@ func (e toolEnv) siteAndRange(ctx context.Context, b baseArgs) (store.Site, peri
 	if t.Sub(s) > 500*24*time.Hour {
 		return site, period.Range{}, errors.New("时间跨度太长，最多约 16 个月")
 	}
+	if w, ok := e.windows[site.ID]; ok {
+		if period.D(s) < period.D(w.PrevStart) || period.D(t) > period.D(w.End) {
+			return site, period.Range{}, errors.New("日期超出所选时段及对比期")
+		}
+		if s.Equal(w.Start) && t.Equal(w.End) {
+			return site, w, nil
+		}
+		if w.Compare == period.CompareMonth {
+			if t.After(w.PrevEnd) && s.Before(w.Start) {
+				return site, period.Range{}, errors.New("日期超出可比区间")
+			}
+			if !s.Before(w.Start) {
+				return site, period.Custom(s, t).WithCompare(period.CompareMonth), nil
+			}
+		}
+	}
 	return site, period.Custom(s, t), nil
 }
 
@@ -126,39 +138,18 @@ func js(v any) string {
 	return string(b)
 }
 
-func short(d string) string { return strings.TrimPrefix(d[5:], "") }
+func short(d string) string { return d[5:] }
 
-func (e toolEnv) siteOverview(ctx context.Context, raw json.RawMessage) (string, string, error) {
+func (e *toolEnv) siteOverview(ctx context.Context, raw json.RawMessage) (string, string, error) {
 	var b baseArgs
 	if err := json.Unmarshal(raw, &b); err != nil {
 		return "", "", err
 	}
-	site, r, err := e.siteAndRange(ctx, b)
+	_, r, err := e.siteAndRange(ctx, b)
 	if err != nil {
 		return "", "", err
 	}
-	// 和写进提示里的核心数字同一种写法（一行一个指标）：比 JSON 省一小半 token，AI 也不用在两种格式之间来回对
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "%s 的核心数字（本期 %s ~ %s，上期 %s ~ %s）：\n", site.Name, period.D(r.Start), period.D(r.End), period.D(r.PrevStart), period.D(r.PrevEnd))
-	line := func(t metrics.Tile, always bool) {
-		if !t.HasVal && !always {
-			fmt.Fprintf(&sb, "- %s：%s\n", t.Label, t.Note)
-			return
-		}
-		c, p, ch := tileText(t)
-		fmt.Fprintf(&sb, "- %s：本期 %s，上期 %s（%s）\n", t.Label, c, p, ch)
-	}
-	for _, t := range e.a.M.Tiles(ctx, site, r) {
-		line(t, false)
-	}
-	if e.a.M.HasAds(ctx, site.ID) {
-		sq := r.Sequential()
-		for _, t := range metrics.AdTiles(e.a.M.AdTotals(ctx, site.ID, sq.Start, sq.End), e.a.M.AdTotals(ctx, site.ID, sq.PrevStart, sq.PrevEnd)) {
-			line(t, true) // 和原来一样：广告的几个数总是给出
-		}
-		fmt.Fprintf(&sb, "广告收入的单位是 %s。\n", site.Currency)
-	}
-	return sb.String(), fmt.Sprintf("概览 · %s · %s..%s", site.Name, short(b.StartDate), short(b.EndDate)), nil
+	return e.overview(ctx, int(b.SiteID), r, "visitors", "pages", "new", "returning", "sessions", "search", "ads", "engagement"), "读取核心数字", nil
 }
 
 func round(v float64) float64 {
@@ -181,7 +172,7 @@ var dailyExpr = map[string][2]string{
 	"ad_rpm":             {"ga_daily", "sum(ad_revenue)*1000/nullif(sum(page_views),0)"},
 }
 
-func (e toolEnv) dailyMetric(ctx context.Context, raw json.RawMessage) (string, string, error) {
+func (e *toolEnv) dailyMetric(ctx context.Context, raw json.RawMessage) (string, string, error) {
 	var b struct {
 		baseArgs
 		Metric string `json:"metric"`
@@ -197,16 +188,27 @@ func (e toolEnv) dailyMetric(ctx context.Context, raw json.RawMessage) (string, 
 	if !ok {
 		return "", "", errors.New("不支持的指标")
 	}
-	s := e.a.M.DailySeries(ctx, site.ID, r, ex[0], ex[1])
-	var sb strings.Builder
-	sb.WriteString("date,value\n")
-	for i, d := range s.Dates {
-		fmt.Fprintf(&sb, "%s,%v\n", period.D(d), round(s.Cur[i]))
+	rows, err := e.a.Store.Pool.Query(ctx, "SELECT date, "+ex[1]+" FROM "+ex[0]+" WHERE site_id=$1 AND date BETWEEN $2 AND $3 GROUP BY date ORDER BY date", site.ID, r.Start, r.End)
+	if err != nil {
+		return "", "", err
 	}
-	return sb.String(), fmt.Sprintf("每日 %s · %s · %s..%s", b.Metric, site.Name, short(b.StartDate), short(b.EndDate)), nil
+	defer rows.Close()
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "date,%s（缺失日期无数据）\n", b.Metric)
+	for rows.Next() {
+		var day time.Time
+		var v *float64
+		if err := rows.Scan(&day, &v); err != nil {
+			return "", "", err
+		}
+		if v != nil {
+			fmt.Fprintf(&sb, "%s,%v\n", period.D(day), round(*v))
+		}
+	}
+	return sb.String(), "每日 " + b.Metric, rows.Err()
 }
 
-func (e toolEnv) breakdown(ctx context.Context, raw json.RawMessage) (string, string, error) {
+func (e *toolEnv) breakdown(ctx context.Context, raw json.RawMessage) (string, string, error) {
 	var b struct {
 		baseArgs
 		Dimension string `json:"dimension"`
@@ -220,85 +222,71 @@ func (e toolEnv) breakdown(ctx context.Context, raw json.RawMessage) (string, st
 	if err != nil {
 		return "", "", err
 	}
-	if b.Limit <= 0 || b.Limit > 50 {
-		b.Limit = 15
+	if b.Limit <= 0 || b.Limit > 20 {
+		b.Limit = 8
 	}
-	type spec struct {
-		table, dim, val, extra string
-	}
-	specs := map[string]spec{
-		"pages":        {"ga_daily_pages", "path || ' | ' || max(title)", "sum(page_views)", ""},
-		"landing":      {"ga_daily_landing", "path", "sum(sessions)", "sum(engaged_sessions)"},
-		"channels":     {"ga_daily_sources", "channel", "sum(sessions)", "sum(engaged_sessions)"},
-		"sources":      {"ga_daily_sources", "lower(source) || ' / ' || medium", "sum(sessions)", "sum(engaged_sessions)"},
-		"countries":    {"ga_daily_geo", "country", "sum(sessions)", "sum(engaged_sessions)"},
-		"devices":      {"ga_daily_tech", "device", "sum(sessions)", "sum(engaged_sessions)"},
-		"browsers":     {"ga_daily_tech", "browser", "sum(sessions)", "sum(engaged_sessions)"},
-		"queries":      {"gsc_daily_queries", "query", "sum(clicks)", "sum(impressions)"},
-		"search_pages": {"gsc_daily_pages", "path", "sum(clicks)", "sum(impressions)"},
-	}
-	sp, ok := specs[b.Dimension]
+	sp, ok := breakdownSpecs[b.Dimension]
 	if !ok {
 		return "", "", errors.New("不支持的维度")
 	}
+	where, value, err := e.breakdownFilter(site.ID, b.Dimension, b.Filter, 6)
+	if err != nil {
+		return "", "", err
+	}
 	if strings.HasPrefix(sp.table, "gsc") {
-		if latest := e.a.M.GSCLatest(ctx, site.ID); !latest.IsZero() {
-			r = r.ClampEnd(latest)
+		latest := e.a.M.GSCLatest(ctx, site.ID)
+		r = r.ClampEnd(latest)
+		if latest.IsZero() || r.Days == 0 {
+			return "所选时段暂无搜索数据，搜索统计通常延迟 2～3 天。", "搜索数据覆盖", nil
 		}
 	}
-	groupCol := strings.Split(sp.dim, " ||")[0]
-	if b.Dimension == "sources" {
-		groupCol = "lower(source), medium"
-	}
-	where := ""
 	args := []any{site.ID, r.Start, r.End, r.PrevStart, r.PrevEnd}
-	if f := strings.TrimSpace(b.Filter); f != "" {
-		switch {
-		case strings.HasPrefix(f, "query:") && b.Dimension == "queries":
-			where = " AND query ILIKE '%'||$6||'%'"
-			args = append(args, strings.TrimPrefix(f, "query:"))
-		case b.Dimension == "sources" || b.Dimension == "channels":
-			where = " AND (source ILIKE '%'||$6||'%' OR channel ILIKE '%'||$6||'%')"
-			args = append(args, f)
-		case sp.table == "ga_daily_pages" || sp.table == "ga_daily_landing" || strings.HasPrefix(sp.table, "gsc"):
-			where = " AND path ILIKE '%'||$6||'%'"
-			args = append(args, f)
-		}
+	if where != "" {
+		args = append(args, value)
 	}
-	extraSel := "0"
-	if sp.extra != "" {
-		extraSel = fmt.Sprintf("coalesce(%s FILTER (WHERE date BETWEEN $2 AND $3),0)", sp.extra)
+	extraSel := "coalesce(sum(engaged_sessions) FILTER (WHERE date BETWEEN $2 AND $3),0)"
+	if b.Dimension == "pages" {
+		extraSel = "0"
 	}
 	posSel := "0"
 	if strings.HasPrefix(sp.table, "gsc") {
+		extraSel = "coalesce(sum(impressions) FILTER (WHERE date BETWEEN $2 AND $3),0)"
 		posSel = "coalesce(sum(pos_x_impr) FILTER (WHERE date BETWEEN $2 AND $3)/nullif(sum(impressions) FILTER (WHERE date BETWEEN $2 AND $3),0),0)"
 	}
 	q := fmt.Sprintf(`SELECT %s, coalesce(%s FILTER (WHERE date BETWEEN $2 AND $3),0), coalesce(%s FILTER (WHERE date BETWEEN $4 AND $5),0), %s, %s
-		FROM %s WHERE site_id=$1 AND date BETWEEN $4 AND $3 %s GROUP BY %s ORDER BY 2 DESC LIMIT %d`,
-		sp.dim, sp.val, sp.val, extraSel, posSel, sp.table, where, groupCol, b.Limit)
+		FROM %s WHERE site_id=$1 AND (date BETWEEN $2 AND $3 OR date BETWEEN $4 AND $5) %s GROUP BY 1 ORDER BY 2 DESC,1 LIMIT %d`,
+		sp.key, sp.val, sp.val, extraSel, posSel, sp.table, where, b.Limit)
+	table := "ga_daily"
+	if strings.HasPrefix(sp.table, "gsc") {
+		table = "gsc_daily"
+	}
+	covered, baseline := e.coverage(ctx, site.ID, table, r)
 	rows, err := e.a.Store.Pool.Query(ctx, q, args...)
 	if err != nil {
 		return "", "", err
 	}
 	defer rows.Close()
 	head := map[string]string{
-		"pages": "path | title,page_views,prev_page_views", "queries": "query,clicks,prev_clicks,impressions,position",
+		"pages": "page,page_views,prev_page_views", "queries": "query,clicks,prev_clicks,impressions,position",
 		"search_pages": "path,clicks,prev_clicks,impressions,position",
 	}[b.Dimension]
 	if head == "" {
 		head = b.Dimension + ",sessions,prev_sessions,engaged_sessions"
 	}
 	var sb strings.Builder
+	if covered != r.Days || baseline != period.DaysBetween(r.PrevStart, r.PrevEnd)+1 {
+		fmt.Fprintf(&sb, "同步覆盖：本期 %d 天，对比期 %d 天。以下为已记录行的合计，缺数不可判为零或用来归因。\n", covered, baseline)
+	}
 	fmt.Fprintf(&sb, "本期 %s~%s，上期 %s~%s\n%s\n", period.D(r.Start), period.D(r.End), period.D(r.PrevStart), period.D(r.PrevEnd), head)
+	hasRows := false
 	for rows.Next() {
+		hasRows = true
 		var k string
 		var v1, v2, x, pos float64
 		if err := rows.Scan(&k, &v1, &v2, &x, &pos); err != nil {
 			return "", "", err
 		}
-		if b.Dimension == "channels" {
-			k = metrics.ChannelName(k) // 用中文渠道名，免得 AI 照抄英文
-		}
+		k = e.member(site.ID, b.Dimension, k)
 		switch b.Dimension {
 		case "pages":
 			fmt.Fprintf(&sb, "%s,%v,%v\n", k, v1, v2)
@@ -308,28 +296,47 @@ func (e toolEnv) breakdown(ctx context.Context, raw json.RawMessage) (string, st
 			fmt.Fprintf(&sb, "%s,%v,%v,%v\n", k, v1, v2, x)
 		}
 	}
+	if !hasRows {
+		sb.WriteString("此范围没有匹配的明细记录。")
+	}
 	trace := fmt.Sprintf("拆分 %s · %s · %s..%s", b.Dimension, site.Name, short(period.D(r.Start)), short(period.D(r.End)))
 	if b.Filter != "" {
-		trace += " · 过滤 " + b.Filter
+		trace += " · 过滤 " + e.display(b.Filter)
 	}
-	return sb.String(), trace, nil
+	return sb.String(), trace, rows.Err()
 }
 
-// dailySpecs 是 daily_breakdown 每个维度查哪张表、按什么分组、加哪一列。
-var dailySpecs = map[string]struct{ table, key, val, unit, label string }{
+// 汇总和逐日明细使用同一分组键，编号可以跨工具复用。
+var breakdownSpecs = map[string]struct{ table, key, val, unit, label string }{
 	"channels":     {"ga_daily_sources", "channel", "sum(sessions)", "访问次数", "渠道"},
 	"sources":      {"ga_daily_sources", "lower(source)", "sum(sessions)", "访问次数", "来源网站"},
 	"landing":      {"ga_daily_landing", "path", "sum(sessions)", "访问次数", "入口页"},
 	"countries":    {"ga_daily_geo", "country", "sum(sessions)", "访问次数", "国家"},
+	"browsers":     {"ga_daily_tech", "browser", "sum(sessions)", "访问次数", "浏览器"},
 	"devices":      {"ga_daily_tech", "device", "sum(sessions)", "访问次数", "设备"},
 	"pages":        {"ga_daily_pages", "path", "sum(page_views)", "浏览量", "页面"},
 	"queries":      {"gsc_daily_queries", "query", "sum(clicks)", "搜索点击", "搜索词"},
 	"search_pages": {"gsc_daily_pages", "path", "sum(clicks)", "搜索点击", "搜索带来的页面"},
 }
 
+func (e *toolEnv) breakdownFilter(site int64, dim, token string, param int) (string, string, error) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return "", "", nil
+	}
+	if dim == "queries" && e.values[token].kind == "P" {
+		dim = "pages"
+	}
+	v, err := e.filter(site, dim, token)
+	if err != nil {
+		return "", "", err
+	}
+	return fmt.Sprintf(" AND %s=$%d", breakdownSpecs[dim].key, param), v, nil
+}
+
 // dailyBreakdown 一次给出“每天 × 维度成员”的表。诊断里最常见的问题是“从哪天开始、出在哪个渠道”，
 // 没有它的时候 AI 只能把日期切成几段、反复查 breakdown（实际出现过一次诊断查 6 遍渠道）。
-func (e toolEnv) dailyBreakdown(ctx context.Context, raw json.RawMessage) (string, string, error) {
+func (e *toolEnv) dailyBreakdown(ctx context.Context, raw json.RawMessage) (string, string, error) {
 	var b struct {
 		baseArgs
 		Dimension string `json:"dimension"`
@@ -343,13 +350,19 @@ func (e toolEnv) dailyBreakdown(ctx context.Context, raw json.RawMessage) (strin
 	if err != nil {
 		return "", "", err
 	}
-	sp, ok := dailySpecs[b.Dimension]
+	sp, ok := breakdownSpecs[b.Dimension]
 	if !ok {
 		return "", "", errors.New("不支持的维度")
 	}
+	where, value, err := e.breakdownFilter(site.ID, b.Dimension, b.Filter, 4)
+	if err != nil {
+		return "", "", err
+	}
 	if strings.HasPrefix(sp.table, "gsc") {
-		if latest := e.a.M.GSCLatest(ctx, site.ID); !latest.IsZero() {
-			r = r.ClampEnd(latest)
+		latest := e.a.M.GSCLatest(ctx, site.ID)
+		r = r.ClampEnd(latest)
+		if latest.IsZero() || r.Days == 0 {
+			return "所选时段暂无搜索数据，搜索统计通常延迟 2～3 天。", "搜索数据覆盖", nil
 		}
 	}
 	if r.Days > 92 {
@@ -358,10 +371,9 @@ func (e toolEnv) dailyBreakdown(ctx context.Context, raw json.RawMessage) (strin
 	if b.Top <= 0 || b.Top > 10 {
 		b.Top = 6
 	}
-	where, args := "", []any{site.ID, r.Start, r.End}
-	if f := strings.TrimSpace(b.Filter); f != "" {
-		where = " AND " + sp.key + " ILIKE '%'||$4||'%'"
-		args = append(args, f)
+	args := []any{site.ID, r.Start, r.End}
+	if where != "" {
+		args = append(args, value)
 	}
 	// 先按整段时间的合计取前几名，再查这几名每天的数
 	rows, err := e.a.Store.Pool.Query(ctx, fmt.Sprintf(`SELECT %s FROM %s WHERE site_id=$1 AND date BETWEEN $2 AND $3%s
@@ -375,14 +387,14 @@ func (e toolEnv) dailyBreakdown(ctx context.Context, raw json.RawMessage) (strin
 	}
 	trace := fmt.Sprintf("每日 %s · %s · %s..%s", b.Dimension, site.Name, short(period.D(r.Start)), short(period.D(r.End)))
 	if b.Filter != "" {
-		trace += " · 过滤 " + b.Filter
+		trace += " · 过滤 " + e.display(b.Filter)
 	}
 	if len(keys) == 0 {
 		return "（没有数据）\n", trace, nil
 	}
 	rows, err = e.a.Store.Pool.Query(ctx, fmt.Sprintf(`SELECT date, %s, %s::float8 FROM %s
-		WHERE site_id=$1 AND date BETWEEN $2 AND $3 AND %s = ANY($4) GROUP BY 1, 2`, sp.key, sp.val, sp.table, sp.key),
-		site.ID, r.Start, r.End, keys)
+		WHERE site_id=$1 AND date BETWEEN $2 AND $3%s AND %s = ANY($%d) GROUP BY 1, 2`, sp.key, sp.val, sp.table, where, sp.key, len(args)+1),
+		append(args, keys)...)
 	if err != nil {
 		return "", "", err
 	}
@@ -401,50 +413,25 @@ func (e toolEnv) dailyBreakdown(ctx context.Context, raw json.RawMessage) (strin
 		return "", "", err
 	}
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "每天的%s，按%s分列（按这段时间的合计从多到少，没有数据的日子记 0）\ndate", sp.unit, sp.label)
+	fmt.Fprintf(&sb, "每天的%s，按%s分列（按这段时间的合计从多到少，空白表示无记录）\ndate", sp.unit, sp.label)
 	for _, k := range keys {
-		name := k
-		if b.Dimension == "channels" {
-			name = metrics.ChannelName(k) // 用中文渠道名，免得 AI 照抄英文
-		}
-		sb.WriteString("," + strings.ReplaceAll(name, ",", " "))
+		sb.WriteString("," + e.member(site.ID, b.Dimension, k))
 	}
 	sb.WriteString("\n")
 	for _, d := range r.Dates() {
 		sb.WriteString(period.D(d))
 		for _, k := range keys {
-			fmt.Fprintf(&sb, ",%v", vals[period.D(d)+"\x00"+k])
+			sb.WriteByte(',')
+			if v, ok := vals[period.D(d)+"\x00"+k]; ok {
+				fmt.Fprint(&sb, v)
+			}
 		}
 		sb.WriteString("\n")
 	}
 	return sb.String(), trace, nil
 }
 
-func (e toolEnv) listSignals(ctx context.Context, raw json.RawMessage) (string, string, error) {
-	var b struct {
-		SiteID int64 `json:"site_id"`
-	}
-	_ = json.Unmarshal(raw, &b)
-	sigs, err := e.a.Store.OpenSignals(ctx, b.SiteID, 30)
-	if err != nil {
-		return "", "", err
-	}
-	if len(sigs) == 0 {
-		return "（这段时间没有检测到需要关注的信号）\n", "读取需要关注的信号", nil
-	}
-	var sb strings.Builder
-	sb.WriteString("[id][严重程度][网站][日期][类型] 标题 · 证据\n")
-	for _, s := range sigs {
-		fmt.Fprintf(&sb, "[%d][%s][%s][%s][%s] %s", s.ID, s.Severity, s.SiteName, period.D(s.EventDate), s.Kind, s.Title)
-		if len(s.Evidence) > 0 {
-			sb.WriteString(" · " + js(s.Evidence))
-		}
-		sb.WriteString("\n")
-	}
-	return sb.String(), "读取需要关注的信号", nil
-}
-
-func (e toolEnv) gaReport(ctx context.Context, raw json.RawMessage) (string, string, error) {
+func (e *toolEnv) gaReport(ctx context.Context, raw json.RawMessage) (string, string, error) {
 	var b struct {
 		baseArgs
 		Dimensions []string `json:"dimensions"`
@@ -472,8 +459,8 @@ func (e toolEnv) gaReport(ctx context.Context, raw json.RawMessage) (string, str
 	if err != nil {
 		return "", trace, err
 	}
-	if b.Limit <= 0 || b.Limit > 100 {
-		b.Limit = 20
+	if b.Limit <= 0 || b.Limit > 20 {
+		b.Limit = 8
 	}
 	req := google.ReportRequest{
 		Ranges:     []google.DateRange{{StartDate: period.D(r.Start), EndDate: period.D(r.End)}},
@@ -483,17 +470,27 @@ func (e toolEnv) gaReport(ctx context.Context, raw json.RawMessage) (string, str
 		req.OrderBy = b.Metrics[0]
 	}
 	if b.Filter != nil && b.Filter.Field != "" {
-		req.Filters = []google.Filter{{Field: b.Filter.Field, Match: b.Filter.Match, Value: b.Filter.Value, Not: b.Filter.Not}}
-		trace += fmt.Sprintf("  filter=%s~%s", b.Filter.Field, b.Filter.Value)
+		x, err := e.filter(site.ID, b.Filter.Field, b.Filter.Value)
+		if err != nil {
+			return "", trace, err
+		}
+		req.Filters = []google.Filter{{Field: b.Filter.Field, Match: b.Filter.Match, Value: x, Not: b.Filter.Not}}
+		trace += fmt.Sprintf("  filter=%s~%s", b.Filter.Field, e.display(b.Filter.Value))
 	}
 	rep, err := gc.RunReport(ctx, site.GAProperty, req)
 	if err != nil {
 		return "", trace, err
 	}
 	var sb strings.Builder
-	sb.WriteString(strings.Join(append(append([]string{}, rep.Dimensions...), b.Metrics...), ",") + "\n")
+	sb.WriteString(strings.Join(append(append([]string{}, b.Dimensions...), b.Metrics...), ",") + "\n")
 	for _, row := range rep.Rows {
-		parts := append([]string{}, row.Dims...)
+		parts := make([]string, 0, len(row.Dims)+len(row.Metrics))
+		for i, v := range row.Dims {
+			if i >= len(b.Dimensions) {
+				return "", trace, errors.New("维度数量不符")
+			}
+			parts = append(parts, e.member(site.ID, b.Dimensions[i], v))
+		}
 		for _, m := range row.Metrics {
 			parts = append(parts, fmt.Sprint(round(m)))
 		}
@@ -505,7 +502,28 @@ func (e toolEnv) gaReport(ctx context.Context, raw json.RawMessage) (string, str
 	return sb.String(), trace, nil
 }
 
-func (e toolEnv) gscQuery(ctx context.Context, raw json.RawMessage) (string, string, error) {
+// Synced pages and GA use paths. GSC filters match absolute URLs within
+// the selected property, so anchor the path and escape regex metacharacters.
+func gscFilter(dim, op, v string) google.GSCFilter {
+	if op == "" {
+		op = "equals"
+	}
+	if dim == "device" {
+		v = strings.ToUpper(v)
+	}
+	if dim == "page" && strings.HasPrefix(v, "/") && op == "equals" {
+		op = "includingRegex"
+		escaped := (&url.URL{Path: v}).EscapedPath()
+		pattern := regexp.QuoteMeta(v)
+		if escaped != v {
+			pattern = "(?:" + pattern + "|" + regexp.QuoteMeta(escaped) + ")"
+		}
+		v = `^https?://[^/]+` + pattern + `(?:[?#].*)?$`
+	}
+	return google.GSCFilter{Dimension: dim, Operator: op, Expression: v}
+}
+
+func (e *toolEnv) gscQuery(ctx context.Context, raw json.RawMessage) (string, string, error) {
 	var b struct {
 		baseArgs
 		Dimensions []string `json:"dimensions"`
@@ -523,12 +541,12 @@ func (e toolEnv) gscQuery(ctx context.Context, raw json.RawMessage) (string, str
 	if err != nil {
 		return "", "", err
 	}
-	if b.Limit <= 0 || b.Limit > 100 {
-		b.Limit = 20
+	if b.Limit <= 0 || b.Limit > 20 {
+		b.Limit = 8
 	}
 	trace := fmt.Sprintf("gsc.query  dims=[%s]  %s..%s", strings.Join(b.Dimensions, ","), short(b.StartDate), short(b.EndDate))
 	if b.Filter != nil && b.Filter.Expression != "" {
-		trace += fmt.Sprintf("  %s %s \"%s\"", b.Filter.Dimension, b.Filter.Operator, b.Filter.Expression)
+		trace += fmt.Sprintf("  %s %s \"%s\"", b.Filter.Dimension, b.Filter.Operator, e.display(b.Filter.Expression))
 	}
 	if site.Demo || site.GSCSite == "" {
 		return "", trace, errors.New("这个网站没有连接 Search Console（或是演示网站），请改用 breakdown 的 queries / search_pages 查本地数据")
@@ -539,7 +557,11 @@ func (e toolEnv) gscQuery(ctx context.Context, raw json.RawMessage) (string, str
 	}
 	var fs []google.GSCFilter
 	if b.Filter != nil && b.Filter.Expression != "" {
-		fs = append(fs, google.GSCFilter{Dimension: b.Filter.Dimension, Operator: b.Filter.Operator, Expression: b.Filter.Expression})
+		x, err := e.filter(site.ID, b.Filter.Dimension, b.Filter.Expression)
+		if err != nil {
+			return "", trace, err
+		}
+		fs = append(fs, gscFilter(b.Filter.Dimension, b.Filter.Operator, x))
 	}
 	rows, err := gc.SearchAnalytics(ctx, site.GSCSite, period.D(r.Start), period.D(r.End), b.Dimensions, fs, b.Limit)
 	if err != nil {
@@ -548,7 +570,14 @@ func (e toolEnv) gscQuery(ctx context.Context, raw json.RawMessage) (string, str
 	var sb strings.Builder
 	sb.WriteString(strings.Join(b.Dimensions, ",") + ",clicks,impressions,ctr,position\n")
 	for _, x := range rows {
-		fmt.Fprintf(&sb, "%s,%v,%v,%.3f,%.1f\n", strings.Join(x.Keys, ","), x.Clicks, x.Impressions, x.CTR, x.Position)
+		keys := make([]string, 0, len(x.Keys))
+		for i, v := range x.Keys {
+			if i >= len(b.Dimensions) {
+				return "", trace, errors.New("维度数量不符")
+			}
+			keys = append(keys, e.member(site.ID, b.Dimensions[i], v))
+		}
+		fmt.Fprintf(&sb, "%s,%v,%v,%.3f,%.1f\n", strings.Join(keys, ","), x.Clicks, x.Impressions, x.CTR, x.Position)
 	}
 	if len(rows) == 0 {
 		sb.WriteString("（没有数据）\n")
@@ -556,17 +585,18 @@ func (e toolEnv) gscQuery(ctx context.Context, raw json.RawMessage) (string, str
 	return sb.String(), trace, nil
 }
 
-// 让 metrics 包的导出函数在这里可用（避免未使用导入）。
-var _ = metrics.ExpectedCTR
-
 // ToolCheck 用 AI 的几个查数据工具查一遍某个网站，有一个查不到就返回错误。
 // 测试里用它确认：工具和网页一样按用户隔离，AI 拿着别人的网站 ID 也查不到。
 func (a *Agent) ToolCheck(ctx context.Context, siteID int64) error {
+	e, err := a.scope(ctx, &siteID)
+	if err != nil {
+		return err
+	}
 	end := time.Now().AddDate(0, 0, -1)
 	args := fmt.Sprintf(`{"site_id":%d,"start_date":"%s","end_date":"%s","metric":"visitors","dimension":"pages"}`,
-		siteID, period.D(end.AddDate(0, 0, -6)), period.D(end))
+		1, period.D(end.AddDate(0, 0, -6)), period.D(end))
 	for _, name := range []string{"site_overview", "daily_metric", "breakdown", "daily_breakdown"} {
-		if _, _, err := a.handlers()[name](ctx, json.RawMessage(args)); err != nil {
+		if _, _, err := e.handlers()[name](ctx, json.RawMessage(args)); err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}
 	}

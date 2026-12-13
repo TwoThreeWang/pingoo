@@ -156,10 +156,7 @@ func (s *Store) MarkInterrupted(ctx context.Context) int64 {
 	return n
 }
 
-// Cleanup 删掉已经过期的登录会话和缓存，清空一周没动过的对话里留着的工具原始结果。
-// 它们过期后不会再被读到，但不删的话会一直堆在表里。
-// 工具原始结果只是给“紧接着的追问”省钱用的：隔了一周，数据早就变了、服务商的提示缓存也早没了，再问一定会重查；
-// 清掉之后那一轮只剩回答和一行“查过什么”，页面上显示的内容不受影响。
+// Cleanup 清理过期会话、缓存和一周未使用的问答上下文（含旧版工具记录）。
 func (s *Store) Cleanup(ctx context.Context) (n int64) {
 	for _, q := range []string{
 		`DELETE FROM sessions WHERE expires_at < now()`,

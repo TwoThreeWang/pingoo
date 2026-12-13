@@ -18,15 +18,15 @@ type convGroup struct {
 }
 
 type chatData struct {
-	Groups   []convGroup
-	Conv     *store.Conversation
-	Messages []store.Message
-	Sites    []store.Site
-	ScopeID  int64
-	Q        string
-	AIReady  bool
-	AIMsg    string
-	Suggest  [][2]string
+	Groups          []convGroup
+	Conv            *store.Conversation
+	Messages        []store.Message
+	Sites           []store.Site
+	ScopeID         int64
+	Q               string
+	AIReady, CanAsk bool
+	AIMsg           string
+	Suggest         [][2]string
 }
 
 func groupConvs(cs []store.Conversation) []convGroup {
@@ -64,6 +64,7 @@ func (s *Server) chatPage(w http.ResponseWriter, r *http.Request) {
 	d.Sites, _ = s.Store.Sites(ctx)
 	st := s.aiStatus(r, "chat")
 	d.AIReady, d.AIMsg = st.Ready, st.Msg
+	d.CanAsk = currentUser(r) != nil && !currentUser(r).Demo
 	if id := pathID(r); id > 0 {
 		c, err := s.Store.Conversation(ctx, id)
 		if err != nil {
@@ -121,13 +122,13 @@ func (s *Server) chatSend(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	// 问题有长度上限：每一轮都要把整段对话重新发给 AI，超长的问题会让一次问答的用量翻好几倍
+	// 限制单次问题的存储长度和本地匹配开销。
 	if utf8.RuneCountInString(text) > maxQuestion {
 		toast(w, fmt.Sprintf("问题太长了，请控制在 %d 字以内", maxQuestion))
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if st := s.aiStatus(r, "chat"); !st.Ready {
+	if st := s.aiStatus(r, "chat"); !st.Ready && (currentUser(r) == nil || currentUser(r).Demo || !agent.DirectMetricQuestion(text)) {
 		toast(w, st.Msg)
 		w.WriteHeader(http.StatusNoContent)
 		return

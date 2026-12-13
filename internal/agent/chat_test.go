@@ -1,128 +1,188 @@
 package agent
 
 import (
+	"context"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
-	"pingoo/internal/llm"
+	"pingoo/internal/metrics"
+	"pingoo/internal/period"
 	"pingoo/internal/store"
 )
 
-// 最近一轮查到的原始数据原样带上（排在那一轮的回答前面）；原始数据已经清掉的轮次只留回答和一行备注。
-func TestChatHistory(t *testing.T) {
-	call := llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "c1", Type: "function"}}}
-	result := llm.Message{Role: "tool", ToolCallID: "c1", Content: "date,value\n2026-11-01,12"}
-	history := []store.Message{
-		{ID: 1, Role: "user", Content: "上周怎么样", Status: "done"},
-		{ID: 2, Role: "assistant", Content: "涨了一成。", Status: "done", Trace: "概览 · 博客 · 11-01..11-07\n拆分 channels · 博客 · 11-01..11-07"},
-		{ID: 3, Role: "user", Content: "搜索词呢", Status: "done"},
-		{ID: 4, Role: "assistant", Content: "主要是两个词。", Status: "done", Trace: "拆分 queries · 博客 · 11-01..11-07"},
-		{ID: 5, Role: "user", Content: "出错的那次", Status: "done"},
-		{ID: 6, Role: "assistant", Content: "", Status: "error"},
-		{ID: 7, Role: "user", Content: "继续", Status: "done"},
-		{ID: 8, Role: "assistant", Status: "running"},
+func TestPrivateEvidence(t *testing.T) {
+	e := &toolEnv{sites: []store.Site{{ID: 91, Name: "Private Site"}}, refs: map[entity]string{}, values: map[string]entity{}}
+	path := "/private/\"foo\\bar[[S1]]"
+	p := e.member(91, "pages", path)
+	if again := e.member(91, "landing", path); again != p {
+		t.Fatal("page identity changed")
 	}
-	msgs := chatHistory(history, map[int64][]llm.Message{4: {call, result}}, 8)
-	var roles []string
-	for _, m := range msgs {
-		roles = append(roles, m.Role)
+	if _, err := e.filter(90, "pages", p); err == nil {
+		t.Fatal("cross-site reference accepted")
 	}
-	if got := strings.Join(roles, ","); got != "user,assistant,user,assistant,tool,assistant,user,user" {
-		t.Fatalf("消息顺序不对: %s", got)
+	if _, err := e.site(91); err == nil {
+		t.Fatal("persistent site id accepted")
 	}
-	if !strings.Contains(msgs[1].Content, "【系统备注：这一轮查过 概览 · 博客 · 11-01..11-07；拆分 channels") {
-		t.Errorf("原始数据清掉的轮次应该留一行备注: %q", msgs[1].Content)
+	if got := restore(e, InsightContent{Lede: "[[S1]] " + p}); got.Lede != "Private Site "+path {
+		t.Fatalf("restore: %q", got.Lede)
 	}
-	if msgs[4].Content != result.Content || msgs[3].ToolCalls[0].ID != "c1" {
-		t.Errorf("留着的工具往来要原样带上: %+v", msgs[3:5])
-	}
-	if msgs[5].Content != "主要是两个词。" {
-		t.Errorf("带了原始数据的回答不用再加备注: %q", msgs[5].Content)
+	sig := store.Signal{SiteID: 91, ID: 726, Kind: "rank_drop", Title: "secret title", Evidence: map[string]any{"query": "secret query", "short": "secret short", "from": 2.1, "to": 4.3}}
+	line := e.signalText(1, sig)
+	if strings.Contains(line, "secret") || strings.Contains(line, "726") || !strings.Contains(line, "4.3") {
+		t.Fatal(line)
 	}
 }
 
-// 历史太长时只带最近的一段，而且起点每 8 条才挪一次：每个问题都挪的话，前面的内容每次都变，提示缓存命不中。
-func TestChatHistoryWindow(t *testing.T) {
-	build := func(n int) []store.Message {
-		var hs []store.Message
-		for i := 1; i <= n; i++ {
-			role := "user"
-			if i%2 == 0 {
-				role = "assistant"
+func TestChatIntent(t *testing.T) {
+	e := &toolEnv{sites: []store.Site{{ID: 17, Name: "private-name"}}}
+	p := e.plan(context.Background(), "private-name 昨天的访客多少？ user@example.org", chatPlan{})
+	if p.Simple || p.Range != "yesterday" || len(p.Topics) != 1 || p.Topics[0] != "visitors" {
+		t.Fatalf("%+v", p)
+	}
+	p = e.plan(context.Background(), "那前天呢", p)
+	if p.Range == "yesterday" || p.Topics[0] != "visitors" {
+		t.Fatal(p)
+	}
+	if key, _ := questionRange("上周", time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC), time.UTC); key != "2026-11-30_2026-12-06" {
+		t.Fatal(key)
+	}
+}
+
+func TestChatScopeAndObjects(t *testing.T) {
+	ctx := context.Background()
+	sites := []store.Site{{ID: 1, Name: "博客"}, {ID: 2, Name: "第二站"}}
+	last := chatPlan{Version: 1, Scope: []int64{1, 2}, Sites: []int64{1}, Range: "d7", Topics: []string{"pages"}, Goals: []string{"down"}, Objects: []chatObject{{1, "pages", "/a"}}}
+	for _, q := range []string{"昨天有多少访客？", "昨天哪个渠道最多？", "昨天哪些页面最多呢", "那上个月广告收入呢", "那手机端呢", "为什么「跳出率」变高了", "「博客」哪个渠道最多", "PV/UV 怎么看", "PC/手机端区别", "有哪些文章该更新了？", "哪些搜索词离首页只差一点？", "最近 seo 搜索排名为什么下降", "这个月和上个月比，最大的变化是什么？"} {
+		e := toolEnv{sites: sites}
+		p := e.plan(ctx, q, last)
+		if len(p.Objects) != 0 || p.Clarify != "" && !strings.Contains(p.Clarify, "完整的一天") || p.Simple != DirectMetricQuestion(q) {
+			t.Errorf("%s: %+v", q, p)
+		}
+		if p.Simple && (!slices.Equal(p.Sites, last.Scope) || len(p.Goals) > 0) {
+			t.Errorf("direct lookup inherited prior scope: %+v", p)
+		}
+	}
+	for _, q := range []string{"那前天呢", "这篇文章呢", "它为什么下降了"} {
+		e := toolEnv{sites: sites}
+		if p := e.plan(ctx, q, last); !slices.Equal(p.Objects, last.Objects) {
+			t.Errorf("%s: %+v", q, p)
+		}
+	}
+	e := toolEnv{sites: sites}
+	if v := e.objectNames("对比 /a 和「/b」以及 /a"); len(v) != 2 || !slices.Contains(v, "/a") || !slices.Contains(v, "/b") {
+		t.Fatal(v)
+	}
+	if v := e.objectNames("分析搜索词「seo」"); !slices.Equal(v, []string{"seo"}) {
+		t.Fatal(v)
+	}
+}
+
+func TestSiteSwitchKeepsIntentOnly(t *testing.T) {
+	ctx := context.Background()
+	sites := []store.Site{{ID: 1, Name: "站点A"}, {ID: 2, Name: "站点B"}}
+	plan := func(q string, last chatPlan) chatPlan {
+		e := toolEnv{sites: sites}
+		return e.plan(ctx, q, last)
+	}
+	last := plan("站点A 昨天访客怎么样", chatPlan{})
+	last.Objects = []chatObject{{1, "pages", "/a"}}
+	last.LastMention = []chatObject{{1, "queries", "private"}}
+	p := plan("站点B呢", last)
+	if p.Clarify != "" || !slices.Equal(p.Sites, []int64{2}) || p.Range != "yesterday" || !slices.Equal(p.Topics, []string{"visitors"}) || len(p.Objects) != 0 {
+		t.Fatal(p)
+	}
+	if p := plan("站点B的这个页面呢", last); p.Clarify == "" || len(p.Objects) != 0 {
+		t.Fatal(p)
+	}
+	if p := plan("站点B今天的渠道呢", last); p.Range != "today" || !slices.Equal(p.Topics, []string{"channels"}) {
+		t.Fatal(p)
+	}
+}
+
+func TestMonthComparison(t *testing.T) {
+	for _, tc := range []struct{ now, key, previous string }{
+		{"2026-12-01", "", ""},
+		{"2026-12-13", "2026-12-01_2026-12-12", "2026-11-01_2026-11-12"},
+		{"2024-03-31", "2024-03-01_2024-03-29", "2024-02-01_2024-02-29"},
+		{"2025-03-31", "2025-03-01_2025-03-28", "2025-02-01_2025-02-28"},
+		{"2026-01-02", "2026-01-01_2026-01-01", "2025-12-01_2025-12-01"},
+	} {
+		now, _ := time.Parse(time.DateOnly, tc.now)
+		key := monthRange(now, time.UTC)
+		if key != tc.key {
+			t.Fatalf("%s: %s", tc.now, key)
+		}
+		if key == "" {
+			continue
+		}
+		if got, dated := questionRange("分析 "+key, now, time.UTC); !dated || got != key {
+			t.Fatal(got)
+		}
+		r := period.Resolve(key, now, time.UTC).WithCompare(period.CompareMonth)
+		if got := period.CustomKey(r.PrevStart, r.PrevEnd); got != tc.previous {
+			t.Fatal(got)
+		}
+		if r.Days > 3 {
+			env := toolEnv{sites: []store.Site{{ID: 1, Timezone: "UTC"}}, windows: map[int64]period.Range{1: r}}
+			sub, subEnd := period.D(r.Start.AddDate(0, 0, 1)), period.D(r.Start.AddDate(0, 0, 2))
+			_, got, err := env.siteAndRange(context.Background(), baseArgs{1, sub, subEnd})
+			if err != nil || got.PrevStart.Day() != 2 || got.PrevEnd.Day() != 3 || got.PrevStart.Month() != r.PrevStart.Month() {
+				t.Fatal(got, err)
 			}
-			hs = append(hs, store.Message{ID: int64(i), Role: role, Content: "第" + string(rune('0'+i%10)) + "条", Status: "done"})
+			if _, _, err := env.siteAndRange(context.Background(), baseArgs{1, period.D(r.PrevEnd), sub}); err == nil {
+				t.Fatal("gap between comparison windows accepted")
+			}
 		}
-		return hs
-	}
-	if got := len(chatHistory(build(24), nil, 0)); got != 24 {
-		t.Errorf("24 条以内全带: %d", got)
-	}
-	a, b := chatHistory(build(26), nil, 0), chatHistory(build(28), nil, 0)
-	if len(a) != 18 || len(b) != 20 || a[0].Content != b[0].Content || a[0].Role != "user" {
-		t.Errorf("多聊一轮，起点不应该动: %d %d %q %q", len(a), len(b), a[0].Content, b[0].Content)
-	}
-	if c := chatHistory(build(34), nil, 0); len(c) != 18 {
-		t.Errorf("再多 8 条才挪一次起点: %d", len(c))
-	}
-}
-
-// 留着的原始数据超过上限时，从最早的清起，一次清到下限；最新的一轮总是留着。
-// 缓存便宜的模型多留几轮，缓存价是原价一两成的只留最近一两轮。
-func TestStaleToolLogs(t *testing.T) {
-	cheap, dear := toolLogBudget(true), toolLogBudget(false)
-	if drop := staleToolLogs(map[int64]int{2: 9000, 4: 9000}, cheap); drop != nil {
-		t.Errorf("没超过上限不清: %v", drop)
-	}
-	drop := staleToolLogs(map[int64]int{2: 9000, 4: 9000, 6: 5000, 8: 6000}, cheap)
-	if len(drop) != 2 || drop[0] != 2 || drop[1] != 4 {
-		t.Errorf("应该清掉最早的两轮（剩 11000）: %v", drop)
-	}
-	if drop := staleToolLogs(map[int64]int{2: 1000, 8: 30000}, cheap); len(drop) != 1 || drop[0] != 2 {
-		t.Errorf("最新的一轮再大也留着: %v", drop)
-	}
-	// 缓存不便宜：两轮各 6000 字还留着，第三轮进来就只剩最新的一轮
-	if drop := staleToolLogs(map[int64]int{2: 6000, 4: 6000}, dear); drop != nil {
-		t.Errorf("12000 字以内不清: %v", drop)
-	}
-	if drop := staleToolLogs(map[int64]int{2: 6000, 4: 6000, 6: 6000}, dear); len(drop) != 2 || drop[0] != 2 || drop[1] != 4 {
-		t.Errorf("缓存不便宜时只留最新的一轮: %v", drop)
-	}
-}
-
-// 历史太长（按字数算）时再往后挪起点，免得上下文越滚越大。
-func TestChatHistoryChars(t *testing.T) {
-	long := strings.Repeat("字", 2500)
-	var hs []store.Message
-	for i := 1; i <= 20; i++ {
-		role := "user"
-		if i%2 == 0 {
-			role = "assistant"
+		r = r.ClampEnd(r.Start)
+		if r.PrevStart.Day() != 1 || r.PrevEnd.Day() != 1 || r.Days != 1 {
+			t.Fatal(r)
 		}
-		hs = append(hs, store.Message{ID: int64(i), Role: role, Content: long, Status: "done"})
-	}
-	msgs := chatHistory(hs, nil, 0)
-	total := 0
-	for _, m := range msgs {
-		total += m.Chars()
-	}
-	if len(msgs) != 12 || total > historyChars || msgs[0].Role != "user" {
-		t.Errorf("20 条各 2500 字（共 5 万字）应该只带最近 12 条: %d 条 %d 字", len(msgs), total)
 	}
 }
 
-// 要回传思考过程的服务商（DeepSeek）：工具往来的最后一条是带着思考的最终回答，下一轮要把思考原样带上，正文用存下来的。
-func TestChatHistoryKeepsReasoning(t *testing.T) {
-	log := []llm.Message{
-		{Role: "assistant", ReasoningContent: "先查渠道", ToolCalls: []llm.ToolCall{{ID: "c1", Type: "function"}}},
-		{Role: "tool", ToolCallID: "c1", Content: "数据"},
-		{Role: "assistant", Content: "结论\n追问建议：a|b", ReasoningContent: "数据说明……"},
+func TestMemberFilters(t *testing.T) {
+	e := toolEnv{refs: map[entity]string{}, values: map[string]entity{}}
+	for _, tc := range []struct{ from, to, raw, want string }{
+		{"channels", "sessionDefaultChannelGroup", "Organic Search", "Organic Search"},
+		{"device", "deviceCategory", "MOBILE", "mobile"},
+		{"sessionSource", "sources", "Google", "google"},
+		{"page", "pagePath", "https://example.test/a.b?x=1", "/a.b"},
+		{"search_pages", "landingPage", "/a.b", "/a.b"},
+	} {
+		ref := e.member(1, tc.from, tc.raw)
+		if got, err := e.filter(1, tc.to, ref); err != nil || got != tc.want {
+			t.Errorf("%s: %q, %v", ref, got, err)
+		}
+		if _, err := e.filter(1, "queries", ref); err == nil {
+			t.Errorf("%s as query", ref)
+		}
 	}
-	history := []store.Message{
-		{ID: 1, Role: "user", Content: "问", Status: "done"},
-		{ID: 2, Role: "assistant", Content: "结论", Status: "done", Trace: "拆分 channels"},
+	if f := gscFilter("device", "equals", "mobile"); f.Expression != "MOBILE" {
+		t.Fatal(f)
 	}
-	msgs := chatHistory(history, map[int64][]llm.Message{2: log}, 0)
-	if len(msgs) != 4 || msgs[1].ReasoningContent != "先查渠道" || msgs[3].Content != "结论" || msgs[3].ReasoningContent != "数据说明……" {
-		t.Fatalf("思考过程要原样带上，最终回答不能重复: %+v", msgs)
+	f := gscFilter("page", "equals", "/a.b")
+	re := regexp.MustCompile(f.Expression)
+	if f.Operator != "includingRegex" || !re.MatchString("https://example.test/a.b?q=1") || re.MatchString("https://example.test/axb") || re.MatchString("https://example.test/a.b/c") {
+		t.Fatal(f)
+	}
+}
+
+func TestLivePartialMetrics(t *testing.T) {
+	r := period.Resolve("today", time.Now(), time.UTC)
+	lines := trafficLines(r, metrics.Totals{Users: 40, NewUsers: 30, Sessions: 55, PV: 67}, metrics.Totals{Users: 27, Sessions: 34, Approx: true}, 1, 1, []string{"visitors", "new", "returning", "pages", "sessions", "engagement"})
+	if len(lines) != 7 {
+		t.Fatal(lines)
+	}
+	for _, line := range lines {
+		if strings.HasPrefix(line, "访客") || strings.HasPrefix(line, "访问次数") {
+			if !strings.Contains(line, "上期 ") {
+				t.Error(line)
+			}
+		} else if !strings.Contains(line, "无法比较") || strings.Contains(line, "上期 ") {
+			t.Error(line)
+		}
 	}
 }

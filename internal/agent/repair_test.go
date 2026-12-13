@@ -49,19 +49,19 @@ func TestParseOrRepair(t *testing.T) {
 	// 第一次就是合法的 JSON：不多调用
 	c, calls, _ := fakeAI(t, "不应该被调用")
 	res := &llm.RunResult{Content: "```json\n{\"headline\":\"访客涨了\",\"lede\":\"原因是搜索。\"}\n```"}
-	if got, ok := parseOrRepair(ctx, c, res, format, valid); !ok || got.Headline != "访客涨了" || calls.Load() != 0 {
+	if got, ok := parseOrRepair(ctx, c, res, format, "访客：100，上期 90", valid); !ok || got.Headline != "访客涨了" || calls.Load() != 0 {
 		t.Fatalf("合法的回答应该直接解析: ok=%v got=%+v calls=%d", ok, got, calls.Load())
 	}
 
-	// 模型用文字回答：让它整理一次，把原来的回答和格式要求都带上，token 也要记上
+	// 模型用文字回答：让它整理一次，只提交可信证据和格式要求，token 也要记上
 	c, calls, bodies := fakeAI(t, `{"headline":"访客涨了 12%","lede":"主要来自搜索。"}`)
 	res = &llm.RunResult{Content: "这段时间访客涨了 12%，主要来自搜索。", Usage: llm.Usage{PromptTokens: 1000, CompletionTokens: 50}}
-	got, ok := parseOrRepair(ctx, c, res, format, valid)
+	got, ok := parseOrRepair(ctx, c, res, format, "访客：100，上期 90", valid)
 	if !ok || got.Headline != "访客涨了 12%" || calls.Load() != 1 {
 		t.Fatalf("文字回答应该被整理成 JSON: ok=%v got=%+v calls=%d", ok, got, calls.Load())
 	}
-	if b := (*bodies)[0]; !strings.Contains(b, "访客涨了 12%，主要来自搜索。") || !strings.Contains(b, format) {
-		t.Errorf("整理请求里应该带上原来的回答和格式要求: %s", b)
+	if b := (*bodies)[0]; strings.Contains(b, "主要来自搜索。") || !strings.Contains(b, "访客：100，上期 90") || !strings.Contains(b, format) {
+		t.Errorf("整理请求应只带统计证据和格式要求: %s", b)
 	}
 	if res.Usage.PromptTokens != 1100 || res.Usage.CompletionTokens != 70 {
 		t.Errorf("整理用掉的 token 应该加进用量: %+v", res.Usage)
@@ -69,13 +69,13 @@ func TestParseOrRepair(t *testing.T) {
 
 	// JSON 合法但缺关键字段，也要整理
 	c, calls, _ = fakeAI(t, `{"headline":"补上了","lede":"x"}`)
-	if got, ok := parseOrRepair(ctx, c, &llm.RunResult{Content: `{"lede":"只有导语"}`}, format, valid); !ok || got.Headline != "补上了" || calls.Load() != 1 {
+	if got, ok := parseOrRepair(ctx, c, &llm.RunResult{Content: `{"lede":"只有导语"}`}, format, "访客：100，上期 90", valid); !ok || got.Headline != "补上了" || calls.Load() != 1 {
 		t.Fatalf("缺关键字段时应该整理: ok=%v got=%+v", ok, got)
 	}
 
 	// 整理之后还是不对：只试一次就放弃，返回空值
 	c, calls, _ = fakeAI(t, "抱歉，我还是没法输出 JSON。")
-	if got, ok := parseOrRepair(ctx, c, &llm.RunResult{Content: "文字回答"}, format, valid); ok || got.Headline != "" || calls.Load() != 1 {
+	if got, ok := parseOrRepair(ctx, c, &llm.RunResult{Content: "文字回答"}, format, "访客：100，上期 90", valid); ok || got.Headline != "" || calls.Load() != 1 {
 		t.Fatalf("整理失败应该返回 false，且只多调用一次: ok=%v got=%+v calls=%d", ok, got, calls.Load())
 	}
 }

@@ -13,7 +13,7 @@
     <div>
       <div class="site-title"><span class="fav">{{$s.Initial}}</span><h1>{{$s.Name}}</h1>{{status $d.Status}}</div>
       <div class="site-desc">
-        {{if $s.Description}}<span>给 AI 的背景：{{$s.Description}}</span>{{else}}<span>还没有写给 AI 的背景说明。写上网站是做什么的、你最在意什么，AI 的分析会准确很多。</span>{{end}}
+        {{if $s.Description}}<span>{{$s.Description}}</span>{{else}}<span>网站备注</span>{{end}}
         <a href="/settings?edit={{$s.ID}}#sites">编辑</a>
       </div>
     </div>

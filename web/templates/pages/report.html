@@ -12,7 +12,7 @@
     <div class="tools"><form method="post" action="/reports" hx-post="/reports" hx-swap="none"><input type="hidden" name="kind" value="{{$v.R.Kind}}"><input type="hidden" name="site" value="{{deref $v.R.SiteID}}"><button class="act main" type="submit">重新生成 <span class="arr">→</span></button></form></div>
   {{else}}
   <h1 class="headline">{{$v.C.Title}}</h1>
-  <p class="lede">{{bold $v.C.Lede}}</p>
+  <p class="lede stat-lines">{{bold $v.C.Lede}}</p>
   <div class="tools">
     <button class="act main" type="button" data-print>打印 / 导出 PDF <span class="arr">→</span></button>
     <a class="act" href="/chat{{if $v.R.SiteID}}?site={{deref $v.R.SiteID}}{{end}}">问 AI <span class="arr">→</span></a>
@@ -43,7 +43,7 @@
       <h3>{{.Title}}</h3>
       <p>{{bold .Body}}</p>
       {{if .Basis}}<div class="ev mono">依据：{{.Basis}}</div>{{end}}
-      {{with index $v.SiteNames .Site}}<div class="acts"><a class="act main" href="/sites/{{.}}">查看这个网站 <span class="arr">→</span></a></div>{{end}}
+      {{with or (deref $v.R.SiteID) .SiteID (index $v.SiteNames .Site)}}<div class="acts"><a class="act main" href="/sites/{{.}}">查看这个网站 <span class="arr">→</span></a></div>{{end}}
     </div>
     {{end}}
   </section>
@@ -61,14 +61,13 @@
 
   {{if $v.C.Reviews}}
   <section>
-    <h2>上期的建议，效果如何<span>勾选“已完成”的建议会在这里检查</span></h2>
+    <h2>上期待办进展<span>完成记录无法单独证明改动效果</span></h2>
     <div class="tbl-wrap"><table class="tbl">
-      <tr><th class="l">建议</th><th class="l">状态</th><th>改动前 → 现在</th><th class="l">判断</th></tr>
+      <tr><th class="l">建议</th><th class="l">状态</th><th class="l">备注</th></tr>
       {{range $v.C.Reviews}}
       <tr><td class="why"><span class="t1">{{if .Site}}{{.Site}}：{{end}}{{.Text}}</span></td>
         <td class="l">{{if eq .Status "done"}}<span class="st">{{icon "ok"}}{{.DoneAt}} 完成</span>{{else}}<span class="st">{{icon "pending"}}未完成</span>{{end}}</td>
-        <td>{{if .Before}}{{.Before}} → <b>{{.After}}</b>{{else}}—{{end}}</td>
-        <td class="why">{{verdict .Verdict}} {{.Note}}</td></tr>
+        <td class="why">{{if .Before}}{{.Before}} → <b>{{.After}}</b> {{verdict .Verdict}} {{end}}{{if .Note}}{{.Note}}{{else if not .Before}}—{{end}}</td></tr>
       {{end}}
     </table></div>
   </section>
@@ -89,11 +88,11 @@
 
   {{if $v.C.Next}}
   <section>
-    <h2>下期建议<span>点“加入待办”后，下期报告会检查效果</span></h2>
+    <h2>下期建议<span>开启待办回顾后，下期报告会列出完成情况</span></h2>
     <ol class="next">
       {{range $v.C.Next}}
       <li><span class="tx">{{if .Site}}{{.Site}}：{{end}}{{.Text}}<small>{{.Why}}</small></span>
-        <form hx-post="/todos" hx-swap="outerHTML"><input type="hidden" name="text" value="{{.Text}}"><input type="hidden" name="why" value="{{.Why}}"><input type="hidden" name="report_id" value="{{$v.R.ID}}"><input type="hidden" name="site_id" value="{{with index $v.SiteNames .Site}}{{.}}{{else}}{{.SiteID}}{{end}}"><button class="btn sm" type="submit">加入待办</button></form></li>
+        <form hx-post="/todos" hx-swap="outerHTML"><input type="hidden" name="text" value="{{.Text}}"><input type="hidden" name="why" value="{{.Why}}"><input type="hidden" name="report_id" value="{{$v.R.ID}}"><input type="hidden" name="site_id" value="{{or (deref $v.R.SiteID) .SiteID (index $v.SiteNames .Site)}}"><button class="btn sm" type="submit">加入待办</button></form></li>
       {{end}}
     </ol>
   </section>
@@ -101,8 +100,9 @@
 
   <div class="meta mono">
     {{if hasPrefix $v.R.Model "示例"}}演示示例：按演示数据里的数字和提醒写成，不是 AI 生成；真实账号里由 AI 分析你的数据后写出。<br>
+    {{else if eq $v.R.Model "本地统计"}}本地统计 · {{clock $v.R.CreatedAt}} · 本次未扣积分<br>
     {{else}}由 {{$v.R.Model}} 于 {{clock $v.R.CreatedAt}} 生成 · 输入 {{num $v.R.TokensIn}} tokens，输出 {{num $v.R.TokensOut}} tokens<br>{{end}}
-    报告中的数字都来自 Google Analytics 和 Search Console；“原因”是 AI 的推断，已标注置信度。
+    报告中的数字来自 Google Analytics 和 Search Console。{{if $v.C.Stories}}原因分析是 AI 的推断，请结合实际改动核实。{{end}}
     {{if $v.R.Trace}}<details class="trace"><summary>AI 查询了 {{len (lines $v.R.Trace)}} 次数据</summary><pre>{{$v.R.Trace}}</pre></details>{{end}}
   </div>
   {{end}}

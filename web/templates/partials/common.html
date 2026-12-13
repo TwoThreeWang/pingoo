@@ -39,10 +39,10 @@
     <p class="lede">{{.AIMsg}} 下面的数字和“需要关注”不依赖 AI，已经可以用了。</p>
     {{if not (contains .AIMsg "演示")}}<div class="lead-acts"><a class="act main" href="/settings#ai">AI 与积分 <span class="arr">→</span></a></div>{{end}}
   {{else if .Content.Headline}}
-    <div class="kicker mono"><span class="dia"></span><span>{{.Range.Kicker}}摘要 · {{if hasPrefix .Insight.Model "示例"}}演示示例，不是 AI 生成{{else}}AI 生成于 {{clock .Insight.CreatedAt}}{{end}}{{if .Outdated}} · 基于 {{md .Insight.PeriodStart}} – {{md .Insight.PeriodEnd}} 的数据{{end}}</span>
+    <div class="kicker mono"><span class="dia"></span><span>{{.Range.Kicker}}摘要 · {{if hasPrefix .Insight.Model "示例"}}演示示例，不是 AI 生成{{else if eq .Insight.Model "本地统计"}}本地统计 · {{clock .Insight.CreatedAt}}{{else}}AI 生成于 {{clock .Insight.CreatedAt}}{{end}}{{if .Outdated}} · 基于 {{md .Insight.PeriodStart}} – {{md .Insight.PeriodEnd}} 的数据{{end}}</span>
       {{if .Running}}<span>· 正在重新生成…</span>{{else if not .NoAI}}<span>·</span><button hx-post="{{.RegenURL}}" hx-target="#ov-insight" hx-swap="innerHTML">{{if .Outdated}}按最新数据重新生成{{else}}重新生成{{end}}</button>{{end}}</div>
     <h1 class="headline">{{.Content.Headline}}</h1>
-    <p class="lede">{{bold .Content.Lede}}</p>
+    <p class="lede stat-lines">{{bold .Content.Lede}}</p>
     <div class="lead-acts">
       <a class="act main" href="/reports">阅读完整报告 <span class="arr">→</span></a>
       <a class="act" href="/chat">追问 AI <span class="arr">→</span></a>

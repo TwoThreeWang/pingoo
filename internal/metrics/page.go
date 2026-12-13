@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"context"
+	"strings"
 
 	"pingoo/internal/period"
 	"pingoo/internal/store"
@@ -28,6 +29,7 @@ type PageAnalysis struct {
 	SearchRange          period.Range
 	Series               Series
 	Sources              []PageSource
+	SourceSessions       map[string]int // raw sessionSource, before display labels merge different sources
 	Queries              []QueryRow
 }
 
@@ -66,6 +68,7 @@ func (m *Svc) PageAnalysis(ctx context.Context, site store.Site, r period.Range,
 	rows, err := m.Store.Pool.Query(ctx, `SELECT channel, source, sum(sessions), sum(engaged_sessions) FROM ga_daily_landing
 		WHERE site_id=$1 AND path=$2 AND date BETWEEN $3 AND $4 GROUP BY channel, source ORDER BY 3 DESC`, site.ID, path, r.Start, r.End)
 	if err == nil {
+		p.SourceSessions = map[string]int{}
 		agg := map[string]*PageSource{}
 		eng := map[string]float64{}
 		var order []string
@@ -76,6 +79,7 @@ func (m *Svc) PageAnalysis(ctx context.Context, site store.Site, r period.Range,
 			if rows.Scan(&ch, &src, &n, &e) != nil {
 				continue
 			}
+			p.SourceSessions[strings.ToLower(src)] += int(n)
 			l := SourceLabel(ch, src)
 			if agg[l] == nil {
 				agg[l] = &PageSource{Label: l}

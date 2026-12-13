@@ -5,20 +5,20 @@
   <h2 class="headline">AI 洞察会告诉你发生了什么、为什么，以及下一步做什么。</h2>
   <p class="say" style="margin-top:0">{{.AIMsg}} 下面的指标、内容、来源、搜索数据都不依赖 AI，已经可以用了。{{if not (contains .AIMsg "演示")}}<a class="tlink" href="/settings#ai">AI 与积分 →</a>{{end}}</p>
 {{else if .Content.Headline}}
-  <div class="kicker mono"><span class="dia"></span><span>{{.Range.Kicker}}洞察 · {{if hasPrefix .Insight.Model "示例"}}演示示例，不是 AI 生成{{else}}AI 生成于 {{clock .Insight.CreatedAt}}{{end}}{{if .Outdated}} · 基于 {{md .Insight.PeriodStart}} – {{md .Insight.PeriodEnd}} 的数据{{end}}</span>
+  <div class="kicker mono"><span class="dia"></span><span>{{.Range.Kicker}}洞察 · {{if hasPrefix .Insight.Model "示例"}}演示示例，不是 AI 生成{{else if eq .Insight.Model "本地统计"}}本地统计 · {{clock .Insight.CreatedAt}}{{else}}AI 生成于 {{clock .Insight.CreatedAt}}{{end}}{{if .Outdated}} · 基于 {{md .Insight.PeriodStart}} – {{md .Insight.PeriodEnd}} 的数据{{end}}</span>
     {{if .Running}}<span>· 正在重新生成…</span>{{else if not .NoAI}}<span>·</span><button hx-post="{{.RegenURL}}" hx-target="#insight-body" hx-swap="innerHTML">{{if .Outdated}}按最新数据重新生成{{else}}重新生成{{end}}</button>{{end}}</div>
   <h2 class="headline">{{.Content.Headline}}</h2>
-  <p class="say" style="margin-top:0">{{bold .Content.Lede}}</p>
+  <p class="say stat-lines" style="margin-top:0">{{bold .Content.Lede}}</p>
   {{if .Content.Items}}
   <div class="insights">
-    {{range .Content.Items}}
+    {{range $i, $item := .Content.Items}}
     <article class="ins">
       {{if eq .Type "good"}}<span class="st">{{icon "good"}}亮点</span>{{else if eq .Type "warn"}}<span class="st">{{icon "warn"}}问题</span>{{else}}<span class="st">{{icon "chance"}}机会</span>{{end}}
       <h3>{{.Title}}</h3>
       <div class="ev">{{bold .Evidence}}{{if .Guess}}<span class="guess">推测</span>{{end}}</div>
       <div class="acts">
         {{if .SignalID}}<button class="act main" data-diagnose="/sites/{{$.SiteID}}/diagnose?signal={{.SignalID}}">深入分析 <span class="arr">→</span></button>
-        {{else}}<button class="act main" data-diagnose="/sites/{{$.SiteID}}/diagnose?question={{q .Title}}&title={{q .Title}}">深入分析 <span class="arr">→</span></button>{{end}}
+        {{else}}<button class="act main" data-diagnose="/sites/{{$.SiteID}}/diagnose?insight={{$.Insight.ID}}&amp;item={{$i}}">深入分析 <span class="arr">→</span></button>{{end}}
         {{if .Section}}<a class="act" href="#{{.Section}}" data-goto="{{.Section}}">查看数据 <span class="arr">→</span></a>{{end}}
       </div>
     </article>
@@ -27,7 +27,7 @@
   {{end}}
   {{if .Todos}}
   <div class="todo">
-    <div class="sec-h" style="border-bottom-color:var(--line)"><h2 style="font-size:15px">接下来做什么<small>AI 建议 · 勾选完成后，下一期报告会检查效果</small></h2></div>
+    <div class="sec-h" style="border-bottom-color:var(--line)"><h2 style="font-size:15px">接下来做什么<small>AI 建议 · 可在报告设置中开启待办回顾</small></h2></div>
     <ol>
       {{range .Todos}}
       <li><input type="checkbox" name="done" {{if eq .Status "done"}}checked{{end}} hx-post="/todos/{{.ID}}" hx-trigger="change" hx-swap="none" aria-label="标记完成">
@@ -42,12 +42,12 @@
 {{else if .Manual}}
   <div class="kicker mono"><span class="dia"></span>{{.Range.Kicker}}洞察</div>
   <h2 class="headline">这段时间还没有 AI 洞察。</h2>
-  <p class="say" style="margin-top:0">为了节省 AI 用量，只有“7 天”的洞察会每天自动生成。下面的指标、内容、来源、搜索数据都已经是这段时间的；需要洞察的话点一下，大约 30～60 秒。</p>
+  <p class="say stat-lines" style="margin-top:0">为了节省 AI 用量，只有“7 天”的洞察会每天自动生成。下面的指标、内容、来源、搜索数据都已经是这段时间的；需要洞察的话点一下，大约 30～60 秒。</p>
   <button class="act main" hx-post="{{.RegenURL}}" hx-target="#insight-body" hx-swap="innerHTML">生成洞察 <span class="arr">→</span></button>
 {{else}}
   <div class="kicker mono"><span class="dia"></span>{{.Range.Kicker}}洞察</div>
   <h2 class="headline">洞察没能生成。</h2>
-  <p class="say" style="margin-top:0">{{if .Error}}{{.Error}}{{else}}还没有生成过洞察。{{end}}</p>
+  <p class="say stat-lines" style="margin-top:0">{{if .Error}}{{.Error}}{{else}}还没有生成过洞察。{{end}}</p>
   <button class="act main" hx-post="{{.RegenURL}}" hx-target="#insight-body" hx-swap="innerHTML">重新生成 <span class="arr">→</span></button>
 {{end}}
 </div>
@@ -268,7 +268,7 @@
     {{range .D.Steps}}<div class="step"><div class="ic">{{icon "ok"}}</div><div><div class="s1">{{.Title}}</div>{{if .Detail}}<div class="s2 mono">{{.Detail}}</div>{{end}}</div></div>{{end}}
     <p class="err">{{.Error}}</p>
   {{else if .Result.Conclusion}}
-    {{range .Result.Steps}}<div class="step"><div class="ic">{{icon "ok"}}</div><div><div class="s1">{{.Title}}</div><div class="s2">{{bold .Detail}}</div></div></div>{{end}}
+    {{range .Result.Steps}}<div class="step"><div class="ic">{{icon "ok"}}</div><div><div class="s1">{{.Title}}</div><div class="s2 stat-lines">{{bold .Detail}}</div></div></div>{{end}}
     <div class="concl">
       <div class="lab"><span>结论</span><span class="conf">{{$c := confBars .Result.Confidence}}{{range $i := seq 3}}<i class="{{if lt $i $c}}on{{end}}"></i>{{end}}</span><span>置信度{{confLabel .Result.Confidence}}</span></div>
       <p>{{.Result.Conclusion}}{{if .Result.Caveat}}<span class="caveat">{{.Result.Caveat}}</span>{{end}}</p>

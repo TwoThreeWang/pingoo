@@ -21,21 +21,13 @@ import (
 type Message struct {
 	Role       string     `json:"role"`
 	Content    string     `json:"content"`
+	Refusal    string     `json:"refusal,omitempty"`
 	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string     `json:"tool_call_id,omitempty"`
 	Name       string     `json:"name,omitempty"`
 	// ReasoningContent 是模型的思考过程。只有要求把它原样传回去的服务商才保留（见 Client.KeepReasoning），
 	// 其他服务商收到回答就丢掉：传回去要么被忽略，要么白白多算输入。
 	ReasoningContent string `json:"reasoning_content,omitempty"`
-}
-
-// Chars 是这条消息大致占多少字（正文、思考过程加上工具调用的参数），用来估算一段对话有多长。
-func (m Message) Chars() int {
-	n := len([]rune(m.Content)) + len([]rune(m.ReasoningContent))
-	for _, tc := range m.ToolCalls {
-		n += len(tc.Function.Name) + len([]rune(tc.Function.Arguments))
-	}
-	return n
 }
 
 type ToolCall struct {
@@ -388,6 +380,15 @@ func (c *Client) Chat(ctx context.Context, req Request) (*Response, error) {
 			c.logCall(began, st, nil, err)
 			continue
 		}
+		if status >= 300 {
+			var blocked struct {
+				Error *apiError `json:"error"`
+				Usage Usage     `json:"usage"`
+			}
+			if json.Unmarshal(data, &blocked) == nil && blocked.Error != nil && blocked.Error.filtered() {
+				return &Response{FinishReason: "content_filter", Usage: blocked.Usage}, nil
+			}
+		}
 		if status == 429 || status >= 500 {
 			lastErr = apiErr(status, data)
 			c.logCall(began, st, nil, lastErr)
@@ -472,6 +473,9 @@ func (c *Client) Chat(ctx context.Context, req Request) (*Response, error) {
 			lastErr = fmt.Errorf("AI 接口返回的内容不完整（%s），已重试 3 次", describeBody(data))
 			continue
 		}
+		if out.Error != nil && out.Error.filtered() {
+			return &Response{FinishReason: "content_filter", Usage: out.Usage}, nil
+		}
 		if out.Error != nil && out.Error.Message != "" {
 			lastErr = fmt.Errorf("AI 接口出错：%s", out.Error.Message)
 			continue
@@ -492,6 +496,9 @@ func (c *Client) Chat(ctx context.Context, req Request) (*Response, error) {
 			u = Usage{PromptTokens: EstimateTokens(string(raw)), CompletionTokens: EstimateTokens(gen), Estimated: true}
 		}
 		m.Content = StripThinking(m.Content)
+		if m.Refusal != "" || ch.FinishReason == "safety" || textRefusal(m.Content) {
+			ch.FinishReason = "content_filter"
+		}
 		if !c.KeepReasoning {
 			m.ReasoningContent = ""
 		}
@@ -593,7 +600,7 @@ func (c *Client) post(ctx context.Context, raw []byte) (status int, data []byte,
 		if json.Unmarshal(payload, &ch) != nil {
 			continue
 		}
-		if ch.Error != nil && ch.Error.Message != "" {
+		if ch.Error != nil {
 			out.Error = ch.Error
 		}
 		if ch.Model != "" {
@@ -610,6 +617,9 @@ func (c *Client) post(ctx context.Context, raw []byte) (status int, data []byte,
 			if st.answer == 0 && (d.Content != "" || len(d.ToolCalls) > 0) {
 				st.answer = time.Since(began)
 			}
+			if d.Refusal != "" {
+				choice.Message.Refusal = "refused"
+			}
 			content.WriteString(d.Content)
 			thinking.WriteString(d.ReasoningContent)
 			reasoning.WriteString(d.Reasoning)
@@ -625,7 +635,7 @@ func (c *Client) post(ctx context.Context, raw []byte) (status int, data []byte,
 	if err := sc.Err(); err != nil {
 		return fail(err)
 	}
-	if out.Error == nil && !finished {
+	if out.Error == nil && !finished && choice.Message.Refusal == "" {
 		return 0, nil, st, errors.New("AI 接口的回答中途断开了")
 	}
 	choice.Message.Role = "assistant"
@@ -637,7 +647,7 @@ func (c *Client) post(ctx context.Context, raw []byte) (status int, data []byte,
 			choice.Message.ToolCalls[i].Type = "function"
 		}
 	}
-	if choice.FinishReason != "" || choice.Message.Content != "" || choice.Message.ReasoningContent != "" || choice.Reasoning != "" || len(choice.Message.ToolCalls) > 0 {
+	if choice.FinishReason != "" || choice.Message.Refusal != "" || choice.Message.Content != "" || choice.Message.ReasoningContent != "" || choice.Reasoning != "" || len(choice.Message.ToolCalls) > 0 {
 		out.Choices = []assembledChoice{choice}
 	}
 	data, _ = json.Marshal(out)
@@ -653,6 +663,7 @@ type streamChunk struct {
 	Choices []struct {
 		Delta struct {
 			Content          string          `json:"content"`
+			Refusal          string          `json:"refusal"`
 			ReasoningContent string          `json:"reasoning_content"`
 			Reasoning        string          `json:"reasoning"`
 			ToolCalls        []toolCallDelta `json:"tool_calls"`
@@ -673,8 +684,31 @@ type toolCallDelta struct {
 	} `json:"function"`
 }
 
+func textRefusal(content string) bool {
+	s := strings.ToLower(strings.TrimSpace(content))
+	for _, prefix := range []string{"the request was rejected because it was considered high risk", "sorry, i cannot assist with this request", "i cannot help with that request", "抱歉，我无法回答这个问题", "抱歉，我不能协助处理该请求", "对不起，我无法回答这个问题"} {
+		if strings.HasPrefix(s, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e apiError) filtered() bool {
+	s := strings.ToLower(e.Message + " " + string(e.Code) + " " + e.Type + " " + string(e.Inner))
+	for _, key := range []string{"content_filter", "contentfilter", "responsibleaipolicyviolation", "data_inspection_failed", "datainspectionfailed", "inappropriate content", "content_policy_violation", "sensitive content", "内容审核", "safety policy", "sensitive_words_detected"} {
+		if strings.Contains(s, key) {
+			return true
+		}
+	}
+	return false
+}
+
 type apiError struct {
-	Message string `json:"message"`
+	Code    json.RawMessage `json:"code,omitempty"`
+	Type    string          `json:"type,omitempty"`
+	Inner   json.RawMessage `json:"innererror,omitempty"`
+	Message string          `json:"message"`
 }
 
 // assembled 是把流式的各段拼起来之后的样子，字段和一次性返回的响应一样。
@@ -791,17 +825,14 @@ type Agent struct {
 }
 
 type RunResult struct {
-	Content string
-	Trace   []string
-	Usage   Usage
-	// Messages 是这次任务里新增的工具往来（模型发起调用的那几条消息和工具结果），原样保留。
-	// 问答把它存下来，下一个问题接着用：不用重查，而且和上一轮发出去的内容一字不差，能命中提示缓存。
-	Messages []Message
+	ToolResults []string // Successful, clipped tool outputs only. Excludes traces, arguments and model text.
+	Content     string
+	Trace       []string
+	Usage       Usage
 }
 
-// ErrContentFilter 表示服务商的内容安全审核拦截了请求（finish_reason 是 content_filter），重试一次还是被拦。
-// 这时返回的“回答”只是一句拒绝提示，不能当成分析结果；但前面查数据用掉的 token 是实打实花了的，调用方照常计费。
-var ErrContentFilter = errors.New("AI 服务商的内容安全审核拦截了这次请求（网站的页面标题、搜索词里可能有它认为敏感的内容），没有拿到分析结果。已经用掉的 token 照常计费。可以再试一次，或者在设置里换一个模型")
+// ErrContentFilter stops the run immediately; callers can present locally computed evidence.
+var ErrContentFilter = errors.New("服务商没有返回分析结果（内容审核）")
 
 const (
 	wrapUpMsg   = "数据已经足够了，请不要再调用工具，直接给出最终回答。"
@@ -812,7 +843,6 @@ const (
 // Run 执行“模型 → 工具 → 模型”的循环，直到模型给出最终回答。
 func (a *Agent) Run(ctx context.Context, msgs []Message) (*RunResult, error) {
 	res := &RunResult{}
-	start := len(msgs)
 	empties := 0
 	calls := 0
 	max := a.MaxSteps
@@ -823,7 +853,6 @@ func (a *Agent) Run(ctx context.Context, msgs []Message) (*RunResult, error) {
 	// 工具定义排在提示的前面，一去掉，整段对话就和前几轮对不上，提示缓存全部失效，而收尾这一轮恰好是最长的。
 	// 接口不认 none、模型还要查，下一轮才真的不给工具（forced）。
 	wrapped, forced := false, false
-	filtered := false         // 被内容审核拦过一次了
 	lastPrompt := 0           // 上一次调用的输入 token 数（接口返回的）
 	cachedBefore := false     // 这次任务里有没有命中过提示缓存
 	seen := map[string]bool{} // 已经成功执行过的查询（工具名 + 参数）
@@ -853,13 +882,7 @@ func (a *Agent) Run(ctx context.Context, msgs []Message) (*RunResult, error) {
 		}
 		res.Usage.Add(resp.Usage)
 		m := resp.Message
-		if resp.FinishReason == "content_filter" && len(m.ToolCalls) == 0 {
-			// 审核不是每次都拦同样的内容：原样再发一次常常就过了，比整个任务作废划算
-			if !filtered {
-				filtered = true
-				step--
-				continue
-			}
+		if resp.FinishReason == "content_filter" {
 			return res, ErrContentFilter
 		}
 		if len(m.ToolCalls) == 0 {
@@ -882,16 +905,6 @@ func (a *Agent) Run(ctx context.Context, msgs []Message) (*RunResult, error) {
 					return res, fmt.Errorf("AI 的回答被截断了（模型 %s 输出长度超出限制），可以换一个模型再试", who)
 				}
 				return res, fmt.Errorf("AI 连续 3 次没有给出回答（模型 %s，结束原因 %s），可以稍后再试或换一个模型", who, resp.FinishReason)
-			}
-			for _, x := range msgs[start:] {
-				if x.Role != "user" { // 催模型收尾的那几句不算工具往来
-					res.Messages = append(res.Messages, x)
-				}
-			}
-			if m.ReasoningContent != "" {
-				// 要回传思考过程的服务商：最终回答的那一段思考也得留着，下一个问题要原样带上
-				m.Role = "assistant"
-				res.Messages = append(res.Messages, m)
 			}
 			return res, nil
 		}
@@ -930,25 +943,27 @@ func (a *Agent) Run(ctx context.Context, msgs []Message) (*RunResult, error) {
 					args = json.RawMessage("{}")
 				}
 				if a.OnTool != nil {
-					a.OnTool(tc.Function.Name, describeCall(tc.Function.Name, args), false)
+					a.OnTool(tc.Function.Name, "", false)
 				}
 				var err error
 				out, trace, err = h(ctx, args)
 				if err != nil {
-					out = "错误：" + err.Error()
+					out = clip("错误："+err.Error(), maxToolResult)
 					if trace == "" {
 						trace = tc.Function.Name
 					}
 					trace += "  → 失败：" + err.Error()
 				} else {
 					seen[key] = true
+					out = clip(out, maxToolResult)
+					res.ToolResults = append(res.ToolResults, tc.Function.Name+"\n"+out)
 				}
 				if a.OnTool != nil {
 					a.OnTool(tc.Function.Name, trace, true)
 				}
 			}
 			res.Trace = append(res.Trace, trace)
-			reply(clip(out, maxToolResult))
+			reply(out)
 		}
 	}
 	return res, errors.New("AI 调用工具的次数太多，已停止")
@@ -964,14 +979,6 @@ func clip(s string, n int) string {
 		return s
 	}
 	return string(r[:n]) + "\n…（结果太长，已截断。需要的话缩小日期范围或加过滤条件再查）"
-}
-
-func describeCall(name string, args json.RawMessage) string {
-	s := string(args)
-	if len(s) > 160 {
-		s = s[:160] + "…"
-	}
-	return name + " " + s
 }
 
 // ExtractJSON 从模型回答里取出 JSON（兼容 ```json 代码块和前后多余文字）。

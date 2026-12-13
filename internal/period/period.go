@@ -16,7 +16,7 @@ type Range struct {
 	Days      int
 	Hourly    bool // 今天、昨天按小时画图
 	IsCustom  bool // 站长自己选的起止日期（Key 形如 2026-10-01_2026-10-31）
-	// Compare 是对比期的算法：空表示紧挨着的上一段等长时间；CompareYoY 表示去年同期。
+	// Compare 是对比期的算法：空表示紧挨着的上一段等长时间，另支持去年同期和上月同期。
 	Compare string
 	Live    bool // 今天：数据还没同步，需要实时查 GA
 	NowHour int  // 今天已经过去的小时数
@@ -42,6 +42,9 @@ const MaxCustomDays = 366
 // CompareYoY 表示和去年同期对比。
 const CompareYoY = "yoy"
 
+// CompareMonth compares completed month-to-date days with the same dates last month.
+const CompareMonth = "month"
+
 // yoyShift 是“去年同期”往前挪的天数：52 周整。这样对比期和本期的星期几是对齐的
 // （周一对周一），不会因为今年多一个周末就显得涨了或跌了。
 const yoyShift = 364
@@ -64,6 +67,11 @@ func ParseCustomKey(key string, loc *time.Location) (start, end time.Time, ok bo
 
 // setPrev 按 Compare 重新算对比期。Start / End / Days 变了之后都要调用。
 func (r *Range) setPrev() {
+	if r.Compare == CompareMonth && !r.Hourly && r.Start.Month() == r.End.Month() && r.End.Day() <= r.Start.AddDate(0, 0, -r.Start.Day()).Day() {
+		r.PrevStart = r.Start.AddDate(0, -1, 0)
+		r.PrevEnd = r.End.AddDate(0, -1, 0)
+		return
+	}
 	if r.Compare == CompareYoY && !r.Hourly {
 		r.PrevStart = r.Start.AddDate(0, 0, -yoyShift)
 		r.PrevEnd = r.End.AddDate(0, 0, -yoyShift)
@@ -74,7 +82,7 @@ func (r *Range) setPrev() {
 	r.PrevStart = r.Start.AddDate(0, 0, -r.Days)
 }
 
-// WithCompare 换一种对比方式（"" 或 CompareYoY）。今天、昨天按小时对比，不支持去年同期。
+// WithCompare 换一种对比方式。今天、昨天按小时对比，不支持去年同期。
 func (r Range) WithCompare(mode string) Range {
 	x := r
 	x.Compare = mode

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -680,15 +681,23 @@ func (s *Server) diagnoseStart(w http.ResponseWriter, r *http.Request) {
 		s.part(w, "diagnosis", diagnosisView{NoAI: true, Error: st.Msg})
 		return
 	}
-	// 标题和问题都会写进给 AI 的提示里，限制长度（表单可以被随意改，不能只靠页面上的输入框）
+	// 标题保存在本地；分析问题在服务端解析，并限制表单输入长度。
 	title := truncate(strings.TrimSpace(r.FormValue("title")), 120)
 	question := title
 	target := map[string]any{}
 	if sid := formID(r, "signal"); sid > 0 {
-		if sig, err := s.Store.SignalByID(ctx, sid); err == nil {
-			title = "为什么：" + sig.Title
-			question = fmt.Sprintf("规则引擎在 %s 检测到：%s。请找出原因。", period.D(sig.EventDate), sig.Title)
-			target = map[string]any{"signal_id": sig.ID, "kind": sig.Kind, "date": period.D(sig.EventDate), "evidence": sig.Evidence}
+		target["signal_id"] = sid
+	} else if r.FormValue("insight") != "" {
+		idx, err := strconv.Atoi(r.FormValue("item"))
+		if err != nil || idx < 0 {
+			s.part(w, "diagnosis", diagnosisView{Error: "无效的洞察编号"})
+			return
+		}
+		target["insight_id"], target["item"] = formID(r, "insight"), idx
+	} else if key := r.FormValue("range"); period.Valid(key) {
+		target["range"] = key
+		if p := r.FormValue("path"); strings.HasPrefix(p, "/") && len(p) <= 2048 {
+			target["path"] = p
 		}
 	}
 	if q := strings.TrimSpace(r.FormValue("question")); q != "" {
@@ -745,7 +754,7 @@ func (s *Server) todoToggle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if done {
-		toast(w, "记下了，下一期报告会对比改动前后的数据")
+		toast(w, "已记录完成时间")
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -760,7 +769,7 @@ func (s *Server) todoAdd(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	toast(w, "已加入待办，下一期报告会检查效果")
+	toast(w, "已加入待办")
 	w.Write([]byte(`<button class="btn sm added" disabled>已加入 ✓</button>`))
 }
 
@@ -840,7 +849,8 @@ func (s *Server) sitePageAnalysis(w http.ResponseWriter, r *http.Request) {
 	name := metrics.BookTitle(p.Title, p.Path)
 	q := url.Values{}
 	q.Set("title", "分析页面："+name)
-	q.Set("question", fmt.Sprintf("请分析页面 %s（路径 %s）在 %s 到 %s 的表现：流量从哪来、和上一期相比为什么涨或跌、搜索表现怎么样，以及最值得做的 2~3 个改进。", name, p.Path, period.D(rg.Start), period.D(rg.End)))
+	q.Set("path", p.Path)
+	q.Set("range", period.CustomKey(rg.Start, rg.End))
 	v.Diagnose = fmt.Sprintf("/sites/%d/diagnose?%s", site.ID, q.Encode())
 	title := p.Path
 	if p.Title != "" {

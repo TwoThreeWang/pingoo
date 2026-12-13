@@ -119,6 +119,15 @@ func (s *Store) FinishInsight(ctx context.Context, id int64, content any, trace,
 	return err
 }
 
+// InsightCard reads the original card even if a newer insight has since been generated.
+func (s *Store) InsightCard(ctx context.Context, siteID, id int64, index int) (json.RawMessage, time.Time, time.Time, error) {
+	var data json.RawMessage
+	var start, end time.Time
+	err := s.Pool.QueryRow(ctx, `SELECT content->'items'->($4::int),period_start,period_end FROM insights
+		WHERE user_id=$1 AND site_id=$2 AND id=$3 AND status='done' AND $4::int>=0`, UserID(ctx), siteID, id, index).Scan(&data, &start, &end)
+	return data, start, end, notFound(err)
+}
+
 // LatestInsight 返回某个网站（nil 表示全部网站）某个日期范围最新的一条洞察。
 func (s *Store) LatestInsight(ctx context.Context, siteID *int64, rangeKey string) (Insight, error) {
 	var x Insight
@@ -373,6 +382,7 @@ type Conversation struct {
 }
 
 type Message struct {
+	ChatPlan       json.RawMessage `json:"-"` // 仅最终写回时设置，页面不读历史查询条件
 	ID             int64
 	ConversationID int64
 	Role           string
@@ -471,40 +481,20 @@ func (s *Store) AddMessage(ctx context.Context, m Message) (int64, error) {
 func (s *Store) UpdateMessage(ctx context.Context, m Message) error {
 	steps, _ := json.Marshal(nonNil(m.Steps))
 	fu, _ := json.Marshal(nonNilS(m.Followups))
-	_, err := s.Pool.Exec(ctx, `UPDATE messages SET content=$2,steps=$3,followups=$4,trace=$5,status=$6,error=$7 WHERE id=$1`,
-		m.ID, m.Content, steps, fu, m.Trace, m.Status, m.Error)
+	_, err := s.Pool.Exec(ctx, `UPDATE messages SET content=$2,steps=$3,followups=$4,trace=$5,status=$6,error=$7,tool_log=coalesce($8::jsonb,tool_log) WHERE id=$1`,
+		m.ID, m.Content, steps, fu, m.Trace, m.Status, m.Error, []byte(m.ChatPlan))
 	return err
 }
 
-// ToolLogs 返回对话里每条回答留下的工具往来（消息 id → 原样的 JSON 数组），没有的不在结果里。
-// 单独读：它比正文大得多，页面显示对话时用不着。
-func (s *Store) ToolLogs(ctx context.Context, convID int64) (map[int64]json.RawMessage, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT id, tool_log FROM messages WHERE conversation_id=$1 AND tool_log <> '[]'::jsonb
-		AND conversation_id IN (SELECT id FROM conversations WHERE user_id=$2)`, convID, UserID(ctx))
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[int64]json.RawMessage{}
-	for rows.Next() {
-		var id int64
-		var raw []byte
-		if err := rows.Scan(&id, &raw); err != nil {
-			return nil, err
-		}
-		out[id] = raw
-	}
-	return out, rows.Err()
-}
-
-// SetToolLog 保存一条回答的工具往来；raw 为空表示清掉（对话太长时旧的只留 trace）。
-func (s *Store) SetToolLog(ctx context.Context, msgID int64, raw json.RawMessage) error {
-	if len(raw) == 0 {
-		raw = json.RawMessage("[]")
-	}
-	_, err := s.Pool.Exec(ctx, `UPDATE messages SET tool_log=$2 WHERE id=$1
-		AND conversation_id IN (SELECT id FROM conversations WHERE user_id=$3)`, msgID, []byte(raw), UserID(ctx))
-	return err
+// ChatInput only reads the current question and the last completed turn's
+// local query plan. Legacy arrays contained raw tool traffic and are ignored.
+func (s *Store) ChatInput(ctx context.Context, convID, msgID int64) (string, json.RawMessage, error) {
+	var q string
+	var plan []byte
+	err := s.Pool.QueryRow(ctx, `SELECT m.content,coalesce((SELECT CASE WHEN jsonb_typeof(a.tool_log)='object' THEN a.tool_log END FROM messages a
+	WHERE a.conversation_id=m.conversation_id AND a.id<m.id AND a.role='assistant' AND a.status='done' ORDER BY a.id DESC LIMIT 1),'{}')
+	FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE c.user_id=$1 AND c.id=$2 AND m.id<$3 AND m.role='user' ORDER BY m.id DESC LIMIT 1`, UserID(ctx), convID, msgID).Scan(&q, &plan)
+	return q, plan, err
 }
 
 func nonNil(s []Step) []Step {

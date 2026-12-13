@@ -227,10 +227,6 @@ func (m AIModel) Effort(kind string) string {
 // KeepReasoning 表示这家服务商要求把思考过程原样传回去（见 llm.KeepsReasoning）。
 func (m AIModel) KeepReasoning() bool { return llm.KeepsReasoning(m.ThinkingStyle, m.BaseURL) }
 
-// CacheCheap 表示命中提示缓存的输入几乎不要钱（不到原价的 5%，例如 MiMo 是 2%），或者模型本身免费。
-// 这时多带几轮之前查到的数据很划算；缓存价是原价 10%～20% 的服务商（通义千问、DeepSeek）就要少带。
-func (m AIModel) CacheCheap() bool { return m.PriceIn <= 0 || m.PriceCache <= 0.05*m.PriceIn }
-
 // Thinking 返回做某类任务时要带的思考参数（这家服务商不控制思考时是 nil）。
 func (m AIModel) Thinking(kind string) map[string]any {
 	return llm.ThinkingParams(m.ThinkingStyle, m.BaseURL, m.Effort(kind))

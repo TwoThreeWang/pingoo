@@ -723,6 +723,9 @@ func TestE2EBilling(t *testing.T) {
 	e := newE2E(t)
 	ctx := context.Background()
 	uid := e.newUser("payer@example.com")
+	if _, err := e.st.CreateSite(store.WithUser(ctx, uid), store.Site{Name: "计费测试", Timezone: "UTC"}); err != nil {
+		t.Fatal(err)
+	}
 	credits := func() int { return e.count(`SELECT credits FROM users WHERE id=$1`, uid) }
 
 	calls := e.aiCalls.Load()
@@ -776,7 +779,7 @@ func TestE2EBilling(t *testing.T) {
 
 	// 接口没返回用量：按字数估算后照样扣（至少 1 积分），流水里注明是估算的
 	e.noUsage.Store(true)
-	e.do("POST", "/chat", url.Values{"text": {"换个问法"}})
+	e.do("POST", "/chat", url.Values{"text": {"本周有哪些增长机会"}})
 	_ = e.st.Pool.QueryRow(ctx, `SELECT m.id FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE c.user_id=$1 AND m.role='assistant' ORDER BY m.id DESC LIMIT 1`, uid).Scan(&msgID)
 	if msg := e.waitMessage(msgID); msg.Status != "done" {
 		t.Fatalf("问答应该成功: %+v", msg)
@@ -814,7 +817,7 @@ func TestE2EBilling(t *testing.T) {
 
 	// AI 出错：全额退回
 	e.aiFail.Store(true)
-	e.do("POST", "/chat", url.Values{"text": {"再问一次"}})
+	e.do("POST", "/chat", url.Values{"text": {"分析本周流量"}})
 	_ = e.st.Pool.QueryRow(ctx, `SELECT m.id FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE c.user_id=$1 AND m.role='assistant' ORDER BY m.id DESC LIMIT 1`, uid).Scan(&msgID)
 	if msg := e.waitMessage(msgID); msg.Status != "error" {
 		t.Fatalf("AI 出错时问答应该失败: %+v", msg)
@@ -1422,5 +1425,70 @@ func TestE2EAdminActivity(t *testing.T) {
 	e.cookie = nil
 	if rec := e.do("GET", "/admin/part/activity", nil); rec.Code == http.StatusOK {
 		t.Error("没登录不能看使用情况")
+	}
+}
+
+// A local metric works through the same composer and POST route with zero credits.
+func TestE2EChatLocalMetric(t *testing.T) {
+	e := newE2E(t)
+	uid := e.newUser("local-metric@example.test")
+	ctx := store.WithUser(context.Background(), uid)
+	id, err := e.st.CreateSite(ctx, store.Site{Name: "本站", Timezone: "UTC"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := period.Resolve("yesterday", time.Now(), time.UTC)
+	e.exec(`INSERT INTO ga_daily(site_id,date,active_users) VALUES($1,$2,17),($1,$3,11)`, id, r.Start, r.PrevStart)
+	cid, err := e.st.CreateConversation(ctx, &id, "上一个页面")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev, err := e.st.AddMessage(ctx, store.Message{ConversationID: cid, Role: "assistant", Status: "done"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.exec(`UPDATE messages SET tool_log=$2::jsonb WHERE id=$1`, prev, fmt.Sprintf(`{"Version":1,"Scope":[%d],"Sites":[%d],"Objects":[{"Site":%d,"Dim":"pages","Value":"/a"}]}`, id, id, id))
+	e.do("POST", fmt.Sprintf("/chat/%d", cid), url.Values{"text": {"昨天的访客有多少？"}})
+	var mid int64
+	if err := e.st.Pool.QueryRow(ctx, `SELECT id FROM messages WHERE role='assistant' ORDER BY id DESC LIMIT 1`).Scan(&mid); err != nil {
+		t.Fatal(err)
+	}
+	out := e.waitMessage(mid)
+	if out.Status != "done" || !strings.Contains(out.Content, "17") || !strings.Contains(out.Content, "11") || e.aiCalls.Load() != 0 || e.count(`SELECT count(*) FROM ledger WHERE user_id=$1 AND kind='chat'`, uid) != 0 {
+		t.Fatalf("local lookup: %+v", out)
+	}
+}
+
+func TestE2EInsightCardAndLocalReport(t *testing.T) {
+	e := newE2E(t)
+	e.login()
+	ctx := store.WithUser(context.Background(), 1)
+	site, err := e.st.CreateSite(ctx, store.Site{Name: "甲", Timezone: "UTC"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := period.Resolve("d7", time.Now(), time.UTC)
+	ins, err := e.st.CreateInsight(ctx, &site, "d7", r.Start, r.End)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.FinishInsight(ctx, ins, agent.InsightContent{Headline: "概览", Items: []agent.InsightItem{{Title: "整体走势平稳 / 昨天", Section: "search", Query: "private-query"}}}, "", "test", ""); err != nil {
+		t.Fatal(err)
+	}
+	body := e.do("GET", fmt.Sprintf("/sites/%d/part/insight?range=d7", site), nil).Body.String()
+	if !strings.Contains(body, fmt.Sprintf("diagnose?insight=%d&amp;item=0", ins)) || strings.Contains(body, "private-query") || strings.Contains(body, "&amp;title=") {
+		t.Fatalf("card link: %.1500s", body)
+	}
+	rid, err := e.st.CreateReport(ctx, &site, "weekly", r.Start, r.End)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := agent.ReportContent{Title: "本地统计", Lede: "第一行\n第二行", Next: []agent.NextItem{{Text: "旧建议"}}}
+	if err := e.st.FinishReport(ctx, rid, content, agent.ReportSnapshot{}, "", "本地统计", 100, 5, ""); err != nil {
+		t.Fatal(err)
+	}
+	body = e.do("GET", fmt.Sprintf("/reports/%d", rid), nil).Body.String()
+	if !strings.Contains(body, "本次未扣积分") || strings.Contains(body, "100 tokens") || !strings.Contains(body, "stat-lines") || !strings.Contains(body, fmt.Sprintf(`name="site_id" value="%d"`, site)) {
+		t.Fatal("local report lost its formatting, billing label or site")
 	}
 }

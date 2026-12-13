@@ -86,10 +86,7 @@ func TestAgentMaxCalls(t *testing.T) {
 	if err != nil || res.Content != "结论" || ran != 2 {
 		t.Fatalf("err=%v content=%q ran=%d", err, res.Content, ran)
 	}
-	// 工具往来原样留在结果里：1 条发起调用的消息 + 4 条工具结果（没执行的也要有回复）
-	if len(res.Messages) != 5 || res.Messages[0].Role != "assistant" || res.Messages[4].Role != "tool" {
-		t.Fatalf("Messages = %+v", res.Messages)
-	}
+
 }
 
 // 参数完全一样的查询只执行一次：第二次直接告诉模型结果在上面，不占查询次数，也不把同一份数据再发一遍。
@@ -313,7 +310,7 @@ func TestClientExtraParams(t *testing.T) {
 	}
 }
 
-// 被服务商的内容审核拦截：原样重试一次；还是被拦就返回 ErrContentFilter，那句拒绝提示不能当成回答。
+// 被服务商的内容审核拦截：立即停止并返回 ErrContentFilter，那句拒绝提示不能当成回答。
 func TestAgentContentFilter(t *testing.T) {
 	run := func(blocked int) (*RunResult, error, int) {
 		calls := 0
@@ -329,8 +326,8 @@ func TestAgentContentFilter(t *testing.T) {
 		res, err := (&Agent{Client: New(srv.URL, "k", "m"), MaxSteps: 4}).Run(context.Background(), []Message{{Role: "user", Content: "问"}})
 		return res, err, calls
 	}
-	if res, err, calls := run(1); err != nil || res.Content != "结论" || calls != 2 || res.Usage.PromptTokens != 100 {
-		t.Fatalf("拦一次应该重试成功，两次调用都计入用量: err=%v content=%q calls=%d usage=%+v", err, res.Content, calls, res.Usage)
+	if res, err, calls := run(1); !errors.Is(err, ErrContentFilter) || res.Content != "" || calls != 1 || res.Usage.PromptTokens != 50 {
+		t.Fatalf("拦截后应停止，用量照记: err=%v content=%q calls=%d usage=%+v", err, res.Content, calls, res.Usage)
 	}
 	// 接口没给用量的那次调用按字数估算输入；前面命中过缓存的话，和上一次相同的开头按缓存价算
 	step := 0
@@ -349,10 +346,10 @@ func TestAgentContentFilter(t *testing.T) {
 	res, err := (&Agent{Client: New(srv.URL, "k", "m"), MaxSteps: 5,
 		Handlers: map[string]ToolFunc{"t": func(context.Context, json.RawMessage) (string, string, error) { return "数据", "t", nil }},
 	}).Run(context.Background(), []Message{{Role: "user", Content: "问"}})
-	if err != nil || !res.Usage.Estimated || res.Usage.Cached() != 10+30+30 {
+	if !errors.Is(err, ErrContentFilter) || !res.Usage.Estimated || res.Usage.Cached() != 10+30 {
 		t.Fatalf("估算的那次调用应该有 30 个 token 按缓存价算: err=%v usage=%+v", err, res.Usage)
 	}
-	if res, err, calls := run(5); !errors.Is(err, ErrContentFilter) || res.Content != "" || calls != 2 || res.Usage.PromptTokens != 100 {
+	if res, err, calls := run(5); !errors.Is(err, ErrContentFilter) || res.Content != "" || calls != 1 || res.Usage.PromptTokens != 50 {
 		t.Fatalf("连着被拦应该返回 ErrContentFilter，用量照记: err=%v content=%q calls=%d usage=%+v", err, res.Content, calls, res.Usage)
 	}
 }
@@ -435,16 +432,13 @@ func TestKeepReasoning(t *testing.T) {
 		}
 		return res
 	}
-	res := run(true)
+	run(true)
 	if got := sent[1][1].ReasoningContent; got != "先查一下" {
 		t.Fatalf("第二轮要把第一轮的思考原样发回去: %q", got)
 	}
-	if n := len(res.Messages); n != 3 || res.Messages[2].ReasoningContent != "所以" {
-		t.Fatalf("最终回答的思考也要留着: %+v", res.Messages)
-	}
-	res = run(false)
-	if sent[1][1].ReasoningContent != "" || len(res.Messages) != 2 {
-		t.Fatalf("不要求回传的服务商不留思考内容: %+v", res.Messages)
+	run(false)
+	if sent[1][1].ReasoningContent != "" {
+		t.Fatal("不要求回传的接口不应收到思考内容")
 	}
 	fail = true
 	run(true)
@@ -452,5 +446,38 @@ func TestKeepReasoning(t *testing.T) {
 		if m, _ := th.(map[string]any); m["type"] != "disabled" {
 			t.Fatalf("报 400 之后这次任务都不思考: %v", thinking)
 		}
+	}
+}
+
+func TestProviderRefusalsStopImmediately(t *testing.T) {
+	for _, tc := range []struct {
+		name, ctype, body string
+		status            int
+	}{
+		{"http", "application/json", `{"error":{"code":"DataInspectionFailed","message":"blocked"}}`, 400},
+		{"code only", "application/json", `{"error":{"code":"content_filter"},"usage":{"prompt_tokens":17}}`, 200},
+		{"sse error", "text/event-stream", "data: {\"error\":{\"code\":\"content_filter\"}}\n\n", 200},
+		{"sse refusal", "text/event-stream", "data: {\"choices\":[{\"delta\":{\"refusal\":\"No\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", 200},
+		{"sse refusal only", "text/event-stream", "data: {\"choices\":[{\"delta\":{\"refusal\":\"No\"}}]}\n\ndata: [DONE]\n\n", 200},
+		{"sse refusal eof", "text/event-stream", "data: {\"choices\":[{\"delta\":{\"refusal\":\"No\"}}]}\n\n", 200},
+		{"message refusal", "application/json", `{"choices":[{"message":{"refusal":"No"},"finish_reason":"stop"}]}`, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				w.Header().Set("Content-Type", tc.ctype)
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			}))
+			defer srv.Close()
+			res, err := (&Agent{Client: New(srv.URL, "k", "m")}).Run(context.Background(), []Message{{Role: "user", Content: "stats"}})
+			if !errors.Is(err, ErrContentFilter) || calls != 1 || res.Content != "" {
+				t.Fatalf("calls=%d result=%v err=%v", calls, res, err)
+			}
+			if tc.name == "code only" && res.Usage.PromptTokens != 17 {
+				t.Fatal("lost reported usage")
+			}
+		})
 	}
 }

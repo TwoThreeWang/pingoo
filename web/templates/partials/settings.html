@@ -141,9 +141,9 @@
     <span class="hint">没有找到？确认服务账号已经在 Search Console 里被加为用户。</span></div>
   {{end}}
   <div class="field"><label for="edTz">时区</label><input class="input mono" id="edTz" name="timezone" value="{{.Site.Timezone}}"><span class="hint">从 GA 导入时会自动填好，和 GA 媒体资源的时区保持一致。</span></div>
-  <div class="field"><label for="edDesc">给 AI 的背景</label>
+  <div class="field"><label for="edDesc">网站备注</label>
     <textarea class="textarea" id="edDesc" name="description" rows="4" maxlength="1000" placeholder="例如：Go 语言与独立开发的技术博客，读者主要是后端开发者。目标是增加 Newsletter 订阅。">{{.Site.Description}}</textarea>
-    <span class="hint">写清楚网站是做什么的、读者是谁、你最在意什么。AI 的洞察、诊断和建议都会围绕这里展开。</span></div>
+    <span class="hint">仅在 Pingoo 内保存，方便你记录网站定位和运营目标。</span></div>
   <div class="field"><label for="edLv">提醒灵敏度</label>
     <select class="select" id="edLv" name="signal_level">
       <option value="high" {{if eq .Site.SignalLevel "high"}}selected{{end}}>高 · 小网站用，很小的变化也提醒</option>
