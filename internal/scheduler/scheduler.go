@@ -363,7 +363,7 @@ func (s *Scheduler) insightDue(ctx context.Context, site store.Site) bool {
 	ctx = store.WithUser(ctx, site.UserID)
 	// 20 小时内已经有一份完成的洞察就不再生成（手动同步、重启后的同步都不会重复花 token）
 	key := agent.DefaultInsightRange(&site)
-	if ins, err := s.Store.LatestInsight(ctx, &site.ID, key); err == nil && ins.Status == "done" && time.Since(ins.CreatedAt) < agent.InsightTTL {
+	if ins, err := s.Store.LatestInsight(ctx, &site.ID, key); err == nil && ins.HasSummary() && time.Since(ins.CreatedAt) < agent.InsightTTL {
 		return false
 	}
 	// 已经连续失败好几次了：不再自动重试，等站长手动点“重新生成”

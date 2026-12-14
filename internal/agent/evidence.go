@@ -29,7 +29,7 @@ type toolEnv struct {
 	sites   []store.Site
 	refs    map[entity]string
 	values  map[string]entity
-	signals []int64
+	labels  map[string]string // Local page titles, only for presenting briefs.
 	windows map[int64]period.Range
 }
 
@@ -84,6 +84,9 @@ func (e *toolEnv) display(s string) string {
 			if site, err := e.site(n); err == nil {
 				return site.Name
 			}
+		}
+		if label := e.labels[token]; label != "" {
+			return label
 		}
 		if x, ok := e.values[token]; ok {
 			return x.value
@@ -166,38 +169,41 @@ func (e *toolEnv) filter(site int64, dim, token string) (string, error) {
 	return x.value, nil
 }
 
-func (e *toolEnv) signalText(n int, sig store.Signal) string {
-	label := ""
+func signalKind(key string) signals.Kind {
 	for _, k := range signals.Kinds {
-		if k.Key == sig.Kind {
-			label = k.Label
-			break
+		if k.Key == key {
+			return k
 		}
 	}
+	return signals.Kind{}
+}
+
+func (e *toolEnv) signalText(n int, sig store.Signal) string {
+	label := signalKind(sig.Kind).Label
 	if label == "" {
 		return ""
 	}
-	i := slices.Index(e.signals, sig.ID)
-	if i < 0 {
-		i = len(e.signals)
-		e.signals = append(e.signals, sig.ID)
+	if sig.Kind == "page_surge" {
+		label += "（日期为峰值日，浏览量为检测时连续 7 天合计）"
 	}
-	ev := map[string]any{}
-	for _, k := range strings.Fields("views prev sessions from to count impressions mobile desktop rpm base_rpm revenue value median mean") {
-		switch v := sig.Evidence[k].(type) {
-		case float64:
-			ev[k] = v
-		case int:
-			ev[k] = v
-		}
-	}
+	parts := []string{fmt.Sprintf("[[S%d]] %s 提醒 · %s", n, period.D(sig.EventDate), label)}
 	for _, k := range []struct{ key, dim string }{{"path", "pages"}, {"query", "queries"}, {"source", "sources"}} {
-		if v, ok := sig.Evidence[k.key].(string); ok {
-			ev[k.key] = e.member(sig.SiteID, k.dim, v)
+		if v, ok := sig.Evidence[k.key].(string); ok && v != "" {
+			parts = append(parts, e.member(sig.SiteID, k.dim, v))
 		}
 	}
-	b, _ := json.Marshal(ev)
-	return fmt.Sprintf("信号%d [[S%d]] %s %s %s", i+1, n, period.D(sig.EventDate), label, b)
+	for _, k := range []struct{ key, label string }{
+		{"views", "浏览"}, {"prev", "上期"}, {"sessions", "访问次数"}, {"from", "原排名"}, {"to", "现排名"}, {"count", "数量"}, {"impressions", "曝光"},
+		{"mobile", "手机端互动率"}, {"desktop", "电脑端互动率"}, {"rpm", "每千次浏览收入"}, {"base_rpm", "基准收入"}, {"revenue", "收入"}, {"value", "访客"}, {"median", "中位数"}, {"mean", "平均值"},
+	} {
+		switch v := sig.Evidence[k.key].(type) {
+		case float64:
+			parts = append(parts, fmt.Sprintf("%s %v", k.label, round(v)))
+		case int:
+			parts = append(parts, fmt.Sprintf("%s %d", k.label, v))
+		}
+	}
+	return strings.Join(parts, "，")
 }
 
 func (e *toolEnv) siteSignals(ctx context.Context, n int, r period.Range) string {
@@ -271,6 +277,46 @@ func trafficLines(r period.Range, cur, prev metrics.Totals, c, p int, topics []s
 	return lines
 }
 
+func (e *toolEnv) traffic(ctx context.Context, s store.Site, r period.Range) (metrics.Totals, metrics.Totals, int, int) {
+	cur, prev := e.a.M.Totals(ctx, s, r)
+	c, p := r.Days, period.DaysBetween(r.PrevStart, r.PrevEnd)+1
+	if cur.Approx || prev.Approx {
+		table := "ga_daily"
+		if r.Live {
+			table = "ga_hourly"
+		}
+		c, p = e.coverage(ctx, s.ID, table, r)
+		if !cur.Approx {
+			c = r.Days
+		}
+		if !prev.Approx {
+			p = period.DaysBetween(r.PrevStart, r.PrevEnd) + 1
+		}
+		if r.Live && cur.Approx {
+			c = 0
+		}
+	}
+	return cur, prev, c, p
+}
+
+func (e *toolEnv) adLines(ctx context.Context, s store.Site, r period.Range, cur, prev metrics.Totals, c, p int) []string {
+	var lines []string
+	if !r.Hourly && e.a.M.HasAds(ctx, s.ID) {
+		// Only the fully local totals already used ga_daily coverage for both periods.
+		if !cur.Approx || !prev.Approx {
+			c, p = e.coverage(ctx, s.ID, "ga_daily", r)
+		}
+		for _, t := range metrics.AdTiles(e.a.M.AdTotals(ctx, s.ID, r.Start, r.End), e.a.M.AdTotals(ctx, s.ID, r.PrevStart, r.PrevEnd))[:2] {
+			label := t.Label
+			if currency.MatchString(s.Currency) {
+				label += "（" + s.Currency + "）"
+			}
+			lines = append(lines, measured(label, t.Cur, t.Prev, c, p, r, t.Kind))
+		}
+	}
+	return lines
+}
+
 // overview uses the same totals as the dashboard. Locally summed visitors are
 // approximate. Only make a comparison when both windows are available.
 func (e *toolEnv) overview(ctx context.Context, n int, r period.Range, topics ...string) string {
@@ -283,37 +329,10 @@ func (e *toolEnv) overview(ctx context.Context, n int, r period.Range, topics ..
 	all := len(topics) == 0
 	wants := func(t string) bool { return slices.Contains(topics, t) }
 	if all || wants("visitors") || wants("pages") || wants("engagement") || wants("ads") || wants("sessions") || wants("new") || wants("returning") {
-		cur, prev := e.a.M.Totals(ctx, s, r)
-		c, p := r.Days, period.DaysBetween(r.PrevStart, r.PrevEnd)+1
-		if cur.Approx || prev.Approx {
-			table := "ga_daily"
-			if r.Live {
-				table = "ga_hourly"
-			}
-			c, p = e.coverage(ctx, s.ID, table, r)
-			if !cur.Approx {
-				c = r.Days
-			}
-			if !prev.Approx {
-				p = period.DaysBetween(r.PrevStart, r.PrevEnd) + 1
-			}
-			if r.Live && cur.Approx {
-				c = 0
-			}
-		}
+		cur, prev, c, p := e.traffic(ctx, s, r)
 		lines = append(lines, trafficLines(r, cur, prev, c, p, topics)...)
-		if !r.Hourly && (wants("ads") || all) && e.a.M.HasAds(ctx, s.ID) {
-			// Only the fully local totals already used ga_daily coverage for both periods.
-			if !cur.Approx || !prev.Approx {
-				c, p = e.coverage(ctx, s.ID, "ga_daily", r)
-			}
-			for _, t := range metrics.AdTiles(e.a.M.AdTotals(ctx, s.ID, r.Start, r.End), e.a.M.AdTotals(ctx, s.ID, r.PrevStart, r.PrevEnd))[:2] {
-				label := t.Label
-				if currency.MatchString(s.Currency) {
-					label += "（" + s.Currency + "）"
-				}
-				lines = append(lines, measured(label, t.Cur, t.Prev, c, p, r, t.Kind))
-			}
+		if wants("ads") || all {
+			lines = append(lines, e.adLines(ctx, s, r, cur, prev, c, p)...)
 		}
 	}
 	if all || wants("search") {
@@ -330,88 +349,6 @@ func (e *toolEnv) overview(ctx context.Context, n int, r period.Range, topics ..
 }
 
 var currency = regexp.MustCompile(`^[A-Z]{3}$`)
-
-// Use absolute traffic contribution to select sites, rather than a percentage
-// swing on a tiny base. Only complete windows contribute to the portfolio sum.
-func (e *toolEnv) briefFacts(ctx context.Context, r period.Range) []string {
-	if len(e.sites) == 1 {
-		return []string{e.overview(ctx, 1, r), e.highlights(ctx, 1, r)}
-	}
-	var facts []string
-	type row struct {
-		index, impact int
-		r             period.Range
-	}
-	var rows []row
-	var views, previous, complete int
-	for i, site := range e.sites {
-		sr := r
-		if len(e.sites) > 1 && period.Valid(r.Key) {
-			sr = e.a.M.SyncedRange(ctx, site, r.Key).WithCompare(r.Compare)
-		}
-		cur, prev := e.a.M.Totals(ctx, site, sr)
-		ready := !cur.Approx && !prev.Approx
-		if !ready && !sr.Live {
-			c, p := e.coverage(ctx, site.ID, "ga_daily", sr)
-			ready = c == sr.Days && p == sr.Days
-		}
-		impact := 0
-		if ready {
-			views += cur.PV
-			previous += prev.PV
-			complete++
-			impact = max(cur.PV-prev.PV, prev.PV-cur.PV)
-		}
-		rows = append(rows, row{i, impact, sr})
-	}
-	if len(rows) > 1 {
-		facts = append(facts, fmt.Sprintf("共 %d 站，其中 %d 站两期可比（各站当地日期）。", len(rows), complete))
-		if complete > 0 {
-			facts = append(facts, "可比网站合计浏览量 "+countLine(views, previous))
-		}
-	}
-	slices.SortStableFunc(rows, func(a, b row) int { return b.impact - a.impact })
-	if len(rows) > 5 {
-		facts = append(facts, "以下是浏览量绝对变化最大的五站，其他站仅计入合计。")
-	}
-	for rank, row := range topN(rows, 5) {
-		n := row.index + 1
-		facts = append(facts, e.overview(ctx, n, row.r))
-		if rank < 2 {
-			facts = append(facts, e.highlights(ctx, n, row.r))
-		} else {
-			facts = append(facts, e.siteSignals(ctx, n, row.r))
-		}
-	}
-	return facts
-}
-
-func (e *toolEnv) highlights(ctx context.Context, n int, r period.Range) string {
-	s := e.sites[n-1]
-	var lines []string
-	if !r.Hourly {
-		r = r.Sequential()
-		c, prev := e.coverage(ctx, s.ID, "ga_daily", r)
-		if c == r.Days && prev == r.Days {
-			for _, tab := range []string{"rising", "declining"} {
-				rows, _ := e.a.M.Content(ctx, s, r, tab)
-				for _, p := range topN(rows, 2) {
-					if len(lines) == 0 {
-						lines = append(lines, "页面明细 "+rangeText(r))
-					}
-					lines = append(lines, fmt.Sprintf("%s 浏览量 %s", e.member(s.ID, "pages", p.Path), countLine(p.Views, p.PrevViews)))
-				}
-			}
-		}
-	}
-	if q := e.searchFacts(ctx, s, r, "top"); q != "" {
-		lines = append(lines, q)
-	}
-	if sigs := e.siteSignals(ctx, n, r); sigs != "" {
-		lines = append(lines, sigs)
-	}
-	return strings.Join(lines, "\n")
-}
 
 // Replace inside JSON string values using JSON escaping (titles may contain
 // quotes, newlines or backslashes). Local values are never recursively expanded.

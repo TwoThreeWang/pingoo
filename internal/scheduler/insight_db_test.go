@@ -54,6 +54,14 @@ func TestInsightDue(t *testing.T) {
 	if n := st.InsightFailStreak(uctx, &id, "d7"); n != 2 || !s.insightDue(ctx, site) {
 		t.Errorf("失败 2 次还会自动重试: streak=%d", n)
 	}
+	exec(`UPDATE insights SET content='{"headline":"本地摘要"}',model='本地统计' WHERE status='error' `)
+	if s.insightDue(ctx, site) {
+		t.Fatal("本地摘要有效期内不能重复请求模型")
+	}
+	exec(`UPDATE insights SET created_at=created_at-interval '21 hours' WHERE status='error' `)
+	if !s.insightDue(ctx, site) {
+		t.Fatal("本地摘要过期且失败次数未达上限时应该重试")
+	}
 	fail("1 hour")
 	if n := st.InsightFailStreak(uctx, &id, "d7"); n != agent.InsightMaxFails || s.insightDue(ctx, site) {
 		t.Errorf("连续失败 3 次后不再自动重试: streak=%d", n)

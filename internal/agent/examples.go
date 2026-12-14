@@ -28,78 +28,31 @@ func DemoExamples(ctx context.Context, st *store.Store, m *metrics.Svc, sites []
 		return nil
 	}
 	loc := sites[0].Location()
-	type siteSum struct {
-		site       store.Site
-		cur, prev  int
-		sigs       []store.Signal
-		adRev, adP float64
-	}
-	var sums []siteSum
-	for _, s := range sites {
-		r := period.Resolve("d7", time.Now(), s.Location())
-		cur, prev := m.Totals(ctx, s, r)
-		sigs, _ := st.OpenSignals(ctx, s.ID, 30)
-		x := siteSum{site: s, cur: cur.Users, prev: prev.Users, sigs: sigs}
-		if m.HasAds(ctx, s.ID) {
-			sq := r.Sequential()
-			x.adRev, x.adP = m.AdTotals(ctx, s.ID, sq.Start, sq.End).Revenue, m.AdTotals(ctx, s.ID, sq.PrevStart, sq.PrevEnd).Revenue
-		}
-		sums = append(sums, x)
-
-		// 网站的洞察
-		content := InsightContent{
-			Headline: fmt.Sprintf("近 7 天 %s 位访客，%s", metrics.Thousands(float64(cur.Users)), changeWords(float64(cur.Users), float64(prev.Users))),
-			Lede:     siteLede(s, sigs) + exampleNote,
-		}
-		for _, sg := range topN(sigs, 3) {
-			content.Items = append(content.Items, InsightItem{Type: itemType(sg.Severity), Title: sg.Title,
-				Evidence: "规则检测 · " + period.D(sg.EventDate), SignalID: sg.ID, Section: sectionOf(sg.Kind)})
-		}
-		if x.adRev > 0 {
-			content.Items = append(content.Items, InsightItem{Type: itemType2(x.adRev, x.adP), Section: "ads",
-				Title:    fmt.Sprintf("广告收入 %.2f %s，%s", x.adRev, s.Currency, changeWords(x.adRev, x.adP)),
-				Evidence: fmt.Sprintf("上周 %.2f · 先看每千次浏览收入有没有变，再看流量", x.adP)})
-		}
-		for _, sg := range topN(sigs, 2) {
-			content.Todos = append(content.Todos, todoFor(sg))
-		}
-		if err := writeInsight(ctx, st, &s.ID, r, content); err != nil {
+	// Same evidence selection and local copy as real sites, without model calls.
+	a := Agent{Store: st, M: m}
+	now := time.Now()
+	example := func(id *int64, zone *time.Location) error {
+		e, err := a.scope(ctx, id)
+		if err != nil {
 			return err
 		}
-		// 每个网站一份诊断：挑最值得查的那条提醒
+		r := period.Resolve("d7", now, zone)
+		data := e.briefFacts(ctx, r)
+		content := e.presentInsight(data, InsightContent{}, id != nil)
+		return writeInsight(ctx, st, id, r, content)
+	}
+	for _, s := range sites {
+		if err := example(&s.ID, s.Location()); err != nil {
+			return err
+		}
+		sigs, _ := st.OpenSignals(ctx, s.ID, 30)
 		if sg := pickDiagnosable(sigs); sg != nil {
 			if err := writeDiagnosis(ctx, st, s, *sg); err != nil {
 				return err
 			}
 		}
 	}
-
-	// 全部网站的洞察
-	r := period.Resolve("d7", time.Now(), loc)
-	var total, totalPrev int
-	best := sums[0]
-	for _, x := range sums {
-		total, totalPrev = total+x.cur, totalPrev+x.prev
-		if x.cur-x.prev > best.cur-best.prev {
-			best = x
-		}
-	}
-	all := InsightContent{
-		Headline: fmt.Sprintf("%d 个网站近 7 天共 %s 位访客，%s；%s 涨得最多", len(sums), metrics.Thousands(float64(total)),
-			changeWords(float64(total), float64(totalPrev)), best.site.Name),
-		Lede: "先看下面几条需要处理的变化，每条都能点进去看数据。" + exampleNote,
-	}
-	for _, x := range sums {
-		if len(x.sigs) > 0 && len(all.Items) < 4 {
-			sg := x.sigs[0]
-			all.Items = append(all.Items, InsightItem{Type: itemType(sg.Severity), Title: x.site.Name + "：" + sg.Title,
-				Evidence: "规则检测 · " + period.D(sg.EventDate), SignalID: sg.ID, Section: sectionOf(sg.Kind)})
-			if len(all.Todos) < 3 {
-				all.Todos = append(all.Todos, todoFor(sg))
-			}
-		}
-	}
-	if err := writeInsight(ctx, st, nil, r, all); err != nil {
+	if err := example(nil, loc); err != nil {
 		return err
 	}
 	return writeWeekly(ctx, st, m, sites, loc)
@@ -117,13 +70,6 @@ func changeWords(cur, prev float64) string {
 		return fmt.Sprintf("比上期少 %.0f%%", -p)
 	}
 	return "和上期差不多"
-}
-
-func siteLede(s store.Site, sigs []store.Signal) string {
-	if len(sigs) == 0 {
-		return "这段时间整体平稳，没有需要特别处理的变化。"
-	}
-	return fmt.Sprintf("这段时间最值得注意的是：%s。", strings.TrimSuffix(sigs[0].Title, "。"))
 }
 
 func itemType(sev string) string {

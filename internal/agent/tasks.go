@@ -33,10 +33,13 @@ type InsightTodo struct {
 }
 
 type InsightContent struct {
-	Headline string        `json:"headline"`
-	Lede     string        `json:"lede"`
-	Items    []InsightItem `json:"items"`
-	Todos    []InsightTodo `json:"todos"`
+	Details     []string      `json:"details,omitempty"`
+	Next        string        `json:"next,omitempty"`
+	NextSection string        `json:"next_section,omitempty"`
+	Headline    string        `json:"headline"`
+	Lede        string        `json:"lede"`
+	Items       []InsightItem `json:"items"`
+	Todos       []InsightTodo `json:"todos"`
 }
 
 // GenerateInsight 为某个网站（site 为 nil 表示全部网站）生成洞察。同步执行，调用方自己决定是否放到后台。
@@ -62,6 +65,9 @@ func InsightKey(uid int64, site *store.Site, rangeKey string) string {
 	}
 	return fmt.Sprintf("insight:all:%d:%s", uid, rangeKey)
 }
+
+// ErrInsightFallback means the AI attempt failed but the local summary is saved.
+var ErrInsightFallback = errors.New("AI 分析未完成，已展示本地统计，本次未扣积分。")
 
 func (a *Agent) GenerateInsight(ctx context.Context, site *store.Site, r period.Range) (id int64, err error) {
 	var sid *int64
@@ -105,55 +111,29 @@ func (a *Agent) GenerateInsight(ctx context.Context, site *store.Site, r period.
 		_ = finish(nil, "", err.Error())
 		return id, err
 	}
-	facts := e.briefFacts(ctx, r)
-	task := `概括本期最重要的变化，给出一项优先核查。只输出 JSON：{"headline":"结论","lede":"本期与对比期、影响和下一步"}`
-	if site != nil {
-		task += `，可另附 items（最多三项，含 type=good/warn/chance、title、evidence、guess、signal_id、section）和 todos（最多两项，含 text、why）。evidence 只填一条直接支持结论的证据编号（如 E3）；signal_id 填信号编号；建议说明如何验证。`
+	data := e.briefFacts(ctx, r)
+	task := insightPrompt
+	if site == nil {
+		task += "只写 headline 和 lede，点出最值得关注的网站及下一步，不写卡片和待办。"
 	}
-	content, lines, _, ok, err := brief(ctx, c, b, facts, task, func(x InsightContent) bool { return x.Headline != "" })
-	if err != nil {
-		_ = finish(nil, "", err.Error())
-		return id, err
-	}
+	draft, _, ok, callErr := brief(ctx, c, b, data.lines, task, e.validInsight)
+	content := e.presentInsight(data, draft, site != nil)
 	if !ok {
 		model = localModel
-		content = InsightContent{Headline: localSummary, Lede: lines.text()}
-	}
-	items := content.Items[:0]
-	for _, item := range content.Items {
-		if evidence := lines.lookup(item.Evidence); evidence != "" {
-			item.Evidence = evidence
-			// Bind only a reference from the cited fact, never a model-supplied target.
-			item.Path, item.Query = "", ""
-			ref := refPattern.FindString(evidence)
-			switch e.values[ref].kind {
-			case "P":
-				item.Path = ref
-			case "Q":
-				item.Query = ref
-			}
-			items = append(items, item)
+		if len(data.lines) == 0 { // No model request was made.
+			return id, finish(content, "", "")
 		}
-	}
-	content.Items = items
-	content = restore(e, content)
-	for i, item := range content.Items {
-		content.Items[i].SignalID = 0
-		if item.SignalID > 0 && item.SignalID <= int64(len(e.signals)) {
-			content.Items[i].SignalID = e.signals[item.SignalID-1]
+		if err := finish(content, "", ErrInsightFallback.Error()); err != nil {
+			return id, err
 		}
-	}
-	if site != nil {
-		for i, t := range content.Todos {
-			content.Todos[i].ID = 0
-			if strings.TrimSpace(t.Text) == "" {
-				continue
-			}
-			tid, err := a.Store.AddTodo(ctx, store.Todo{SiteID: sid, Source: "insight", SourceID: id, Text: t.Text, Why: t.Why})
-			if err == nil {
-				content.Todos[i].ID = tid
-			}
+		if callErr != nil {
+			return id, fmt.Errorf("%w %w", ErrInsightFallback, callErr)
 		}
+		return id, ErrInsightFallback
+	}
+	if site != nil && len(content.Todos) > 0 {
+		t := &content.Todos[0]
+		t.ID, _ = a.Store.AddTodo(ctx, store.Todo{SiteID: sid, Source: "insight", SourceID: id, Text: t.Text, Why: t.Why})
 	}
 	return id, finish(content, "", "")
 }

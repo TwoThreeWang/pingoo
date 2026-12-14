@@ -153,19 +153,20 @@ func (s *Server) loc() *time.Location {
 }
 
 type insightView struct {
-	SiteID   int64
-	Range    period.Range
-	Insight  *store.Insight
-	Content  agent.InsightContent
-	Running  bool
-	NoAI     bool
-	AIMsg    string // AI 用不了的原因（没有模型、积分不足）
-	Error    string
-	Todos    []store.Todo
-	PollURL  string
-	RegenURL string
-	Manual   bool // 这个时间范围不自动生成，需要站长点“生成洞察”
-	Outdated bool // 已有的洞察是按另一段日期生成的（例如昨天生成的“今天”）
+	SiteID      int64
+	Range       period.Range
+	Insight     *store.Insight
+	Content     agent.InsightContent
+	Running     bool
+	NoAI        bool
+	AIMsg       string // AI 用不了的原因（没有模型、积分不足）
+	Error       string
+	Todos       []store.Todo
+	PollURL     string
+	RegenURL    string
+	Manual      bool // 这个时间范围不自动生成，需要站长点“生成洞察”
+	RetryPaused bool // 连续失败后仍可手动重试
+	Outdated    bool // 已有的洞察是按另一段日期生成的（例如昨天生成的“今天”）
 }
 
 func (s *Server) loadInsight(r *http.Request, site *store.Site, rg period.Range) insightView {
@@ -186,16 +187,22 @@ func (s *Server) loadInsight(r *http.Request, site *store.Site, rg period.Range)
 	ins, err := s.Store.LatestInsight(ctx, sid, rg.Key)
 	if err == nil {
 		v.Insight = &ins
-		if ins.Status == "done" {
+		if ins.HasSummary() {
 			_ = json.Unmarshal(ins.Content, &v.Content)
+			if ins.Model == "本地统计" {
+				v.Content.FormatCachedSummary(site != nil)
+			}
 			if site != nil {
 				v.Todos, _ = s.Store.Todos(ctx, site.ID, "insight", ins.ID)
 			}
 		}
 		if ins.Status == "error" {
-			v.Error = ins.Error
-			if s.Store.InsightFailStreak(ctx, sid, rg.Key) >= agent.InsightMaxFails {
-				v.Error += fmt.Sprintf("（已经连续失败 %d 次，不再自动重试；可以点“重新生成”再试一次）", agent.InsightMaxFails)
+			v.RetryPaused = s.Store.InsightFailStreak(ctx, sid, rg.Key) >= agent.InsightMaxFails
+			if !ins.HasSummary() {
+				v.Error = ins.Error
+				if v.RetryPaused {
+					v.Error += fmt.Sprintf("（已经连续失败 %d 次，不再自动重试；可以点“重新生成”再试一次）", agent.InsightMaxFails)
+				}
 			}
 		}
 	}
@@ -208,12 +215,12 @@ func (s *Server) loadInsight(r *http.Request, site *store.Site, rg period.Range)
 	// 其他情况等用户点“生成洞察”：生成要花积分，不能在用户不知情的时候花
 	u := currentUser(r)
 	auto := rg.Key == agent.DefaultInsightRange(site) && u != nil && u.AutoAI
-	if !auto && v.Insight != nil && v.Insight.Status == "done" &&
+	if (!auto || v.RetryPaused) && v.Insight != nil && v.Insight.HasSummary() &&
 		(period.D(v.Insight.PeriodStart) != period.D(rg.Start) || period.D(v.Insight.PeriodEnd) != period.D(rg.End)) {
 		v.Outdated = true
 	}
 	stale := v.Insight == nil || (v.Insight.Status != "running" && time.Since(v.Insight.CreatedAt) > agent.InsightTTL)
-	if !v.NoAI && !v.Running && stale && v.Error == "" {
+	if !v.NoAI && !v.Running && !v.RetryPaused && stale && v.Error == "" {
 		if auto {
 			if err := s.startInsight(ctx, site, rg); err != nil {
 				v.Error = err.Error()
@@ -251,10 +258,13 @@ func (s *Server) startInsight(ctx context.Context, site *store.Site, rg period.R
 		gctx, cancel := context.WithTimeout(store.WithUser(context.Background(), uid), 6*time.Minute)
 		defer cancel()
 		_, err := s.Agent.GenerateInsight(gctx, site, rg)
-		errc <- err
 		if err != nil && err != agent.ErrNoAI && err != agent.ErrBudget && err != agent.ErrNoCredits {
 			s.Log.Warn("生成洞察失败", "err", err)
 		}
+		if errors.Is(err, agent.ErrInsightFallback) {
+			err = nil // The page can load the saved summary even for a fast failure.
+		}
+		errc <- err
 	}()
 	key := agent.InsightKey(uid, site, rg.Key)
 	tick := time.NewTicker(40 * time.Millisecond)

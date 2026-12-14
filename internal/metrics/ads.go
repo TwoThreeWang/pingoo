@@ -111,7 +111,7 @@ func (m *Svc) Ads(ctx context.Context, site store.Site, r period.Range, tab stri
 		a.Pages = append(a.Pages, p)
 		paths = append(paths, p.Path)
 	}
-	titles := m.pageTitles(ctx, site.ID, r.Start, r.End, paths)
+	titles := m.PageTitles(ctx, site.ID, r.Start, r.End, paths)
 	for i := range a.Pages {
 		a.Pages[i].Title = titles[a.Pages[i].Path]
 	}

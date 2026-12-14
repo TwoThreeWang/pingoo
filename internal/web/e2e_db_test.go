@@ -1492,3 +1492,80 @@ func TestE2EInsightCardAndLocalReport(t *testing.T) {
 		t.Fatal("local report lost its formatting, billing label or site")
 	}
 }
+
+// Exercise the real card template when the model endpoint is unavailable.
+func TestE2EInsightLocalSummary(t *testing.T) {
+	e := newE2E(t)
+	e.login()
+	ctx := store.WithUser(context.Background(), 1)
+	id, err := e.st.CreateSite(ctx, store.Site{Name: "Moovie", Timezone: "UTC"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := e.st.Site(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := period.Resolve("d7", time.Now(), time.UTC)
+	e.exec("INSERT INTO ga_daily(site_id,date,active_users,page_views) SELECT $1,d,10,50 FROM generate_series($2::date,$3::date,'1 day') d", id, r.PrevStart, r.End)
+	e.exec("INSERT INTO gsc_daily(site_id,date,clicks,impressions) SELECT $1,d,CASE WHEN d < $4 THEN 30 WHEN d=$3 THEN 20 ELSE 21 END,300 FROM generate_series($2::date,$3::date,'1 day') d", id, r.PrevStart, r.End, r.Start)
+	e.exec("INSERT INTO ga_daily_pages(site_id,date,path,title,page_views) VALUES ($1,$2,'/','首页',158525),($1,$3,'/','首页',155260),($1,$2,'/search','站内搜索',123811),($1,$3,'/search','站内搜索',127644),($1,$2,'/movie/20256911','小幅影响',143),($1,$3,'/movie/20256911','小幅影响',892)", id, r.End, r.PrevEnd)
+	e.exec("INSERT INTO ga_daily_pages(site_id,date,path,title,page_views) SELECT $1,d,path,title,10000 FROM generate_series($2::date,$3::date,'1 day') d CROSS JOIN (VALUES ('/','首页'),('/search','站内搜索')) p(path,title)", id, r.Start, r.End.AddDate(0, 0, -1))
+	key := fmt.Sprintf("totals:%d:%s:%s:%s:%s", id, r.Key, period.D(r.Start), period.D(r.End), period.D(r.PrevStart))
+	e.st.CacheSet(ctx, key, map[string]metrics.Totals{"Cur": {Users: 249179, PV: 1111589}, "Prev": {Users: 192235, PV: 768392}}, time.Minute)
+	e.aiFail.Store(true)
+	ins, err := e.srv.Agent.GenerateInsight(ctx, &s, r)
+	if !errors.Is(err, agent.ErrInsightFallback) || e.st.InsightFailStreak(ctx, &id, r.Key) != 1 {
+		t.Fatalf("provider error should count as a failed AI attempt: %v", err)
+	}
+	if data, _, _, err := e.st.InsightCard(ctx, id, ins, 0); err != nil || len(data) == 0 {
+		t.Fatalf("saved local card is unavailable for diagnosis: %v", err)
+	}
+	rec := e.do("GET", fmt.Sprintf("/sites/%d/part/insight", id), url.Values{})
+	body := rec.Body.String()
+	if rec.Code != 200 {
+		t.Fatal(rec.Code)
+	}
+	visible, details, ok := strings.Cut(body, `<details class="ins-basis">`)
+	if !ok || strings.Contains(visible, "249,179") || !strings.Contains(details, "249,179") || !strings.Contains(details, "本次未扣积分") || strings.Contains(body, "小幅影响") {
+		t.Fatalf("local evidence presentation: %s", body)
+	}
+	for _, want := range []string{"5.7 万人", "0.5 页", "35%", "64 次", "单页分析", "查看流量来源", "AI 分析来源"} {
+		if !strings.Contains(visible, want) {
+			t.Errorf("missing %s", want)
+		}
+	}
+	if strings.Count(visible, `class="ins"`) != 2 {
+		t.Error("expected two findings")
+	}
+	// Concentrate both leading pages on one day without changing their totals.
+	e.exec("DELETE FROM ga_daily_pages WHERE site_id=$1 AND path IN ('/','/search') AND date >= $2 AND date < $3", id, r.Start, r.End)
+	e.exec("UPDATE ga_daily_pages SET page_views=page_views+60000 WHERE site_id=$1 AND path IN ('/','/search') AND date=$2", id, r.End)
+	for i := 1; i < agent.InsightMaxFails; i++ {
+		if _, err := e.srv.Agent.GenerateInsight(ctx, &s, r); !errors.Is(err, agent.ErrInsightFallback) {
+			t.Fatal(err)
+		}
+	}
+	e.exec("UPDATE insights SET period_start=period_start-1,period_end=period_end-1,created_at=created_at-interval '21 hours' WHERE site_id=$1", id)
+	e.exec("UPDATE users SET auto_ai=true WHERE id=1")
+	calls := e.aiCalls.Load()
+	body = e.do("GET", fmt.Sprintf("/sites/%d/part/insight", id), nil).Body.String()
+	for _, want := range []string{"35%", "浏览集中在一天", "已暂停自动重试", "按最新数据重新生成"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %s: %s", want, body)
+		}
+	}
+	if calls != e.aiCalls.Load() || strings.Contains(body, "正在重新生成") {
+		t.Fatal("retried automatically after too many failures")
+	}
+	rec = e.do("POST", fmt.Sprintf("/sites/%d/part/insight", id), url.Values{})
+	if strings.Contains(rec.Header().Get("HX-Trigger"), asciiJSON("没能开始生成")) {
+		t.Fatal("saved fallback misreported as failure to start")
+	}
+	for until := time.Now().Add(5 * time.Second); time.Now().Before(until) && e.srv.Agent.Busy(agent.InsightKey(1, &s, r.Key)); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if e.aiCalls.Load() != calls+1 || e.st.InsightFailStreak(ctx, &id, r.Key) != agent.InsightMaxFails+1 {
+		t.Fatal("manual retry was blocked")
+	}
+}

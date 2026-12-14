@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -116,6 +117,8 @@ func TestPrivateModelRequests(t *testing.T) {
 		t.Fatal(data)
 	}
 	must(st.UpsertSignal(ctx, store.Signal{SiteID: id, Kind: "rank_drop", Severity: "warn", Title: secretText + "alert", Evidence: map[string]any{"query": secretText + "query", "short": secretText + "short", "from": 3, "to": 7}, EventDate: r.End}, "signal"))
+	must(st.UpsertSignal(ctx, store.Signal{SiteID: id, Kind: "low_ctr", Severity: "chance", Title: secretText + "ctr", Evidence: map[string]any{"query": secretText + "word", "path": "/a"}, EventDate: r.End}, "ctr"))
+	exec(`UPDATE ga_daily_pages SET title=' (not set) ' WHERE site_id=$1 AND path='/a' `, id)
 	must(st.AddNote(ctx, store.Note{SiteID: &id, Source: "chat", SourceID: 1, Title: secretText + "note", Content: secretText + "body"}))
 	var mode atomic.Value
 	mode.Store("insight")
@@ -157,11 +160,15 @@ func TestPrivateModelRequests(t *testing.T) {
 				}
 				for _, line := range strings.Split(req.Messages[1].Content, "\n") {
 					if strings.Contains(line, "[[P") && strings.Contains(line, "170") {
-						msg.Content = fmt.Sprintf(`{"headline":"[[S1]]","items":[{"title":"整体走势平稳 / 昨天","evidence":"%s","query":"untrusted"}]}`, strings.Fields(line)[0])
+						msg.Content = fmt.Sprintf(`{"headline":"[[S1]]","lede":"本期有页面开始获得浏览。","items":[{"title":"整体走势平稳 / 昨天","evidence":"%s","query":"untrusted"}]}`, strings.Fields(line)[0])
 						break
 					}
 				}
 			}
+		case "invalid-lede":
+			msg.Content = `{"headline":"访客增长","lede":"有 100 次浏览、20 位访客和 10 次搜索点击。"}`
+		case "valid-insight":
+			msg.Content = `{"headline":"近 7 天访客增长 20%","lede":"近 7 天有 20 位访客和 10 次搜索点击。"}`
 		case "card":
 			switch n {
 			case 1:
@@ -183,7 +190,7 @@ func TestPrivateModelRequests(t *testing.T) {
 			}
 		case "single-report":
 			msg.Content = `{"title":"周报","stories":[{"basis":"E2","title":"变化"}],"next":[{"text":"检查"}]}`
-		case "report", "diagnose":
+		case "report", "diagnose", "blocked-insight":
 			reason = "content_filter"
 		case "chat":
 			if n == 1 {
@@ -224,6 +231,62 @@ func TestPrivateModelRequests(t *testing.T) {
 	must(err)
 	if calls.Load() != 2 || !strings.Contains(string(ins.Content), s.Name) {
 		t.Fatalf("expected one repair and local site name: %s", ins.Content)
+	}
+	var rendered InsightContent
+	must(json.Unmarshal(ins.Content, &rendered))
+	if len(rendered.Items) != 1 || rendered.Items[0].Path != path || rendered.Items[0].Title != secretText+"title" || rendered.Items[0].Query != "" {
+		t.Fatal(rendered)
+	}
+	mode.Store("blocked-insight")
+	calls.Store(0)
+	_, err = a.GenerateInsight(ctx, &s, r)
+	if !errors.Is(err, ErrInsightFallback) {
+		t.Fatalf("filtered model: %v", err)
+	}
+	local, err := st.LatestInsight(ctx, &id, r.Key)
+	must(err)
+	var summary InsightContent
+	must(json.Unmarshal(local.Content, &summary))
+	if calls.Load() != 1 || local.Model != localModel || summary.Headline == localSummary || len(summary.Details) == 0 || strings.Contains(summary.Lede, "上期 0") || strings.Contains(string(local.Content), `\"from\"`) || len(summary.Items) > 2 {
+		t.Fatalf("local fallback: %+v", summary)
+	}
+	var refunded int
+	must(pool.QueryRow(ctx, `SELECT count(*) FROM ledger WHERE kind='insight' AND credits=0 AND prompt_tokens=120 AND NOT pending`).Scan(&refunded))
+	if refunded != 1 {
+		t.Fatal("insight fallback did not refund reservation")
+	}
+	if local.Status != "error" || !local.HasSummary() || st.InsightFailStreak(ctx, &id, r.Key) != 1 {
+		t.Fatalf("filtered result did not count toward retry limit: %s", local.Status)
+	}
+	env, err = a.scope(ctx, &id)
+	must(err)
+	facts := env.briefFacts(ctx, r)
+	var ref string
+	for i, line := range facts.lines {
+		if line.card.Query == secretText+"word" {
+			ref = fmt.Sprintf("E%d", i+1)
+		}
+	}
+	ctr := env.presentInsight(facts, InsightContent{Items: []InsightItem{{Evidence: ref}}}, true)
+	if len(ctr.Items) != 1 || ctr.Items[0].Title != "/a" || !strings.Contains(ctr.Items[0].Evidence, secretText+"word") || strings.Contains(js(ctr), "(not set)") {
+		t.Fatalf("query and page should be restored locally: %+v", ctr)
+	}
+	mode.Store("invalid-lede")
+	calls.Store(0)
+	_, err = a.GenerateInsight(ctx, &s, r)
+	if !errors.Is(err, ErrInsightFallback) || calls.Load() != 2 || st.InsightFailStreak(ctx, &id, r.Key) != 2 {
+		t.Fatalf("invalid introduction: %v, attempts=%d", err, calls.Load())
+	}
+	must(pool.QueryRow(ctx, `SELECT count(*) FROM ledger WHERE kind='insight' AND credits=0 AND prompt_tokens=240 AND NOT pending`).Scan(&refunded))
+	if refunded != 1 {
+		t.Fatal("failed introduction repair should be free")
+	}
+	mode.Store("valid-insight")
+	calls.Store(0)
+	_, err = a.GenerateInsight(ctx, &s, r)
+	must(err)
+	if calls.Load() != 1 || st.InsightFailStreak(ctx, &id, r.Key) != 0 {
+		t.Fatal("valid time window should succeed in one attempt and reset the failure streak")
 	}
 	mode.Store("report")
 	calls.Store(0)
@@ -301,5 +364,36 @@ func TestPrivateModelRequests(t *testing.T) {
 	must(err)
 	if calls.Load() != 2 || !strings.Contains(m.Content, path) || !strings.Contains(m.Content, s.Name) || !strings.Contains(m.Content, "按路径汇总") {
 		t.Fatalf("chat references: %+v", m)
+	}
+}
+
+func TestDemoInsightSiteTimezones(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := store.WithUser(context.Background(), testdb.User(t, pool, "demo@example.test"))
+	st := store.New(pool, secret.New("0123456789abcdef0123456789abcdef"))
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	m := metrics.New(st, syncer.New(st, log), log)
+	// Same local time, exactly one calendar day apart year-round.
+	sites := []store.Site{{Name: "West", Timezone: "Pacific/Honolulu", Demo: true}, {Name: "East", Timezone: "Pacific/Kiritimati", Demo: true}}
+	for i := range sites {
+		id, err := st.CreateSite(ctx, sites[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		sites[i].ID = id
+	}
+	if err := DemoExamples(ctx, st, m, sites); err != nil {
+		t.Fatal(err)
+	}
+	west, err := st.LatestInsight(ctx, &sites[0].ID, "d7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	east, err := st.LatestInsight(ctx, &sites[1].ID, "d7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !east.PeriodStart.Equal(west.PeriodStart.AddDate(0, 0, 1)) || !east.PeriodEnd.Equal(west.PeriodEnd.AddDate(0, 0, 1)) {
+		t.Fatalf("expected site-local example windows, got %v and %v", west.PeriodEnd, east.PeriodEnd)
 	}
 }

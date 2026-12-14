@@ -156,7 +156,19 @@ section.blk{scroll-margin-top:110px;padding-top:52px}
 .ins h3{margin:0;font-size:15.5px;font-weight:600;line-height:1.55}
 .ins .ev{color:var(--ink-2);font-size:13.5px;line-height:1.7}
 .ins .ev b{color:var(--ink);font-weight:600}
-.ins .acts{display:flex;gap:20px;margin-top:4px}
+.ins .acts{display:flex;gap:20px;margin-top:auto;padding-top:4px;flex-wrap:wrap}
+.ins h3,.ins .ev,.ins-lead .headline,.lead .headline,.ins-next,.todo .tx,.todo .why{overflow-wrap:anywhere}
+.ins-page:hover{text-decoration:underline;text-underline-offset:3px}
+.ins-next{margin:22px 0 0;padding-left:16px;border-left:2px solid var(--accent)}
+.ins-next h3{margin:0;font-size:14px;font-weight:600}
+.ins-next p{margin:4px 0 6px;color:var(--ink-2);font-size:14px;line-height:1.75}
+.ins-next .act{margin-right:18px}
+.ins-basis{margin-top:22px;font-size:13px;color:var(--ink-2)}
+.ins-basis summary{cursor:pointer;width:fit-content}
+.ins-basis ul{padding:10px 0;margin:10px 0 0;list-style:none;border-block:1px solid var(--line);font-variant-numeric:tabular-nums}
+.ins-basis li{padding:4px 0;line-height:1.65;overflow-wrap:anywhere}
+.ins-local{margin-top:14px;display:flex;align-items:baseline;gap:6px 12px;flex-wrap:wrap;font-size:12.5px;color:var(--ink-3)}
+.ins-local button{border-bottom:1px solid var(--line-2)}
 .guess{color:var(--warn-t);font-size:12px;border:1px solid color-mix(in srgb,var(--warn) 50%,transparent);border-radius:4px;padding:0 5px;margin-left:6px;font-weight:500;white-space:nowrap}
 .todo{margin-top:28px}
 .todo ol{list-style:none;margin:0;padding:0;counter-reset:t}

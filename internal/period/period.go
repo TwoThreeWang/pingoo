@@ -248,8 +248,6 @@ func (r Range) Kicker() string {
 		return "今日"
 	case "yesterday":
 		return "昨日"
-	case "d7":
-		return "本周"
 	}
 	if r.IsCustom {
 		return r.Label + " "

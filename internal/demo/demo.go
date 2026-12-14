@@ -192,7 +192,7 @@ func Seed(ctx context.Context, st *store.Store, det *signals.Detector) error {
 }
 
 // adSites 是演示里放了广告（AdSense）的网站：每千次浏览收入（美元），以及个别页面的收入系数。
-// JSON 工具箱的“JSON 转 CSV”广告位没放好（收入只有平均的两成），最近 5 天整站的广告单价也掉了一截——
+// JSON 工具箱的“JSON 转 CSV”广告位没放好（收入只有平均的两成），最近 7 天整站的广告单价也掉了一截——
 // 演示里能看到“广告收益下滑”和“高流量低收益页面”两种提醒。
 var adSites = map[string]struct {
 	rpm    float64
@@ -285,8 +285,8 @@ func seedSite(ctx context.Context, st *store.Store, id int64, idx int, sp siteSp
 		dayRPM, adRev, adImp, adClk := 0.0, 0.0, 0, 0
 		if hasAds {
 			dayRPM = ad.rpm * weekCurve[d.Weekday()] * noise(0.06)
-			if sp.name == "JSON 工具箱" && back <= 4 {
-				dayRPM *= 0.55 // 最近几天广告单价掉了一截
+			if sp.name == "JSON 工具箱" && back < 7 {
+				dayRPM *= 0.55 // 覆盖完整一周，避免触发提醒与否取决于周末落在哪几天
 			}
 			adRev = pv * dayRPM / 1000
 			adImp = round(pv * 1.7 * noise(0.05))

@@ -1,0 +1,129 @@
+package agent
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"pingoo/internal/metrics"
+	"pingoo/internal/period"
+	"pingoo/internal/store"
+)
+
+func TestCachedLocalSummary(t *testing.T) {
+	c := InsightContent{Headline: localSummary, Lede: "Moovie 本期 2026-12-07 ~ 2026-12-13\n访客：249,179，上期 192,235（增长 29.6%）\n浏览量：1,111,589，上期 768,392（增长 44.7%）\n搜索点击：146，上期 210（下降 30.5%）\n信号1 页面飙升 {\"views\":3312}\n/watch/secret"}
+	c.FormatCachedSummary(true)
+	if !strings.Contains(c.Lede, "5.7 万") || !strings.Contains(c.Lede, "0.5 页") || len(c.Details) != 3 || strings.Contains(js(c), "secret") || strings.Contains(js(c), "3312") || strings.Contains(c.Lede, "新访客") {
+		t.Fatalf("%+v", c)
+	}
+}
+
+func TestInsightLimitsAndLocalTargets(t *testing.T) {
+	e := toolEnv{sites: []store.Site{{ID: 7, Name: "本站"}}, refs: map[entity]string{}, values: map[string]entity{}, labels: map[string]string{}}
+	d := briefing{headline: "本地结论", lede: "本地概述"}
+	draft := InsightContent{Headline: strings.Repeat("长", 31), Lede: "访客从 1 到 2，浏览量从 3 到 4", Details: []string{"伪造证据"}, Todos: []InsightTodo{{Text: "优先核实", ID: 77}, {Text: "不展示"}}}
+	for i := 1; i <= 4; i++ {
+		path := fmt.Sprintf("/p%d", i)
+		ref := e.member(7, "pages", path)
+		e.labels[ref] = "标题 " + path
+		d.finding(ref+" 访客 10", ref+" 访客 10", InsightItem{Title: ref, Path: path, Evidence: "本地说明"}, 100)
+		x := InsightItem{Title: "假标题", Evidence: fmt.Sprintf("E%d", i), Path: "/other", SignalID: 123}
+		draft.Items = append(draft.Items, x, x)
+	}
+	out := e.presentInsight(d, draft, true)
+	if out.Headline != d.headline || out.Lede != d.lede || len(out.Items) != 3 || len(out.Todos) != 1 || out.Todos[0].ID != 0 || len(out.Details) != 4 || strings.Contains(js(out), "伪造") {
+		t.Fatal(out)
+	}
+	for i, card := range out.Items {
+		if card.Path != fmt.Sprintf("/p%d", i+1) || card.Title != "标题 "+card.Path || card.Evidence != "本地说明" || card.SignalID != 0 {
+			t.Fatal(card)
+		}
+	}
+}
+
+func TestLocalCoverageAndNoForcedAdvice(t *testing.T) {
+	r := period.Resolve("d7", time.Now(), time.UTC)
+	x := siteStats{r: r, cur: metrics.Totals{Users: 101, PV: 204}, prev: metrics.Totals{Users: 100, PV: 200}, c: 7, p: 7}
+	var d briefing
+	d.summary(x)
+	if d.next != "" || !strings.Contains(d.headline, "变化不大") {
+		t.Fatal(d)
+	}
+	x.p = 3
+	x.prev.Users = 0
+	d.summary(x)
+	if !strings.Contains(d.headline, "无法比较") || strings.Contains(d.lede, "增长") {
+		t.Fatal(d)
+	}
+	x.c = 0
+	d.summary(x)
+	if strings.Contains(d.lede, "0") || !strings.Contains(d.headline, "没有访客数据") {
+		t.Fatal(d)
+	}
+}
+
+func TestInsightCopyValidation(t *testing.T) {
+	e := toolEnv{labels: map[string]string{"[[P1]]": strings.Repeat("长", 101)}}
+	good := InsightContent{Headline: "近 7 天访客增长 20%", Lede: "近 28 天访客多了 1.2 万人，浏览量多了 12,300 次。"}
+	if !e.validInsight(good) || !e.concise("第 3 名的页面增长了 20%", 30, 1) {
+		t.Fatal("period or ordinal counted as an extra metric")
+	}
+	for _, lede := range []string{"", "增长 3%，下降 5%，持平 6 次", strings.Repeat("长", 101), "查看[[P1]]的增长"} {
+		bad := InsightContent{Headline: good.Headline, Lede: lede}
+		if e.validInsight(bad) {
+			t.Fatalf("invalid introduction accepted: %+v", bad)
+		}
+	}
+	good.Todos = []InsightTodo{{Text: "检查[[P1]]"}, {Text: "对比来源", Why: "查看[[P1]]"}}
+	out := e.presentInsight(briefing{}, good, true)
+	if out.Headline != good.Headline || out.Lede != good.Lede || len(out.Todos) != 1 || out.Todos[0].Text != "对比来源" || out.Todos[0].Why != "" {
+		t.Fatal(out)
+	}
+}
+
+func TestInsightPortfolio(t *testing.T) {
+	r := period.Resolve("today", time.Now(), time.UTC)
+	rows := []siteStats{{n: 1, r: r, c: 1, p: 1}, {n: 2, r: r, c: 1, p: 1}}
+	for _, n := range []int{0, 32} {
+		rows[0].cur.Users, rows[0].prev.Users = n, n
+		var d briefing
+		d.portfolio(rows)
+		if !strings.Contains(d.headline, "持平") || !strings.Contains(d.lede, "2 个网站") || strings.Contains(d.lede, "最大") {
+			t.Fatal(d)
+		}
+	}
+	var d briefing
+	rows[1].p = 0
+	d.portfolio(rows)
+	if !strings.Contains(d.lede, "1 个网站") {
+		t.Fatal(d)
+	}
+	rows[0].p = 0
+	d.portfolio(rows)
+	if !strings.Contains(d.headline, "不能完整比较") {
+		t.Fatal(d)
+	}
+
+	r = period.Resolve("d7", time.Now(), time.UTC)
+	for i := range rows {
+		rows[i] = siteStats{n: i + 1, r: r, c: 7, p: 7, cur: metrics.Totals{PV: 250}, prev: metrics.Totals{PV: 200}}
+	}
+	d.portfolio(rows)
+	if !strings.Contains(d.lede, " 500 次浏览") || !strings.Contains(d.lede, "多了 100 次") {
+		t.Fatal(d)
+	}
+}
+
+func TestInsightLocalPriority(t *testing.T) {
+	for _, kind := range []string{"traffic_spike", "traffic_drop", "rank_drop", "ad_low_page"} {
+		var d briefing
+		d.finding("", "", InsightItem{Title: "页面", Section: "content"}, 500)
+		d.finding("", "", InsightItem{Title: "点击", Section: "search"}, maxSearchPriority)
+		d.finding("", "", InsightItem{Title: kind, Section: sectionOf(kind)}, alertPriority(kind))
+		out := new(toolEnv).presentInsight(d, InsightContent{}, true)
+		if len(out.Items) != 2 || out.Items[1].Title != kind {
+			t.Fatal(out)
+		}
+	}
+}

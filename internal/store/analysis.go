@@ -99,6 +99,11 @@ type Insight struct {
 	CreatedAt   time.Time
 }
 
+// A failed AI attempt can still have a saved local summary.
+func (x Insight) HasSummary() bool {
+	return x.Status == "done" || (x.Status == "error" && len(x.Content) > 0)
+}
+
 func (s *Store) CreateInsight(ctx context.Context, siteID *int64, rangeKey string, start, end time.Time) (int64, error) {
 	var id int64
 	err := s.Pool.QueryRow(ctx, `INSERT INTO insights(user_id,site_id,range_key,period_start,period_end) SELECT $1,$2,$3,$4,$5
@@ -124,7 +129,7 @@ func (s *Store) InsightCard(ctx context.Context, siteID, id int64, index int) (j
 	var data json.RawMessage
 	var start, end time.Time
 	err := s.Pool.QueryRow(ctx, `SELECT content->'items'->($4::int),period_start,period_end FROM insights
-		WHERE user_id=$1 AND site_id=$2 AND id=$3 AND status='done' AND $4::int>=0`, UserID(ctx), siteID, id, index).Scan(&data, &start, &end)
+		WHERE user_id=$1 AND site_id=$2 AND id=$3 AND status IN ('done','error') AND content IS NOT NULL AND $4::int>=0`, UserID(ctx), siteID, id, index).Scan(&data, &start, &end)
 	return data, start, end, notFound(err)
 }
 

@@ -31,6 +31,30 @@
 
 {{define "insight-wait"}}<div class="loading-block"><div class="skel" style="width:80%;height:26px"></div><div class="skel" style="width:55%;height:26px"></div><div class="skel" style="width:90%"></div><div class="skel" style="width:70%"></div></div>{{end}}
 
+{{define "insight-retry"}}<button{{if eq .Insight.Model "本地统计"}} class="act"{{end}} hx-post="{{.RegenURL}}" hx-target="{{if .SiteID}}#insight-body{{else}}#ov-insight{{end}}" hx-swap="innerHTML">{{if .Outdated}}按最新数据重新生成{{else}}重新生成{{end}}</button>{{end}}
+
+{{define "insight-meta"}}
+  <div class="kicker mono"><span class="dia"></span>
+    <span>{{if .Outdated}}上次{{else if not .Range.IsCustom}}{{.Range.Kicker}}{{end}}{{if .SiteID}}洞察{{else}}摘要{{end}} · {{md .Insight.PeriodStart}}{{if ne (ymd .Insight.PeriodStart) (ymd .Insight.PeriodEnd)}} – {{md .Insight.PeriodEnd}}{{end}}</span>
+    {{if hasPrefix .Insight.Model "示例"}}<span>· 演示示例，不是 AI 生成</span>{{else if ne .Insight.Model "本地统计"}}<span>· AI 生成于 {{clock .Insight.CreatedAt}}</span>{{end}}
+    {{if .Running}}<span>· 正在重新生成…</span>{{else if and (not .NoAI) (ne .Insight.Model "本地统计")}}{{template "insight-retry" .}}{{end}}
+  </div>
+{{end}}
+
+{{define "insight-details"}}
+  {{if .Content.Details}}
+  <details class="ins-basis">
+    <summary>查看详细数据依据</summary>
+    <ul>{{range .Content.Details}}<li>{{.}}</li>{{end}}</ul>
+  </details>
+  {{end}}
+  {{if eq .Insight.Model "本地统计"}}
+  <div class="ins-local"><span>AI 分析未完成，已展示本地统计，本次未扣积分。{{if .RetryPaused}}连续失败，已暂停自动重试。{{end}}</span>
+    {{if and (not .Running) (not .NoAI)}}{{template "insight-retry" .}}{{end}}
+  </div>
+  {{end}}
+{{end}}
+
 {{define "overview-insight"}}
 <div {{if .Running}}hx-get="{{.PollURL}}" hx-trigger="every 3s" hx-swap="outerHTML"{{end}}>
   {{if and .NoAI (not .Content.Headline)}}
@@ -39,14 +63,14 @@
     <p class="lede">{{.AIMsg}} 下面的数字和“需要关注”不依赖 AI，已经可以用了。</p>
     {{if not (contains .AIMsg "演示")}}<div class="lead-acts"><a class="act main" href="/settings#ai">AI 与积分 <span class="arr">→</span></a></div>{{end}}
   {{else if .Content.Headline}}
-    <div class="kicker mono"><span class="dia"></span><span>{{.Range.Kicker}}摘要 · {{if hasPrefix .Insight.Model "示例"}}演示示例，不是 AI 生成{{else if eq .Insight.Model "本地统计"}}本地统计 · {{clock .Insight.CreatedAt}}{{else}}AI 生成于 {{clock .Insight.CreatedAt}}{{end}}{{if .Outdated}} · 基于 {{md .Insight.PeriodStart}} – {{md .Insight.PeriodEnd}} 的数据{{end}}</span>
-      {{if .Running}}<span>· 正在重新生成…</span>{{else if not .NoAI}}<span>·</span><button hx-post="{{.RegenURL}}" hx-target="#ov-insight" hx-swap="innerHTML">{{if .Outdated}}按最新数据重新生成{{else}}重新生成{{end}}</button>{{end}}</div>
+    {{template "insight-meta" .}}
     <h1 class="headline">{{.Content.Headline}}</h1>
     <p class="lede stat-lines">{{bold .Content.Lede}}</p>
     <div class="lead-acts">
       <a class="act main" href="/reports">阅读完整报告 <span class="arr">→</span></a>
       <a class="act" href="/chat">追问 AI <span class="arr">→</span></a>
     </div>
+    {{template "insight-details" .}}
   {{else if .Running}}
     <div class="kicker mono"><span class="dia"></span>{{.Range.Kicker}}摘要 · AI 正在查数据、写简报，大约 30 秒</div>
     {{template "insight-wait"}}

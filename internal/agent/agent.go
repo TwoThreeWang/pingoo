@@ -215,32 +215,32 @@ func (a *Agent) recovered(task string, v any) bool {
 
 // A brief needs one model call. Evidence fields are references: the user sees
 // the measured line from the application, never a model's transcription.
-type factLines []string
-
-func (f factLines) text() string { return strings.Join(f, "\n") }
-func (f factLines) lookup(ref string) string {
-	n, err := strconv.Atoi(strings.TrimPrefix(strings.TrimSpace(ref), "E"))
-	if err != nil || n < 1 || n > len(f) {
-		return ""
-	}
-	return f[n-1]
+type briefFact struct {
+	prompt   string // The only field sent to the model.
+	detail   string // Local, exact evidence, including labels omitted from the prompt.
+	card     InsightItem
+	priority int
 }
 
-func brief[T any](ctx context.Context, c *llm.Client, b *bill, factGroups []string, task string, valid func(T) bool) (T, factLines, llm.Usage, bool, error) {
+type factLines []briefFact
+
+func (f factLines) lookup(ref string) *briefFact {
+	n, err := strconv.Atoi(strings.TrimPrefix(strings.TrimSpace(ref), "E"))
+	if err != nil || n < 1 || n > len(f) {
+		return nil
+	}
+	return &f[n-1]
+}
+
+func brief[T any](ctx context.Context, c *llm.Client, b *bill, lines factLines, task string, valid func(T) bool) (T, llm.Usage, bool, error) {
 	var out T
-	var lines factLines
 	var req strings.Builder
-	for _, group := range factGroups {
-		for _, line := range strings.Split(group, "\n") {
-			if line != "" {
-				lines = append(lines, line)
-				fmt.Fprintf(&req, "E%d %s\n", len(lines), line)
-			}
-		}
+	for i, line := range lines {
+		fmt.Fprintf(&req, "E%d %s\n", i+1, line.prompt)
 	}
 	if len(lines) == 0 {
 		b.finish(llm.Usage{}, true)
-		return out, factLines{"没有可分析的网站"}, llm.Usage{}, false, nil
+		return out, llm.Usage{}, false, nil
 	}
 	facts := req.String()
 	resp, err := c.Chat(ctx, llm.Request{Messages: []llm.Message{{Role: "system", Content: systemPrompt}, {Role: "user", Content: facts + task}}, MaxTokens: maxOutput, Temperature: 0.3})
@@ -259,7 +259,7 @@ func brief[T any](ctx context.Context, c *llm.Client, b *bill, factGroups []stri
 	if errors.Is(err, llm.ErrContentFilter) {
 		err = nil
 	}
-	return out, lines, res.Usage, ok, err
+	return out, res.Usage, ok, err
 }
 
 // Malformed output gets one retry using the allowlisted evidence and schema.

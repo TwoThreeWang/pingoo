@@ -30,7 +30,7 @@ var ContentTabs = []struct{ Key, Label string }{
 }
 
 // pageAgg 汇总本期/对比期每个页面的浏览量，只返回两期里至少有一期达到 minViews 的页面。
-// 不查标题：大网站有几十万个页面，标题只给最后展示的那几行查（见 pageTitles）。
+// 不查标题：大网站有几十万个页面，标题只给最后展示的那几行查（见 PageTitles）。
 func (m *Svc) pageAgg(ctx context.Context, site store.Site, r period.Range, minViews int) ([]PageRow, error) {
 	rows, err := m.Store.Pool.Query(ctx, `
 		SELECT path,
@@ -60,9 +60,44 @@ func (m *Svc) pageAgg(ctx context.Context, site store.Site, r period.Range, minV
 	return out, rows.Err()
 }
 
-// pageTitles 给几个页面查标题（取浏览最多的那天的标题）。
+// PageChanges ranks by absolute impact. One date can account for an entire
+// surge, so include how many days actually recorded views. An absent baseline
+// may be a new page or a row omitted during sync, not a measured zero.
+type PageChange struct {
+	Path                         string
+	Views, PrevViews, ActiveDays int
+	HasCurrent, HasPrevious      bool
+}
+
+func (m *Svc) PageChanges(ctx context.Context, site store.Site, r period.Range) ([]PageChange, error) {
+	rows, err := m.Store.Pool.Query(ctx, `WITH pages AS (
+		SELECT path, sum(page_views) FILTER (WHERE date BETWEEN $2 AND $3) cur,
+		  sum(page_views) FILTER (WHERE date BETWEEN $4 AND $5) prev,
+		  count(*) FILTER (WHERE date BETWEEN $2 AND $3 AND page_views>0) days
+		FROM ga_daily_pages WHERE site_id=$1 AND date BETWEEN $4 AND $3
+		  AND NOT (path LIKE ANY($6::text[])) GROUP BY path)
+		SELECT path,coalesce(cur,0),coalesce(prev,0),days,cur IS NOT NULL,prev IS NOT NULL
+		FROM pages WHERE abs(coalesce(cur,0)-coalesce(prev,0)) >= $7
+		ORDER BY abs(coalesce(cur,0)-coalesce(prev,0)) DESC, days DESC, path LIMIT 6`,
+		site.ID, r.Start, r.End, r.PrevStart, r.PrevEnd, site.ExcludedPathPatterns(), max(20, r.Days*3))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PageChange
+	for rows.Next() {
+		var x PageChange
+		if err := rows.Scan(&x.Path, &x.Views, &x.PrevViews, &x.ActiveDays, &x.HasCurrent, &x.HasPrevious); err != nil {
+			return nil, err
+		}
+		out = append(out, x)
+	}
+	return out, rows.Err()
+}
+
+// PageTitles 给几个页面查标题（取浏览最多的那天的标题）。
 // 同步时把标题跟着搜索词变的页面（例如 /search）存成空标题；这类页面多数日子是空标题时只显示路径。
-func (m *Svc) pageTitles(ctx context.Context, siteID int64, from, to time.Time, paths []string) map[string]string {
+func (m *Svc) PageTitles(ctx context.Context, siteID int64, from, to time.Time, paths []string) map[string]string {
 	out := map[string]string{}
 	if len(paths) == 0 {
 		return out
@@ -230,7 +265,7 @@ func (m *Svc) Content(ctx context.Context, site store.Site, r period.Range, tab 
 	for i, p := range out {
 		paths[i] = p.Path
 	}
-	titles := m.pageTitles(ctx, site.ID, r.PrevStart, r.End, paths)
+	titles := m.PageTitles(ctx, site.ID, r.PrevStart, r.End, paths)
 	for i := range out {
 		out[i].Title = titles[out[i].Path]
 	}
@@ -321,7 +356,7 @@ func (m *Svc) evergreen(ctx context.Context, site store.Site) ([]PageRow, error)
 		paths = append(paths, p.Path)
 	}
 	src := m.mainSources(ctx, site.ID, start, end, paths)
-	titles := m.pageTitles(ctx, site.ID, start, end, paths)
+	titles := m.PageTitles(ctx, site.ID, start, end, paths)
 	for i := range out {
 		out[i].Main = src[out[i].Path]
 		out[i].Title = titles[out[i].Path]
