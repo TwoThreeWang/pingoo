@@ -208,6 +208,42 @@ func TestOverviewKeepsExpandedReferencesWithoutRetry(t *testing.T) {
 	}
 }
 
+func TestOverviewSiteReferenceVariants(t *testing.T) {
+	e := toolEnv{sites: make([]store.Site, 6)}
+	e.sites[2].Name, e.sites[5].Name = "回落站", "增长站"
+	d := briefing{}
+	d.add("9个可比网站合计浏览量增长14.1%")
+	d.add("[[S6]] 浏览量增长14.6%，[[S3]] 搜索点击下降84.1%")
+	const first = `{"headline":"9站合计浏览量增14.1%，但S3搜索点击骤降84.1%","lede":"[[S6]]浏览量增长14.6%。\n\n最值得关注的反差是[[S3]]：搜索点击下降84.1%。"}`
+	const second = `{"headline":"9站浏览量增14.1%，[S6]贡献最大，[S3]搜索点击骤降84.1%","lede":"[[S6]]贡献最大。\n\n[S3]搜索点击下降84.1%。"}`
+	for _, tc := range []struct {
+		name     string
+		replies  []string
+		headline string
+	}{
+		{"bare", []string{first}, "9站合计浏览量增14.1%，但回落站搜索点击骤降84.1%"},
+		{"single brackets", []string{second}, "9站浏览量增14.1%，增长站贡献最大，回落站搜索点击骤降84.1%"},
+		{"unknown then repaired", []string{`{"headline":"S4增长","lede":"查看来源。"}`, second}, "9站浏览量增14.1%，增长站贡献最大，回落站搜索点击骤降84.1%"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, calls, bodies := fakeAI(t, tc.replies...)
+			draft, usage, ok, err := brief(context.Background(), c, d.lines, overviewInsightPrompt, d.insightRefs().validate)
+			if err != nil || !ok || int(calls.Load()) != len(tc.replies) || int(usage.PromptTokens) != len(tc.replies)*100 {
+				t.Fatalf("unexpected calls=%d, usage=%+v, ok=%t, err=%v", calls.Load(), usage, ok, err)
+			}
+			out := e.presentInsight(d, draft, false)
+			if out.Headline != tc.headline || !strings.Contains(out.Lede, "回落站") || !strings.Contains(out.Lede, "增长站") {
+				t.Fatalf("incorrect presentation: %+v", out)
+			}
+			for _, body := range *bodies {
+				if strings.Contains(body, "回落站") || strings.Contains(body, "增长站") {
+					t.Fatal("local site names reached provider")
+				}
+			}
+		})
+	}
+}
+
 func TestInsightRepairFeedback(t *testing.T) {
 	e := toolEnv{sites: []store.Site{{Name: "私有站名"}}}
 	d := briefing{}
@@ -230,7 +266,7 @@ func TestInsightRepairFeedback(t *testing.T) {
 			t.Errorf("unexpected repair input: %q", unwanted)
 		}
 	}
-	c, calls, bodies = fakeAI(t, `{"headline":"S1浏览量上升","lede":"查看流量来源。"}`, good)
+	c, calls, bodies = fakeAI(t, `{"headline":"S2浏览量上升","lede":"查看流量来源。"}`, good)
 	out, _, ok, err = brief(context.Background(), c, d.lines, siteInsightPrompt, d.insightRefs().validate)
 	if err != nil || !ok || calls.Load() != 2 || !strings.Contains((*bodies)[1], "对象编号不合规") ||
 		!strings.Contains((*bodies)[1], "items") || !strings.Contains(e.display(out.Lede), "私有站名") {

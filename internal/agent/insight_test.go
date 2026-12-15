@@ -108,7 +108,7 @@ func TestInsightPeriodAndTodoReferences(t *testing.T) {
 			t.Errorf("%s: %s", title, reason)
 		}
 	}
-	for _, bad := range []string{"核查P1", "查看 S1", "核查Q1", "分析D7", "核查[[P2]]", "检查[[P1"} {
+	for _, bad := range []string{"核查P2", "查看 [S2]", "核查Q1", "分析D7", "核查[[P2]]", "检查[[P1", "检查[P1", "核查[[S1]", "核查[S1]]"} {
 		if reason := check(&InsightContent{Headline: bad, Lede: "查看来源。"}); !strings.Contains(reason, "对象编号") {
 			t.Errorf("accepted invalid title: %s", bad)
 		}
@@ -122,8 +122,43 @@ func TestInsightPeriodAndTodoReferences(t *testing.T) {
 			t.Errorf("invalid todo should use the local suggestion: %+v", out)
 		}
 	}
+	x := InsightContent{
+		Headline: "S1流量上升", Lede: "查看[P1]来源。",
+		Todos: []InsightTodo{{Text: "核查P1", Why: "对比[S1]和[[P1]]的来源变化"}},
+	}
+	out := e.presentInsight(d, x, true)
+	if out.Headline != "S3 数据站流量上升" || out.Lede != "查看首页来源。" || len(out.Todos) != 1 ||
+		out.Todos[0].Text != "核查首页" || out.Todos[0].Why != "对比S3 数据站和首页的来源变化" {
+		t.Fatalf("local references not restored: %+v", out)
+	}
 	if hint := insightRepairHint("未知规则：敏感内容"); hint == "" || strings.Contains(hint, "敏感内容") {
 		t.Errorf("unsafe or empty fallback hint: %q", hint)
+	}
+}
+
+func TestInsightReferenceNormalization(t *testing.T) {
+	d := briefing{}
+	d.add("[[S3]] [[S30]] [[Q1]] [[Q4]] [[D7]] [[P8]]")
+	refs := d.insightRefs()
+	for _, tc := range []struct{ raw, want string }{
+		{"S3、[S30]、[[S3]]、S3", "[[S3]]、[[S30]]、[[S3]]、[[S3]]"},
+		{"页面P8、词[Q1]及渠道D7", "页面[[P8]]、词[[Q1]]及渠道[[D7]]"},
+		{"今年 Q4 访客增长，Q1同比下降，D7 留存上升", "今年 Q4 访客增长，Q1同比下降，D7 留存上升"},
+		{"S3使用 Amazon S3 和 AWS S3 存储桶", "[[S3]]使用 Amazon S3 和 AWS S3 存储桶"},
+		{"S3存储桶、AS3、S3beta、v3.0、84.1%", "S3存储桶、AS3、S3beta、v3.0、84.1%"},
+	} {
+		got, problem := refs.normalize(tc.raw)
+		if got != tc.want || problem != "" {
+			t.Errorf("normalize(%q) = %q, %q, want %q", tc.raw, got, problem, tc.want)
+		}
+		if again, reason := refs.normalize(got); reason != "" || again != got {
+			t.Errorf("second pass changed %q to %q (%s)", got, again, reason)
+		}
+	}
+	for _, bad := range []string{"S300", "[S03]", "[[S1]]", "[[S3]", "[S3]]", "[[[S3]]]", "S3、P80"} {
+		if text, problem := refs.normalize(bad); problem == "" || text != bad {
+			t.Errorf("unexpected partial or unauthorized repair for %q: %q, %s", bad, text, problem)
+		}
 	}
 }
 

@@ -15,7 +15,7 @@ import (
 	"pingoo/internal/store"
 )
 
-const insightPrompt = `给站长写中文洞察。只用证据中出现的对象编号，完整保留双层方括号。区分事实和推测。数据覆盖不全、同步滞后或低基数会影响判断时要说明。访客增量不等于新增用户，搜索点击不等于访客，峰值日不能代表整周。没有明显变化时说明依据，不凑数字或建议。`
+const insightPrompt = `给站长写中文洞察。标题和正文引用对象时都要原样复制证据里的完整编号（包括双层方括号，如 [[S1]]）。区分事实和推测。数据覆盖不全、同步滞后或低基数会影响判断时要说明。访客增量不等于新增用户，搜索点击不等于访客，峰值日不能代表整周。没有明显变化时说明依据，不凑数字或建议。`
 
 const overviewInsightPrompt = insightPrompt + `
 这是首页概览。让站长一眼看出整体变化、哪个站影响最大、下一步先查什么。
@@ -536,10 +536,9 @@ func (e *toolEnv) highlights(ctx context.Context, d *briefing, x siteStats) {
 	}
 }
 
-var bareInsightRef = regexp.MustCompile(`\b[SPQD][0-9]+\b|\[\[|\]\]`)
-
-// 只在有明确时间语境时把 Q、D 缩写当作周期。单独的“核查 Q1”仍可能是搜索词编号。
-var insightPeriod = regexp.MustCompile(`(?:今年|去年|[0-9]{4}年)[ \t]*Q[1-4]\b|\bQ[1-4]\b[ \t]*(?:季度|同比|环比)|\bD[0-9]{1,3}\b[ \t]*留存`)
+// 先匹配有明确语境的周期和产品名，避免把它们当成本次分析的对象。
+var insightLiteral = regexp.MustCompile(`(?:今年|去年|[0-9]{4}年)[ \t]*Q[1-4]\b|\bQ[1-4]\b[ \t]*(?:季度|同比|环比)|\bD[0-9]{1,3}\b[ \t]*留存|\b(?:Amazon|AWS)[ \t]+S3\b|\bS3\b[ \t]*(?:对象存储|存储桶|存储服务)`)
+var insightToken = regexp.MustCompile(insightLiteral.String() + `|\[+[SPQD][0-9]+\]+|\b[SPQD][0-9]+\b|\[\[|\]\]`)
 
 type insightRefs map[string]bool
 
@@ -553,17 +552,35 @@ func (d briefing) insightRefs() insightRefs {
 	return refs
 }
 
-func (refs insightRefs) invalidReason(text string) string {
-	plain := insightPeriod.ReplaceAllString(text, " ")
-	if bareInsightRef.MatchString(refPattern.ReplaceAllString(plain, " ")) {
-		return "对象编号格式错误"
-	}
-	for _, ref := range refPattern.FindAllString(text, -1) {
-		if !refs[ref] {
-			return "对象编号未出现在本次证据中"
+// 模型有时在标题中省略一层或两层方括号。只补全本次证据里的精确编号，
+// 不猜测未知编号，也不对已经还原的站名、页面标题或搜索词做二次替换。
+func (refs insightRefs) normalize(text string) (string, string) {
+	var out strings.Builder
+	last := 0
+	for _, span := range insightToken.FindAllStringIndex(text, -1) {
+		start, end := span[0], span[1]
+		token := text[start:end]
+		if insightLiteral.MatchString(token) || refs[token] {
+			continue
 		}
+		id := strings.Trim(token, "[]")
+		canonical := "[[" + id + "]]"
+		if id == "" || (token != id && token != "["+id+"]" && token != canonical) ||
+			(start > 0 && text[start-1] == '[') || (end < len(text) && text[end] == ']') {
+			return text, "对象编号格式错误"
+		}
+		if !refs[canonical] {
+			return text, "对象编号未出现在本次证据中"
+		}
+		out.WriteString(text[last:start])
+		out.WriteString(canonical)
+		last = end
 	}
-	return ""
+	if last == 0 {
+		return text, ""
+	}
+	out.WriteString(text[last:])
+	return out.String(), ""
 }
 
 // 字数和指标数量由模型按证据决定。只检查必填字段和本次证据中的对象编号。
@@ -575,11 +592,13 @@ func (refs insightRefs) validate(x *InsightContent) string {
 	if strings.TrimSpace(x.Lede) == "" {
 		problems = append(problems, "lede 为空")
 	}
-	for _, text := range []string{x.Headline, x.Lede} {
-		if problem := refs.invalidReason(text); problem != "" {
+	for _, text := range []*string{&x.Headline, &x.Lede} {
+		normalized, problem := refs.normalize(*text)
+		if problem != "" {
 			problems = append(problems, problem)
 			break
 		}
+		*text = normalized
 	}
 	return strings.Join(problems, "；")
 }
@@ -593,7 +612,7 @@ func insightRepairHint(reason string) string {
 		hints = append(hints, "缺少 lede，请根据证据补充具体变化、影响和核查建议。")
 	}
 	if strings.Contains(reason, "对象编号") {
-		hints = append(hints, "上次的对象编号不合规。只复制证据中完整的双层方括号编号，禁止裸写 S3 等编号。")
+		hints = append(hints, "上次的对象编号不合规。标题和正文都要逐字复制本次证据中的双层方括号编号。找不到对应编号时请省略该引用。")
 	}
 	if len(hints) == 0 {
 		return "上次回答未通过格式校验，请按要求重新生成。"
@@ -627,8 +646,10 @@ func (e *toolEnv) presentInsight(d briefing, draft InsightContent, single bool) 
 		}
 		seen[f] = true
 		card := f.card
-		if card.Path == "" && card.Query == "" && strings.TrimSpace(title) != "" && !refPattern.MatchString(title) && refs.invalidReason(title) == "" {
-			card.Title = title
+		if card.Path == "" && card.Query == "" && strings.TrimSpace(title) != "" {
+			if normalized, problem := refs.normalize(title); problem == "" && !refPattern.MatchString(normalized) {
+				card.Title = normalized
+			}
 		}
 		card.Title = e.display(card.Title)
 		out.Items = append(out.Items, card)
@@ -665,13 +686,19 @@ func (e *toolEnv) presentInsight(d briefing, draft InsightContent, single bool) 
 	}
 	// 待办是可选项。跳过无效任务或去掉无效说明，避免为此重试整份洞察。
 	for _, t := range draft.Todos {
-		if d.section != "health" && strings.TrimSpace(t.Text) != "" && refs.invalidReason(t.Text) == "" {
-			if refs.invalidReason(t.Why) != "" {
-				t.Why = ""
-			}
-			out.Todos = []InsightTodo{{Text: e.display(t.Text), Why: e.display(t.Why)}}
-			break
+		if d.section == "health" || strings.TrimSpace(t.Text) == "" {
+			continue
 		}
+		text, problem := refs.normalize(t.Text)
+		if problem != "" {
+			continue
+		}
+		why, problem := refs.normalize(t.Why)
+		if problem != "" {
+			why = ""
+		}
+		out.Todos = []InsightTodo{{Text: e.display(text), Why: e.display(why)}}
+		break
 	}
 	if len(out.Todos) == 0 {
 		out.Next, out.NextSection = d.next, d.section

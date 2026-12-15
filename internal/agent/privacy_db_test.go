@@ -169,7 +169,7 @@ func TestPrivateModelRequests(t *testing.T) {
 		case "invalid-lede":
 			msg.Content = `{"headline":"访客增长","lede":" "}`
 		case "valid-insight":
-			msg.Content = `{"headline":"近 7 天访客增长 20%，搜索点击量下降 10%","lede":"近 7 天有 20 位访客、100 次浏览和 10 次搜索点击。\n检查主要页面和搜索词的变化。"}`
+			msg.Content = `{"headline":"S1近 7 天访客增长 20%，搜索点击量下降 10%","lede":"[S1]近 7 天有 20 位访客、100 次浏览和 10 次搜索点击。\n检查主要页面和搜索词的变化。"}`
 		case "card":
 			switch n {
 			case 1:
@@ -290,6 +290,7 @@ func TestPrivateModelRequests(t *testing.T) {
 	must(err)
 	must(json.Unmarshal(saved.Content, &rendered))
 	if calls.Load() != 1 || st.InsightFailStreak(ctx, &id, r.Key) != 0 || st.UserAIUsed(ctx, uid, st.MonthStart(ctx)) != used+1 ||
+		!strings.HasPrefix(rendered.Headline, s.Name+"近") || !strings.HasPrefix(rendered.Lede, s.Name+"近") ||
 		!strings.Contains(rendered.Lede, "100 次浏览和 10 次搜索点击。\n检查") {
 		t.Fatal("detailed insight should be saved in full, billed once and reset the failure streak")
 	}
