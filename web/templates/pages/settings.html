@@ -17,7 +17,7 @@
       <!-- 网站 -->
       <section class="spanel" id="p-sites">
         <div class="sblk">
-          <div class="sec-h"><h2>网站<small>{{len $d.Sites}} 个{{if lt $d.MaxSites 100000}}，最多 {{$d.MaxSites}} 个{{end}}</small></h2>
+          <div class="sec-h"><h2>网站<small>{{len $d.Sites}} 个{{if not $d.AI.Unlimited}}，最多 {{$d.MaxSites}} 个{{end}}</small></h2>
             <div class="r">
               <button class="btn sm" hx-get="/settings/sites/0" hx-target="#drawer-body" data-open="drawer">手动添加</button>
               <button class="btn dark sm" hx-get="/settings/import" hx-target="#modal-body" data-open="modal" {{if not $d.Google.Connected}}disabled title="需要先连接 Google 服务账号"{{end}}>导入网站</button>
@@ -44,7 +44,7 @@
       <!-- 套餐与 AI -->
       <section class="spanel" id="p-ai">
         <div class="sblk">
-          <div class="sec-h"><h2>{{if .SelfHosted}}AI 设置{{else}}套餐与 AI{{end}}<small>{{if .SelfHosted}}自部署模式不限制次数和网站数量{{else}}按套餐月度次数使用 AI，每月 1 日自动重置，未成功不计入次数{{end}}</small></h2></div>
+          <div class="sec-h"><h2>{{if .SelfHosted}}AI 设置{{else}}套餐与 AI{{end}}<small>{{if .SelfHosted}}自部署模式不限制次数和网站数量{{else if $d.AI.Admin}}管理员不限网站数和 AI 次数{{else}}所有网站共用每月 AI 次数，每月 1 日重置，任务失败不扣次数{{end}}</small></h2></div>
           {{template "settings-ai" $d.AI}}
         </div>
       </section>

@@ -1040,7 +1040,71 @@ func TestE2EAbuseLimits(t *testing.T) {
 	}
 }
 
-// TestE2EPlans：免费版的限制（1 个网站、不能比去年同期）；后台生成套餐卡密，用户兑换后升级；后台改套餐数值、直接设置用户套餐。
+func TestSavedPlanDisplayAndLimits(t *testing.T) {
+	e, ctx, _ := siteFixture(t)
+	uid := store.UserID(ctx)
+	user := e.cookie
+	e.login()
+	admin := e.cookie
+	setLimits := func(sites, calls string) {
+		t.Helper()
+		e.cookie = admin
+		rec := e.do("POST", "/admin/plans", url.Values{
+			"free_name": {"体验版"}, "free_sites": {sites}, "free_monthly_calls": {calls},
+			"basic_total_days": {"380"}, "basic_name": {"成长版"}, "pro_total_days": {"365"},
+		})
+		if !strings.Contains(rec.Header().Get("HX-Trigger"), asciiJSON("套餐已保存")) {
+			t.Fatalf("保存失败: %v", rec.Header())
+		}
+		e.cookie = user
+	}
+	setLimits("1", "0")
+	for route, want := range map[string]string{
+		"/": "体验版可连接 1 个网站", "/help": "成长版支持最长 15 天的同比", "/settings": "最多 1 个",
+	} {
+		body := e.do("GET", route, nil).Body.String()
+		if !strings.Contains(body, want) || !strings.Contains(body, "不含 AI 分析次数") || strings.Contains(body, "每月 0 次 AI 分析") {
+			t.Errorf("%s 没有反映已保存的套餐，预期 %s 和零额度说明", route, want)
+		}
+	}
+	if _, err := e.st.CreateSite(ctx, store.Site{Name: "第一站", Timezone: "UTC"}); err != nil {
+		t.Fatal(err)
+	}
+	add := func() { e.do("POST", "/settings/sites/0", url.Values{"name": {"第二站"}, "timezone": {"UTC"}}) }
+	add()
+	if e.st.SiteCount(ctx) != 1 {
+		t.Fatal("应拒绝超额添加网站")
+	}
+	calls := e.aiCalls.Load()
+	rec := e.do("POST", "/chat", url.Values{"text": {"你好"}})
+	if !strings.Contains(rec.Header().Get("HX-Trigger"), asciiJSON("不含 AI 分析次数")) || e.aiCalls.Load() != calls {
+		t.Fatalf("零额度应提示并拦截模型请求: %q", rec.Header().Get("HX-Trigger"))
+	}
+	reserve := func() error {
+		p := e.st.PlanOf(ctx, uid)
+		_, err := e.st.ReserveCall(ctx, uid, "chat", "test", p.MonthlyCalls, e.st.MonthStart(ctx))
+		return err
+	}
+	if !errors.Is(reserve(), store.ErrQuotaExceeded) {
+		t.Fatal("零额度应拒绝预占次数")
+	}
+	setLimits("2", "1")
+	add()
+	if e.st.SiteCount(ctx) != 2 || reserve() != nil || !errors.Is(reserve(), store.ErrQuotaExceeded) {
+		t.Fatal("调高额度后应允许第二个网站和一次调用")
+	}
+	setLimits("1", "2")
+	sites, err := e.st.Sites(ctx)
+	plan := e.st.PlanOf(ctx, uid)
+	if err != nil || len(sites) != 2 || plan.Paused(sites[0]) || !plan.Paused(sites[1]) {
+		t.Fatal("降低网站数应保留两站并暂停第二站")
+	}
+	if reserve() != nil || !errors.Is(reserve(), store.ErrQuotaExceeded) {
+		t.Fatal("调整套餐不能重置本月已用次数")
+	}
+}
+
+// TestE2EPlans：免费版的默认限制、兑换升级和后台调整套餐。
 func TestE2EPlans(t *testing.T) {
 	e := newE2E(t)
 	ctx := context.Background()

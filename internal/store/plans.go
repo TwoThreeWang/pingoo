@@ -58,8 +58,13 @@ type Plan struct {
 // Paid 表示付费套餐。
 func (p Plan) Paid() bool { return p.ID != PlanFree }
 
+const yearComparisonDays = 365
+
 // CanYoY 表示每日总数保留得够不够和去年同期比（rangeDays 是所选范围的天数）。
-func (p Plan) CanYoY(rangeDays int) bool { return p.TotalDays >= 365+rangeDays }
+func (p Plan) CanYoY(rangeDays int) bool { return p.TotalDays >= yearComparisonDays+rangeDays }
+
+// MaxYoYDays 返回每日总数的保留期允许同比的最长区间。
+func (p Plan) MaxYoYDays() int { return max(0, p.TotalDays-yearComparisonDays) }
 
 type PlanConfig struct {
 	Currency string          `json:"currency"` // 价格前面的符号，例如 $、¥

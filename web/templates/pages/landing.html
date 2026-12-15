@@ -25,7 +25,7 @@
     <h1 class="headline">网站发生了什么？<br>下一步<span>做什么？</span></h1>
     <p>把 Google Analytics 和 Search Console 放在一起看。每天找出流量下滑的页面、值得优化的搜索词和广告收入变化，让 AI 帮你排出轻重缓急。</p>
     {{template "start-actions" .}}
-    <div class="allowance">免费版可连接 {{($d.Plans.Get "free").Sites}} 个网站 · 每月 {{($d.Plans.Get "free").MonthlyCalls}} 次 AI 分析{{if ($d.Plans.Get "free").Digest}} · 每日邮件简报{{end}}</div>
+    <div class="allowance">{{$free := $d.Plans.Get "free"}}{{$free.Name}}可连接 {{$free.Sites}} 个网站 · {{aiAllowance $free.MonthlyCalls}}{{if $free.Digest}} · 每日邮件简报{{end}}</div>
     <a class="tlink" href="#self-host">在自己的服务器上运行 ↘</a>
   </div>
   <div class="product-frame">
@@ -60,7 +60,7 @@
       {{range $cfg.List}}<article class="price-card{{if eq .ID "basic"}} featured{{end}}">
         {{if eq .ID "basic"}}<span class="price-badge">推荐</span>{{end}}
         <div class="price-name">{{.Name}}</div>
-        <p class="price-tag">{{if eq .ID "free"}}接入最多 {{.Sites}} 个网站，含每日邮件简报与 {{num .MonthlyCalls}} 次/月 AI{{else if eq .ID "basic"}}个人站长与小站群：{{.Sites}} 个网站、{{keepText .DetailDays}}明细与 {{num .MonthlyCalls}} 次/月 AI{{else}}深度增长：{{.Sites}} 个网站、{{keepText .TotalDays}}趋势{{if .CanYoY 7}}（可同比）{{end}}与 {{num .MonthlyCalls}} 次/月 AI{{end}}</p>
+        <p class="price-tag">最多 {{.Sites}} 个网站，保留 {{keepText .TotalDays}}趋势{{if .MaxYoYDays}}（可同比）{{end}}</p>
         <div class="price-amount">
           {{if not .Paid}}<span class="num">免费</span>
           {{else if gt .Price 0.0}}<span class="cur">{{$cfg.Currency}}</span><span class="num">{{trimFloat .Price}}</span><span class="per">/ 月</span>
@@ -73,21 +73,21 @@
           <li>{{.Sites}} 个网站</li>
           <li>页面、来源、搜索词明细保留 {{keepText .DetailDays}}</li>
           <li>每日趋势保留 {{keepText .TotalDays}}</li>
-          <li class="{{if not (.CanYoY 7)}}off{{end}}">和去年同期对比</li>
+          <li>{{if .MaxYoYDays}}可与去年同期对比，最长 {{.MaxYoYDays}} 天{{else}}不支持去年同期对比{{end}}</li>
           <li class="{{if not .Digest}}off{{end}}">每天早上的邮件简报</li>
-          <li class="{{if not (gt .SyncHours 0)}}off{{end}}">每 {{if gt .SyncHours 0}}{{.SyncHours}}{{else}}12{{end}} 小时刷新数据</li>
-          <li>每月 {{num .MonthlyCalls}} 次 AI 分析（洞察 / 诊断 / 问答 / 报告）</li>
+          <li>{{if .SyncHours}}每 {{.SyncHours}} 小时检查更新{{else}}每天自动同步{{end}}</li>
+          <li>{{aiAllowance .MonthlyCalls}}{{if .MonthlyCalls}}（洞察 / 诊断 / 问答 / 报告）{{end}}</li>
         </ul>
       </article>{{end}}
     </div>
-    <p class="note" style="margin-top:16px">每个套餐都包含：每天自动同步 GA 和 Search Console、涨流量与收入机会清单、异常提醒、健康检查与每日邮件简报。AI 次数按自然月重置，任务未成功不会扣减次数。</p>
+    <p class="note" style="margin-top:16px">每个套餐都包含：每天自动同步 GA 和 Search Console、涨流量与收入机会清单、异常提醒、健康检查与每日邮件简报。AI 次数由同一账号下所有网站共用，每月 1 日重置。任务失败不扣次数，主动停止已产生模型用量的诊断计 1 次。</p>
   </section>
 
 <section class="wrap landing-story"><div class="story-kicker">05　/　隐私与常见问题</div><h2>连接之前，你可能想知道</h2>
 <details><summary>需要把 Google 密码交给 Pingoo 吗？</summary><p>不需要。你可以为专用服务账号授予指定网站的读取权限，上传的密钥会加密保存。<a class="tlink" href="/guide">查看图文教程</a></p></details>
 <details><summary>AI 能看到什么？</summary><p>分析使用日期、统计数字和临时编号。网站名、页面路径和搜索词在 Pingoo 内还原。<a class="tlink" href="/privacy">查看隐私政策</a></p></details>
 <details><summary>还没使用 GA4，可以先看搜索数据吗？</summary><p>可以。只要有 Search Console 访问权限，按向导选择“仅 Search Console”，手动添加网站即可。</p></details>
-<details><summary>云端和自部署怎么选？</summary><p>云端包含应用维护和按月分配的 AI 额度。想自己保管数据、选择模型且能维护服务器，可以选择自部署。</p></details>
+<details><summary>云端和自部署怎么选？</summary><p>云端由平台维护，AI 额度见<a class="tlink" href="#pricing">套餐</a>。想自己保管数据、选择模型且能维护服务器，可以选择自部署。</p></details>
 {{template "start-actions" .}}</section>
 {{end}}
 </main>{{end}}

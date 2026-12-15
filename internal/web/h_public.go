@@ -29,7 +29,7 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 // staticPage 渲染关于、隐私政策、服务条款这类固定内容的页面。
 func (s *Server) staticPage(name, title string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		s.page(w, r, name, title, "", map[string]any{"Updated": "2026 年 12 月 15 日", "Contact": s.Store.SettingOr(r.Context(), store.KeySMTPFrom, "")})
+		s.page(w, r, name, title, "", map[string]any{"Grace": store.GraceDays, "Updated": "2026 年 12 月 15 日", "Contact": s.Store.SettingOr(r.Context(), store.KeySMTPFrom, "")})
 	}
 }
 
@@ -55,6 +55,7 @@ func (s *Server) helpPage(w http.ResponseWriter, r *http.Request) {
 		d["Google"] = s.googleView(ctx)
 		p := s.Store.PlanOf(ctx, u.ID)
 		d["PlanName"] = p.Name
+		d["Unlimited"] = u.IsAdmin || s.Store.SelfHosted
 		d["CallsUsed"] = s.Store.UserAIUsed(ctx, u.ID, s.Store.MonthStart(ctx))
 		d["CallsLimit"] = p.MonthlyCalls
 		if m, err := s.Store.ModelFor(ctx, u.ID); err == nil {

@@ -100,7 +100,7 @@ func (s *Scheduler) planReminders(ctx context.Context) {
 			p := cfg.Get(u.Plan)
 			send("plan_expiring", u, "你的 Pingoo "+p.Name+"快到期了", p.Name+"快到期了", fmt.Sprintf(
 				"你的 Pingoo %s将在 %s 到期。到期后会回到%s：只保留 %d 个网站在同步、%d 天的明细数据、每月 %d 次 AI 分析（每日邮件简报仍免费保留）。"+
-					"到期后 %d 天内续费，数据一点都不会少。%s",
+					"到期后 %d 天内仍按原套餐期限保留数据，之后按新期限清理。%s",
 				p.Name, expAt(u), free.Name, free.Sites, free.DetailDays, free.MonthlyCalls, store.GraceDays, buy(p)))
 		}
 	}
@@ -109,7 +109,7 @@ func (s *Scheduler) planReminders(ctx context.Context) {
 			p := cfg.Get(u.Plan)
 			send("plan_expired", u, "你的 Pingoo "+p.Name+"已经到期", p.Name+"已经到期", fmt.Sprintf(
 				"你的 Pingoo %s已经在 %s 到期，现在按%s使用：超出 %d 个的网站暂停同步（数据还在），每月 AI 次数调整为 %d 次（每日邮件简报仍免费保留）。\n\n"+
-					"%d 天内续费，所有数据都会保留；超过 %d 天，超出%s保留期（明细 %d 天、每日总数 %d 天）的数据会被删除。%s",
+					"到期后 %d 天内仍按原套餐期限保留数据。超过 %d 天，超出%s保留期（明细 %d 天、每日总数 %d 天）的数据会被删除。%s",
 				p.Name, expAt(u), free.Name, free.Sites, free.MonthlyCalls, store.GraceDays, store.GraceDays, free.Name,
 				free.DetailDays, free.TotalDays, buy(p)))
 		}

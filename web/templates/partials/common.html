@@ -22,7 +22,7 @@
 <div class="ranges" role="group" aria-label="对比方式">
   <a href="{{.Base}}?range={{.Range.Key}}{{if .Sort}}&sort={{.Sort}}{{end}}" class="{{if not .Range.Compare}}on{{end}}">比上一期</a>
   {{if .YoY}}<a href="{{.Base}}?range={{.Range.Key}}{{if .Sort}}&sort={{.Sort}}{{end}}&cmp=yoy" class="{{if .Range.Compare}}on{{end}}" title="和 52 周前的同一段时间比（星期几对齐）">比去年同期</a>
-  {{else}}<a href="/help#plans" class="locked" title="和去年同期比要保留一年以上的每日数据：专业版可以和去年同期比（范围最长约一个月）">比去年同期 🔒</a>{{end}}
+  {{else}}<a href="/help#limits" class="locked" title="每日总数的保留天数须达到 365 天加所选天数。可缩短日期范围或查看保留期限。">比去年同期 🔒</a>{{end}}
 </div>
 {{end}}
 {{end}}

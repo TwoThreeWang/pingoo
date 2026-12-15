@@ -292,7 +292,7 @@
     </div>
   {{else}}
     {{range .D.Steps}}<div class="step"><div class="ic">{{if .Done}}{{icon "ok"}}{{else}}<span class="spin"></span>{{end}}</div><div><div class="s1">{{.Title}}</div>{{if .Detail}}<div class="s2 mono">{{.Detail}}</div>{{end}}</div></div>{{end}}
-    <div class="step"><div class="ic"><span class="spin"></span></div><div><div class="s1">{{if .D.Steps}}继续分析…{{else}}正在理解问题，决定先查什么…{{end}}</div><div class="s2">一般要一两分钟。关闭窗口会停止这次诊断，只按已经用掉的部分计费。</div></div></div>
+    <div class="step"><div class="ic"><span class="spin"></span></div><div><div class="s1">{{if .D.Steps}}继续分析…{{else}}正在理解问题，决定先查什么…{{end}}</div><div class="s2">一般要一两分钟。关闭窗口会停止这次诊断。若模型已产生用量，本次诊断计 1 次。</div></div></div>
   {{end}}
 </div>
 <div class="dr-f">

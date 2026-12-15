@@ -47,9 +47,9 @@
     {{if .SelfHosted}}<span class="muted">· 不限制站点数与 AI 次数</span>
     {{else if .Admin}}<span class="muted">· 管理员账号，不限网站和 AI 次数</span>
     {{else if .Expires}}<span class="muted">· 到期 {{tsDate (deref2 .Expires)}}（还剩 {{.DaysLeft}} 天）</span>
-    {{else if .Expired}}<span class="warn-t">· 付费套餐已于 {{tsDate (deref2 .Expired)}} 到期，{{tsDate .GraceEnd}} 前续费，数据一点都不会少</span>{{end}}
+    {{else if .Expired}}<span class="warn-t">· 付费套餐已于 {{tsDate (deref2 .Expired)}} 到期，{{tsDate .GraceEnd}} 前仍按原套餐期限保留数据</span>{{end}}
     {{if not .SelfHosted}}<span style="margin-left:auto;display:flex;gap:12px">{{if .Plan.BuyURL}}<a class="tlink" href="{{.Plan.BuyURL}}" target="_blank" rel="noopener">{{if .Expired}}续费{{else}}购买{{end}}{{.Plan.Name}}卡密</a>{{end}}<a class="tlink" href="/#pricing">比较套餐</a></span>{{end}}</div>
-  <div class="plan-facts">{{.SitesUsed}}{{if lt .Plan.Sites 100000}} / {{.Plan.Sites}}{{end}} 个网站 · 明细保留 {{keepText .Plan.DetailDays}} · 每日趋势保留 {{keepText .Plan.TotalDays}}{{if gt .Plan.SyncHours 0}} · 每 {{.Plan.SyncHours}} 小时刷新{{end}}{{if .Plan.Digest}} · 每日邮件简报{{end}}{{if not .Unlimited}} · 每月 {{num .CallsLimit}} 次 AI 分析{{end}}</div>
+  <div class="plan-facts">{{.SitesUsed}}{{if not .Unlimited}} / {{.Plan.Sites}}{{end}} 个网站 · 明细保留 {{keepText .Plan.DetailDays}} · 每日趋势保留 {{keepText .Plan.TotalDays}}{{if gt .Plan.SyncHours 0}} · 每 {{.Plan.SyncHours}} 小时检查更新{{else}} · 每天同步{{end}}{{if .Plan.Digest}} · 每日邮件简报{{end}}{{if not .Unlimited}} · {{aiAllowance .CallsLimit}}{{end}}</div>
 </div>
 <div class="big3">
   <div><div class="k">本月 AI 次数</div><div class="n">{{num .CallsUsed}}{{if not .Unlimited}} / {{num .CallsLimit}}{{end}}</div></div>
@@ -67,7 +67,7 @@
       {{range .Models}}<option value="{{.ID}}" {{if eq .ID $.ModelID}}selected{{end}}>{{.Name}}{{if .IsDefault}}（默认）{{end}}</option>{{end}}
     </select>
     <span class="hint">洞察、诊断、问答和报告都用这个模型。</span></div>
-  <label class="toggle"><input type="checkbox" class="sw" name="auto_ai" {{if .AutoAI}}checked{{end}}><span class="tx"><b>每天自动生成 AI 内容</b><span>每天同步完自动给每个网站写“近 7 天”的洞察，并按「报告」里的设置生成周报、月报{{if not .SelfHosted}}（会计入每月 AI 次数）{{end}}。关掉后只在你点“生成”时才使用。超过 3 天没打开 Pingoo 时洞察先不提前写，你回来打开页面时当场生成；报告不受影响。</span></span></label>
+  <label class="toggle"><input type="checkbox" class="sw" name="auto_ai" {{if .AutoAI}}checked{{end}}><span class="tx"><b>每天自动生成 AI 内容</b><span>每天同步完自动给每个网站写“近 7 天”的洞察，并按「报告」里的设置生成周报、月报{{if not .Unlimited}}（会计入每月 AI 次数）{{end}}。关掉后只在你点“生成”时才使用。超过 3 天没打开 Pingoo 时洞察先不提前写，你回来打开页面时当场生成；报告不受影响。</span></span></label>
   <div class="foot-save" style="border:0;padding-top:4px;justify-content:flex-start"><button class="btn dark" type="submit">保存</button></div>
 </form>
 {{else}}<p class="note">平台还没有可用的 AI 模型，等管理员配置好就能用了。</p>{{end}}
@@ -263,6 +263,6 @@
     <tr><th class="l">AI 功能</th><th>24 小时</th><th>7 天</th><th>30 天</th><th>30 天用过的人</th></tr>
     {{range $a.AI}}<tr><td class="l">{{ledgerKind .Kind}}</td><td class="tnum">{{num (index .Count 0)}}</td><td class="tnum">{{num (index .Count 1)}}</td><td class="tnum">{{num (index .Count 2)}}</td><td class="tnum">{{num .Users}}</td></tr>{{end}}
   </table></div>
-  <p class="note">都按“过去 24 小时 / 7 天 / 30 天”滚动计算。活跃 = 这段时间里登录过或打开过页面；AI 是发起的次数，含失败退回的和每天自动生成的洞察、报告。统计于 {{clock .At}}，每 5 分钟更新一次。</p>
+  <p class="note">都按“过去 24 小时 / 7 天 / 30 天”滚动计算。活跃 = 这段时间里登录过或打开过页面；AI 是发起的次数，含失败的任务和每天自动生成的洞察、报告。统计于 {{clock .At}}，每 5 分钟更新一次。</p>
 </div>
 {{end}}

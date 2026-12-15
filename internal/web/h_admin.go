@@ -42,12 +42,13 @@ type adminData struct {
 	SelfHosted   bool
 	SignupClosed bool
 	Plans        store.PlanConfig
+	Grace        int
 	Now          time.Time
 }
 
 func (s *Server) adminPage(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	d := adminData{Q: strings.TrimSpace(r.URL.Query().Get("q")), MailLimit: s.Store.MailLimit(ctx), Plans: s.Store.Plans(ctx), Now: time.Now(),
+	d := adminData{Q: strings.TrimSpace(r.URL.Query().Get("q")), MailLimit: s.Store.MailLimit(ctx), Plans: s.Store.Plans(ctx), Grace: store.GraceDays, Now: time.Now(),
 		ModelNames: map[int64]string{}, UserUsed: map[int64]int{}, SelfHosted: s.Cfg != nil && s.Cfg.SelfHosted, SignupClosed: !s.signupOpen(ctx)}
 	d.Users, _ = s.Store.Users(ctx, d.Q, 100)
 	_ = s.Store.Pool.QueryRow(ctx, `SELECT count(*) FROM users WHERE NOT demo`).Scan(&d.UserCount)
@@ -426,7 +427,7 @@ func (s *Server) adminCodes(w http.ResponseWriter, r *http.Request) {
 	plan := r.FormValue("kind") // basic / pro
 	cfg := s.Store.Plans(r.Context())
 	if plan != store.PlanBasic && plan != store.PlanPro {
-		http.Error(w, "请选择基础版或专业版", http.StatusBadRequest)
+		http.Error(w, "请选择付费套餐", http.StatusBadRequest)
 		return
 	}
 	if planDays < 1 || planDays > 3660 {

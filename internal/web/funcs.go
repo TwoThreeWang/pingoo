@@ -399,16 +399,14 @@ func money(v float64) string {
 	return b.String() + frac
 }
 
-// keepText 把保留天数写成好读的说法：不到两个月写天数，整月附近写“N 个月”（90 → 3 个月，395 → 13 个月）。
-func keepText(days int) string {
-	if days < 60 {
-		return strconv.Itoa(days) + " 天"
+// 套餐保留期和后台一样按天展示，避免把 395 天近似为 13 个月。
+func keepText(days int) string { return strconv.Itoa(days) + " 天" }
+
+func aiAllowance(calls int) string {
+	if calls == 0 {
+		return "不含 AI 分析次数"
 	}
-	m := float64(days) / 30.4
-	if math.Abs(m-math.Round(m)) < 0.1 {
-		return strconv.Itoa(int(math.Round(m))) + " 个月"
-	}
-	return strconv.Itoa(days) + " 天"
+	return "每月 " + num(calls) + " 次 AI 分析"
 }
 
 // trimFloat 把小数写成最短形式（1.5、0.25），先舍到 6 位，避免 1.5 × 100 显示成 150.00000000000003。
@@ -476,7 +474,7 @@ func funcMap() template.FuncMap {
 		"decDelta": func(cur, prev float64) template.HTML {
 			return tileDelta(metrics.Tile{Kind: "dec", Better: 1, HasVal: true, Cur: cur, Prev: prev})
 		},
-		"keepText": keepText,
+		"keepText": keepText, "aiAllowance": aiAllowance,
 		"host": func(raw string) string {
 			if u, err := url.Parse(raw); err == nil && u.Host != "" {
 				return u.Host

@@ -10,7 +10,7 @@ The interface and detailed guides are in Chinese. The demo uses six simulated we
 
 ## Hosted or self-hosted?
 
-- **Hosted** · [Register by email](https://pingoo.c2v2.com/register) and sign in with the initial password sent to you. The default free plan includes three sites, 15 AI tasks a month and daily email. Check [current limits](https://pingoo.c2v2.com/#pricing).
+- **Hosted** · [Register by email](https://pingoo.c2v2.com/register) and sign in with the initial password sent to you. The free plan includes a daily email digest. See [current plans](https://pingoo.c2v2.com/#pricing) for site limits and monthly AI allowances.
 - **Self-hosted** · Run one app instance with PostgreSQL 16. You manage your data, backups, SMTP and optional OpenAI-compatible provider. Pingoo imposes no monthly AI task or site count limit in this mode. Provider charges and data retention still apply. Public registration is disabled by default.
 
 ## Start a fresh installation

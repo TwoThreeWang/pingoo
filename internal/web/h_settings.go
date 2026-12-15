@@ -79,7 +79,7 @@ type settingsData struct {
 	IsAdmin     bool
 	Version     string
 	TZs         []string
-	DigestOn    bool // 每日邮件简报开着（付费套餐才有）
+	DigestOn    bool // 每日邮件简报开着
 	NextSync    string
 }
 
@@ -109,8 +109,11 @@ func (s *Server) aiStatus(r *http.Request, _ string) aiState {
 	if !s.Store.SelfHosted && !u.IsAdmin {
 		p := s.Store.PlanOf(ctx, u.ID)
 		used := s.Store.UserAIUsed(ctx, u.ID, s.Store.MonthStart(ctx))
+		if p.MonthlyCalls == 0 {
+			return aiState{Model: m, Msg: "当前套餐不含 AI 分析次数，可在「设置 → 套餐与 AI」查看套餐详情"}
+		}
 		if used >= p.MonthlyCalls {
-			return aiState{Model: m, Msg: fmt.Sprintf("本月 %d 次 AI 分析已用完，下月 1 日重置；到「设置 → 套餐与 AI」兑换套餐卡密可增加次数", p.MonthlyCalls)}
+			return aiState{Model: m, Msg: fmt.Sprintf("本月 %d 次 AI 分析已用完，下月 1 日重置。可在「设置 → 套餐与 AI」查看用量", p.MonthlyCalls)}
 		}
 	}
 	if _, _, over := s.Agent.Budget(ctx); over {
@@ -432,8 +435,8 @@ func (s *Server) redeem(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	msg := fmt.Sprintf("已开通%s，到期时间 %s（每月 %d 次 AI 分析）",
-		s.Store.Plans(r.Context()).Get(res.Plan).Name, inAppLoc(res.Expires).Format("2006-01-02 15:04"), res.MonthlyCalls)
+	msg := fmt.Sprintf("已开通%s，到期时间 %s（%s）",
+		s.Store.Plans(r.Context()).Get(res.Plan).Name, inAppLoc(res.Expires).Format("2006-01-02 15:04"), aiAllowance(res.MonthlyCalls))
 	toast(w, msg)
 	redirect(w, r, "/settings#ai")
 }

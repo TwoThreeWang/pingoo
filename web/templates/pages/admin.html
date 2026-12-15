@@ -58,7 +58,7 @@
         <form hx-post="/admin/plans" hx-swap="none">
           <div class="sblk">
             <div class="sec-h"><h2>套餐</h2></div>
-            <p class="note" style="margin:0 0 12px">付费套餐用“套餐卡密”开通（在「卡密」里生成）。所有套餐均包含每日邮件简报；付费套餐每 12 小时刷新一次数据。到期后功能马上回到免费版，数据再保留 7 天。</p>
+            <p class="note" style="margin:0 0 12px">保存后，首页和帮助页会同步更新，已有用户也按新额度使用。每个账号按列表顺序保留限额内的网站继续同步，其余网站暂停同步。每月 AI 次数由账号下所有网站共用，填 0 会停用该档的模型调用。修改额度不会清零本月用量。</p>
             <div class="tbl-wrap"><table class="tbl plan-form">
               <tr><th class="l"></th>{{range $d.Plans.List}}<th class="l">{{.Name}}</th>{{end}}</tr>
               <tr><td class="l">名称</td>{{range $d.Plans.List}}<td class="l"><input class="input" name="{{.ID}}_name" value="{{.Name}}" maxlength="20"></td>{{end}}</tr>
@@ -71,9 +71,9 @@
             </table></div>
             <div class="two" style="margin-top:12px">
               <div class="field"><label for="pcur">货币符号</label><input class="input" id="pcur" name="currency" value="{{$d.Plans.Currency}}" maxlength="4"><span class="hint">显示在价格前面，例如 $、¥、€。</span></div>
-              <div class="field"><span class="hint" style="margin-top:26px">每一档单独填购买地址（发卡网站、店铺或支付页）。首页价格卡片的“购买”按钮、设置页和到期提醒邮件会链接到对应那一档；不填时按钮改成“注册后升级”。</span></div>
+              <div class="field"><span class="hint" style="margin-top:26px">每一档单独填购买地址（发卡网站、店铺或支付页）。首页价格卡片的“购买”按钮、设置页和到期提醒邮件会链接到对应那一档。留空时不显示外部购买入口。</span></div>
             </div>
-            <p class="note">价格只用来展示，以及升级时折算剩余天数（例如基础版还剩 20 天、用专业版卡密升级，按价格比例折成专业版天数）。改短保留期后，超出的数据会在下次清理时删除。</p>
+            <p class="note">所有套餐含每日同步和邮件简报。付费套餐每 {{($d.Plans.Get "basic").SyncHours}} 小时额外检查更新。请在「卡密」中生成开通码。价格用于展示和跨档兑换时折算天数。到期后立即回到{{($d.Plans.Get "free").Name}}，原保留期再适用 {{$d.Grace}} 天。缩短保留期会在下次清理时删除过期数据。</p>
             <div class="foot-save"><span class="muted">修改立即生效。</span><button class="btn dark" type="submit">保存</button></div>
           </div>
         </form>
