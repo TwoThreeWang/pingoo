@@ -104,16 +104,18 @@ func assetHash() string {
 
 // view 是传给模板的数据。
 type view struct {
-	Asset   string
-	Page    string
-	Title   string
-	Nav     string
-	Version string
-	Path    string
-	User    *store.User // 没登录时为 nil
-	HasDemo bool        // 有演示数据：没登录的访客在顶栏能看到“看演示”
-	SEO     seoView     // 标题、描述、收录、统计代码（见 seo.go）
-	D       any
+	Asset      string
+	Page       string
+	Title      string
+	Nav        string
+	Version    string
+	Path       string
+	User       *store.User // 没登录时为 nil
+	HasDemo    bool        // 有演示数据：没登录的访客在顶栏能看到“看演示”
+	SelfHosted bool        // 自部署完整版：隐藏 SaaS 套餐/价格入口
+	SignupOpen bool        // 是否允许公开注册（自部署模式默认关闭）
+	SEO        seoView     // 标题、描述、收录、统计代码（见 seo.go）
+	D          any
 }
 
 // publicPages 用对外的页面布局（顶部是“首页 / 关于 / 登录 / 注册”），其余用应用里的布局。
@@ -141,8 +143,10 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, code int, name, 
 		hasDemo = err == nil
 	}
 	seo := s.seoFor(w, r, name, title, layout)
+	selfHosted := s.Cfg != nil && s.Cfg.SelfHosted
+	signupOpen := s.signupOpen(r.Context())
 	if err := t.ExecuteTemplate(&buf, layout, view{Asset: s.assetVer, Page: name, Title: title, Nav: nav, Version: Version, Path: r.URL.Path,
-		User: currentUser(r), HasDemo: hasDemo, SEO: seo, D: d}); err != nil {
+		User: currentUser(r), HasDemo: hasDemo, SelfHosted: selfHosted, SignupOpen: signupOpen, SEO: seo, D: d}); err != nil {
 		s.Log.Error("渲染页面失败", "page", name, "err", err)
 		http.Error(w, "页面渲染出错", 500)
 		return
@@ -281,7 +285,6 @@ func (s *Server) Handler() (http.Handler, error) {
 	mux.HandleFunc("GET /messages/{id}", s.messagePoll)
 	mux.HandleFunc("POST /messages/{id}/save", s.messageSave)
 
-	mux.HandleFunc("GET /credits", s.creditsPage)
 	mux.HandleFunc("GET /settings", s.settingsPage)
 	mux.HandleFunc("POST /settings/google", s.saveGoogle)
 	mux.HandleFunc("POST /settings/google/test", s.testGoogle)
@@ -307,7 +310,6 @@ func (s *Server) Handler() (http.Handler, error) {
 	mux.HandleFunc("GET /admin/part/activity", s.adminActivity)
 	mux.HandleFunc("POST /admin/settings", s.adminSaveSettings)
 	mux.HandleFunc("POST /admin/mail/test", s.adminMailTest)
-	mux.HandleFunc("POST /admin/users/{id}/credits", s.adminCredits)
 	mux.HandleFunc("POST /admin/users/{id}/disable", s.adminDisable)
 	mux.HandleFunc("POST /admin/users/{id}/plan", s.adminUserPlan)
 	mux.HandleFunc("POST /admin/plans", s.adminPlans)

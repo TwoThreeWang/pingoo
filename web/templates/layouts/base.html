@@ -40,8 +40,7 @@
       <a href="/chat" {{if eq .Nav "chat"}}class="on"{{end}}>问答</a>
     </nav>
     <div class="nav-r">
-      {{if .User}}{{if .User.Demo}}<span class="pill">演示账号 · 只能浏览</span><a href="/register">免费注册</a>
-      {{else}}<a href="/credits" class="credits{{if eq .Nav "credits"}} on{{end}}" title="积分明细">{{num .User.Credits}} 积分</a>{{end}}{{end}}
+      {{if and .User .User.Demo}}<span class="pill">演示账号 · 只能浏览</span><a href="/register">免费注册</a>{{end}}
       {{if and .User .User.IsAdmin}}<a href="/admin" {{if eq .Nav "admin"}}class="on"{{end}}>后台</a>{{end}}
       <a href="/help" class="nav-help">帮助</a>
       {{if and .User (not .User.Demo)}}<a href="/settings" {{if eq .Nav "settings"}}class="on"{{end}}>设置</a>{{end}}
@@ -72,11 +71,11 @@
   <div class="wrap">
     <a class="brand" href="/">{{icon "logo"}}Pingoo</a>
     <nav class="nav">
-      <a href="/#features">功能</a><a href="/#pricing">价格</a><a href="/help" {{if eq .Page "help"}}class="on"{{end}}>帮助</a><a href="/about" {{if eq .Page "about"}}class="on"{{end}}>关于</a>
+      <a href="/#features">功能</a>{{if not .SelfHosted}}<a href="/#pricing">价格</a>{{end}}<a href="/help" {{if eq .Page "help"}}class="on"{{end}}>帮助</a><a href="/about" {{if eq .Page "about"}}class="on"{{end}}>关于</a>
     </nav>
     <div class="nav-r">
       {{if .User}}<a class="btn dark sm" href="/overview">进入 Pingoo</a>
-      {{else}}{{if .HasDemo}}<form method="post" action="/demo" class="nav-demo"><button class="tlink" type="submit">看演示</button></form>{{end}}<a href="/login" {{if eq .Page "login"}}class="on"{{end}}>登录</a><a class="btn dark sm" href="/register">免费注册</a>{{end}}
+      {{else}}{{if .HasDemo}}<form method="post" action="/demo" class="nav-demo"><button class="tlink" type="submit">看演示</button></form>{{end}}<a href="/login" {{if eq .Page "login"}}class="on"{{end}}>登录</a>{{if .SignupOpen}}<a class="btn dark sm" href="/register">免费注册</a>{{end}}{{end}}
     </div>
   </div>
 </header>

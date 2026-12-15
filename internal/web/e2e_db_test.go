@@ -86,12 +86,11 @@ func newE2E(t *testing.T) *e2e {
 		t.Fatal(err)
 	}
 	_ = e.st.SetSetting(ctx, store.KeySiteURL, "http://pingoo.test") // 邮件里的链接用它
-	// 一个默认模型：输入 1 元/百万、输出 2 元/百万、倍率 1 → 一次假回答（1 万 + 5 千 tokens）= 0.02 元 = 2 积分
+	// 一个默认模型：输入 1 元/百万、输出 2 元/百万、倍率 1
 	if _, err := e.st.SaveModel(ctx, store.AIModel{Name: "假模型", Model: "fake", BaseURL: ai.URL, APIKey: "k", PriceIn: 1, PriceOut: 2, PriceCache: 0.5,
 		Multiplier: 1, Enabled: true, IsDefault: true}); err != nil {
 		t.Fatal(err)
 	}
-	_ = e.st.AddCredits(ctx, 1, 100000, "admin", "测试")
 	sy := syncer.New(e.st, log)
 	m := metrics.New(e.st, sy, log)
 	ag := agent.New(e.st, m, sy, log)
@@ -240,9 +239,9 @@ func TestE2EPagesRangesAndSession(t *testing.T) {
 			t.Errorf("GET %s（没登录）= %d", p, rec.Code)
 		}
 	}
-	// 帮助页：没登录也能看，价格表按后台的模型算（假模型输入 1 元/百万 × 倍率 1 = 100 积分/百万）
-	if body := e.do("GET", "/help", nil).Body.String(); !strings.Contains(body, "假模型") || !strings.Contains(body, "<td>100</td>") || !strings.Contains(body, "/login?next=/help%23feedback") {
-		t.Error("帮助页应该列出模型价格，没登录时提示登录后反馈")
+	// 帮助页：没登录也能看，展示套餐与反馈入口
+	if body := e.do("GET", "/help", nil).Body.String(); !strings.Contains(body, "免费版") || !strings.Contains(body, "/login?next=/help%23feedback") {
+		t.Error("帮助页应该展示套餐说明，没登录时提示登录后反馈")
 	}
 	if rec := e.do("GET", "/overview", nil); rec.Code != http.StatusSeeOther {
 		t.Errorf("没登录访问概览应该跳到登录页: %d", rec.Code)
@@ -422,6 +421,8 @@ func TestE2ESettingsAndAI(t *testing.T) {
 	if got, _ := e.st.Site(ctx, site.ID); got.SignalLevel != "high" || e.count(`SELECT count(*) FROM ga_daily`) != 1 {
 		t.Errorf("只改灵敏度：应该存上并且不动数据 (level=%q)", got.SignalLevel)
 	}
+	form.Set("original_ga", site.GAProperty)
+	form.Set("original_gsc", site.GSCSite)
 	form.Set("ga_property", "properties/222")
 	e.do("POST", fmt.Sprintf("/settings/sites/%d", site.ID), form)
 	if e.count(`SELECT count(*) FROM ga_daily`) != 0 || e.count(`SELECT count(*) FROM gsc_daily`) != 1 || e.count(`SELECT count(*) FROM sync_state`) != 1 {
@@ -431,9 +432,9 @@ func TestE2ESettingsAndAI(t *testing.T) {
 		t.Error("编辑表单里应该选中当前的灵敏度")
 	}
 
-	// 后台全站设置：每日用量上限、网站数；提醒类型是个人设置
-	e.do("POST", "/admin/settings", url.Values{"ai_daily_token_cap": {"2,000,000"}, "signup_bonus": {"30"}})
-	if e.st.DailyTokenCap(ctx) != 2000000 || e.st.IntSetting(ctx, store.KeySignupBonus, 0) != 30 {
+	// 后台全站设置：每日用量上限；提醒类型是个人设置
+	e.do("POST", "/admin/settings", url.Values{"ai_daily_token_cap": {"2,000,000"}})
+	if e.st.DailyTokenCap(ctx) != 2000000 {
 		t.Errorf("全站设置没存上: cap=%d", e.st.DailyTokenCap(ctx))
 	}
 	// 站点、发信设置：格式不对的项不保存；SMTP 密码加密保存，留空不修改；“暂停注册”只在它自己的表单里处理
@@ -474,16 +475,15 @@ func TestE2ESettingsAndAI(t *testing.T) {
 		t.Errorf("后台应该显示保存的全站设置，不再有保留期限的选项: %q", body[max(0, i-20):min(len(body), i+120)])
 	}
 
-	// 问答：正常回答、按实际用量扣积分；回答里的外链图片不渲染
-	before := e.count(`SELECT credits FROM users WHERE id=1`)
+	// 问答：正常回答、记录用量；回答里的外链图片不渲染
 	e.do("POST", "/chat", url.Values{"text": {"最近怎么样？"}})
 	var convID, msgID int64
 	_ = e.st.Pool.QueryRow(ctx, `SELECT conversation_id, id FROM messages WHERE role='assistant' ORDER BY id DESC LIMIT 1`).Scan(&convID, &msgID)
 	if msg := e.waitMessage(msgID); msg.Status != "done" || len(msg.Followups) != 2 {
 		t.Fatalf("问答应该正常完成: %+v", msg)
 	}
-	if got := e.count(`SELECT credits FROM users WHERE id=1`); got != before-2 {
-		t.Errorf("一次问答（1 万输入 + 5 千输出，1 元/2 元每百万）应该扣 2 积分：%d → %d", before, got)
+	if e.count(`SELECT count(*) FROM ledger WHERE user_id=1 AND kind='chat' AND NOT pending AND NOT failed AND prompt_tokens=10000`) != 1 {
+		t.Error("一次问答应该记一条有效的 AI 调用流水")
 	}
 	if body := e.do("GET", fmt.Sprintf("/chat/%d", convID), nil).Body.String(); strings.Contains(body, "<img") || !strings.Contains(body, "<strong>1,200</strong>") {
 		t.Error("回答应该按 Markdown 渲染，但不渲染图片")
@@ -574,7 +574,6 @@ func TestE2EIsolation(t *testing.T) {
 	e.do("POST", fmt.Sprintf("/sites/%d/diagnose", aSite), url.Values{"title": {"x"}})
 	e.do("POST", "/reports", url.Values{"kind": {"weekly"}, "site": {fmt.Sprint(aSite)}})
 	e.do("POST", "/settings/sync", url.Values{"site": {fmt.Sprint(aSite)}})
-	_ = e.st.AddCredits(ctx, bID, 1000, "admin", "测试")
 	e.do("POST", "/chat", url.Values{"text": {"甲的网站怎么样"}, "scope": {fmt.Sprint(aSite)}})
 	if e.count(`SELECT count(*) FROM sites WHERE id=$1 AND name='甲的秘密网站'`, aSite) != 1 {
 		t.Error("乙删掉或改掉了甲的网站")
@@ -600,9 +599,6 @@ func TestE2EIsolation(t *testing.T) {
 	// 普通用户进不了后台
 	if rec := e.do("GET", "/admin", nil); rec.Code != http.StatusNotFound {
 		t.Errorf("普通用户打开后台应该 404，得到 %d", rec.Code)
-	}
-	if rec := e.do("POST", fmt.Sprintf("/admin/users/%d/credits", bID), url.Values{"delta": {"999"}}); rec.Code != http.StatusNotFound {
-		t.Errorf("普通用户不能给自己加积分: %d", rec.Code)
 	}
 }
 
@@ -631,11 +627,10 @@ func TestE2ERegisterResetEmail(t *testing.T) {
 		t.Error("被拒绝的注册不应该建用户、不应该占发信额度")
 	}
 
-	// 新注册：送积分（后台设了 30）
-	_ = e.st.SetSetting(ctx, store.KeySignupBonus, "30")
+	// 新注册：记录登录时间
 	uid := e.newUser("new@example.com")
-	if u, _ := e.st.User(ctx, uid); u.Credits != 30 || u.LastLoginAt == nil {
-		t.Errorf("新用户应该有 30 赠送积分、登录时间已记录: %+v", u)
+	if u, _ := e.st.User(ctx, uid); u.LastLoginAt == nil {
+		t.Errorf("新用户登录时间已记录: %+v", u)
 	}
 	// 已经登录过的邮箱再注册：响应和正常一样，邮件是“已经注册过”的提醒
 	rec := reg("new@example.com")
@@ -718,130 +713,96 @@ func TestE2ERegisterResetEmail(t *testing.T) {
 	}
 }
 
-// TestE2EBilling：没积分不能用 AI；卡密充值；按用量扣积分；失败全额退回；后台调整和停用。
-func TestE2EBilling(t *testing.T) {
+// TestE2EQuotaAndPlans：按月 AI 次数配额限制；失败不计入次数；重启清理占位；兑换套餐卡密增加次数；后台停用。
+func TestE2EQuotaAndPlans(t *testing.T) {
 	e := newE2E(t)
 	ctx := context.Background()
 	uid := e.newUser("payer@example.com")
-	if _, err := e.st.CreateSite(store.WithUser(ctx, uid), store.Site{Name: "计费测试", Timezone: "UTC"}); err != nil {
+	if _, err := e.st.CreateSite(store.WithUser(ctx, uid), store.Site{Name: "配额测试", Timezone: "UTC"}); err != nil {
 		t.Fatal(err)
 	}
-	credits := func() int { return e.count(`SELECT credits FROM users WHERE id=$1`, uid) }
+	used := func() int { return e.st.UserAIUsed(ctx, uid, e.st.MonthStart(ctx)) }
 
+	// 把当月免费次数填满：再发问答直接被拒，不建对话、不调用 AI
+	freeLimit := e.st.Plans(ctx).Get(store.PlanFree).MonthlyCalls
+	for i := 0; i < freeLimit; i++ {
+		e.exec(`INSERT INTO ledger(user_id,kind,model) VALUES($1,'chat','假模型')`, uid)
+	}
 	calls := e.aiCalls.Load()
 	rec := e.do("POST", "/chat", url.Values{"text": {"你好"}})
-	if !strings.Contains(rec.Header().Get("HX-Trigger"), asciiJSON("积分不足")) || e.aiCalls.Load() != calls || e.count(`SELECT count(*) FROM conversations WHERE user_id=$1`, uid) != 0 {
-		t.Errorf("没有积分时问答应该直接提示、不调用 AI: %q", rec.Header().Get("HX-Trigger"))
+	if !strings.Contains(rec.Header().Get("HX-Trigger"), asciiJSON("用完")) || e.aiCalls.Load() != calls || e.count(`SELECT count(*) FROM conversations WHERE user_id=$1`, uid) != 0 {
+		t.Errorf("本月次数用完时问答应该直接提示、不调用 AI: %q", rec.Header().Get("HX-Trigger"))
 	}
 
-	// 管理员生成卡密（直接下载 CSV），用户兑换
+	// 管理员生成套餐卡密（直接下载 CSV），用户兑换提升额度
 	userCookie := e.cookie
 	e.login()
-	rec = e.do("POST", "/admin/codes", url.Values{"count": {"2"}, "credits": {"50"}, "batch": {"测试批次"}})
+	rec = e.do("POST", "/admin/codes", url.Values{"kind": {"basic"}, "count": {"2"}, "plan_days": {"30"}, "batch": {"测试批次"}})
 	rows, err := csv.NewReader(strings.NewReader(strings.TrimPrefix(rec.Body.String(), "\xEF\xBB\xBF"))).ReadAll()
-	if err != nil || len(rows) != 3 || rows[1][1] != "50 积分" {
+	if err != nil || len(rows) != 3 || rows[1][1] != "基础版 30 天" {
 		t.Fatalf("卡密 CSV 不对: %v %v", rows, err)
 	}
 	if e.count(`SELECT count(*) FROM redeem_codes WHERE code_hash=$1`, rows[1][0]) != 0 {
 		t.Error("数据库里不应该存卡密原文")
 	}
-	// 积分卡密购买链接：不是 http(s) 的不保存；填了之后设置页和积分明细页都有“购买积分卡密”
-	e.do("POST", "/admin/settings", url.Values{"credits_buy_url": {"javascript:alert(1)"}})
-	if e.st.SettingOr(ctx, store.KeyCreditsBuy, "") != "" {
-		t.Error("不是 http(s) 的购买链接不应该保存")
-	}
-	e.do("POST", "/admin/settings", url.Values{"credits_buy_url": {"https://shop.example.com/credits"}})
 	e.cookie = userCookie
-	for _, path := range []string{"/settings", "/credits"} {
-		if body := e.do("GET", path, nil).Body.String(); !strings.Contains(body, `href="https://shop.example.com/credits"`) {
-			t.Errorf("%s 应该有积分卡密的购买链接", path)
-		}
-	}
 	code := strings.ToLower(strings.ReplaceAll(rows[1][0], "-", " "))
-	e.do("POST", "/settings/redeem", url.Values{"code": {code}})
-	if credits() != 50 {
-		t.Fatalf("兑换后应该有 50 积分，实际 %d", credits())
+	rec = e.do("POST", "/settings/redeem", url.Values{"code": {code}})
+	if !strings.Contains(rec.Header().Get("HX-Trigger"), asciiJSON("基础版")) {
+		t.Fatalf("兑换失败: %q", rec.Header().Get("HX-Trigger"))
 	}
-	if rec := e.do("POST", "/settings/redeem", url.Values{"code": {rows[1][0]}}); !strings.Contains(rec.Header().Get("HX-Trigger"), asciiJSON("已经用过")) || credits() != 50 {
+	if rec := e.do("POST", "/settings/redeem", url.Values{"code": {rows[1][0]}}); !strings.Contains(rec.Header().Get("HX-Trigger"), asciiJSON("已经用过")) {
 		t.Error("同一张卡密不能兑换两次")
 	}
 
-	// 问答按用量扣 2 积分，流水里有一条已结算的记录
+	// 问答成功：本月次数 +1，流水里记入 token 用量与内部估算成本
+	beforeUsed := used()
 	e.do("POST", "/chat", url.Values{"text": {"最近怎么样"}})
 	var msgID int64
 	_ = e.st.Pool.QueryRow(ctx, `SELECT m.id FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE c.user_id=$1 AND m.role='assistant' ORDER BY m.id DESC LIMIT 1`, uid).Scan(&msgID)
 	if msg := e.waitMessage(msgID); msg.Status != "done" {
 		t.Fatalf("问答应该成功: %+v", msg)
 	}
-	if credits() != 48 || e.count(`SELECT count(*) FROM ledger WHERE user_id=$1 AND kind='chat' AND credits=-2 AND NOT pending AND prompt_tokens=10000`, uid) != 1 {
-		t.Errorf("应该扣 2 积分并记一条流水，余额 %d", credits())
+	if used() != beforeUsed+1 || e.count(`SELECT count(*) FROM ledger WHERE user_id=$1 AND kind='chat' AND credits=-2 AND NOT pending AND NOT failed AND prompt_tokens=10000`, uid) != 1 {
+		t.Errorf("应该计 1 次调用并记一条流水，used=%d", used())
 	}
 
-	// 接口没返回用量：按字数估算后照样扣（至少 1 积分），流水里注明是估算的
+	// 接口没返回用量：按字数估算后记录用量，流水里注明是估算的
 	e.noUsage.Store(true)
 	e.do("POST", "/chat", url.Values{"text": {"本周有哪些增长机会"}})
 	_ = e.st.Pool.QueryRow(ctx, `SELECT m.id FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE c.user_id=$1 AND m.role='assistant' ORDER BY m.id DESC LIMIT 1`, uid).Scan(&msgID)
 	if msg := e.waitMessage(msgID); msg.Status != "done" {
 		t.Fatalf("问答应该成功: %+v", msg)
 	}
-	spent := 48 - credits()
-	if spent < 1 || e.count(`SELECT count(*) FROM ledger WHERE user_id=$1 AND kind='chat' AND credits=$2 AND prompt_tokens>0 AND completion_tokens>0 AND note='接口没有返回用量，按字数估算'`, uid, -spent) != 1 {
-		t.Errorf("没有用量时应该按字数估算扣费并注明，扣了 %d", spent)
+	if e.count(`SELECT count(*) FROM ledger WHERE user_id=$1 AND kind='chat' AND NOT failed AND prompt_tokens>0 AND completion_tokens>0 AND note='接口没有返回用量，按字数估算'`, uid) != 1 {
+		t.Error("没有用量时应该按字数估算并注明")
 	}
 	e.noUsage.Store(false)
-	_ = e.st.AddCredits(ctx, uid, int64(spent), "admin", "测试") // 补回 48，下面的数字照旧
 
-	// 实际用量超过预扣：按实际扣（100 万 + 10 万 tokens = 1.2 元 = 120 积分，预扣只有 14），余额变负，之后不能再用 AI
-	e.bigUse.Store(true)
-	e.do("POST", "/chat", url.Values{"text": {"写一份很长的分析"}})
-	_ = e.st.Pool.QueryRow(ctx, `SELECT m.id FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE c.user_id=$1 AND m.role='assistant' ORDER BY m.id DESC LIMIT 1`, uid).Scan(&msgID)
-	if msg := e.waitMessage(msgID); msg.Status != "done" {
-		t.Fatalf("问答应该成功: %+v", msg)
-	}
-	e.bigUse.Store(false)
-	if credits() != 48-120 || e.count(`SELECT count(*) FROM ledger WHERE user_id=$1 AND kind='chat' AND credits=-120 AND note LIKE '%超过预扣 106 积分%'`, uid) != 1 {
-		t.Errorf("超过预扣时应该按实际扣 120 积分并注明，余额 %d", credits())
-	}
-	calls = e.aiCalls.Load()
-	if rec := e.do("POST", "/chat", url.Values{"text": {"再来"}}); !strings.Contains(rec.Header().Get("HX-Trigger"), asciiJSON("积分不足")) || e.aiCalls.Load() != calls {
-		t.Error("余额为负时不能再用 AI")
-	}
-	_ = e.st.AddCredits(ctx, uid, -10, "admin", "测试")
-	if credits() != 48-120 {
-		t.Errorf("余额已经是负数时，后台扣减不能再扣，也不能反而加上: %d", credits())
-	}
-	_ = e.st.AddCredits(ctx, uid, 120, "admin", "测试") // 充值先抵扣欠的，回到 48
-	if credits() != 48 {
-		t.Fatalf("充值后应该先抵扣: %d", credits())
-	}
-
-	// AI 出错：全额退回
+	// AI 出错：不计入本月次数
+	beforeFail := used()
 	e.aiFail.Store(true)
 	e.do("POST", "/chat", url.Values{"text": {"分析本周流量"}})
 	_ = e.st.Pool.QueryRow(ctx, `SELECT m.id FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE c.user_id=$1 AND m.role='assistant' ORDER BY m.id DESC LIMIT 1`, uid).Scan(&msgID)
 	if msg := e.waitMessage(msgID); msg.Status != "error" {
 		t.Fatalf("AI 出错时问答应该失败: %+v", msg)
 	}
-	if credits() != 48 || e.count(`SELECT count(*) FROM ledger WHERE user_id=$1 AND pending`, uid) != 0 {
-		t.Errorf("失败的任务应该全额退回，余额 %d", credits())
+	if used() != beforeFail || e.count(`SELECT count(*) FROM ledger WHERE user_id=$1 AND pending`, uid) != 0 {
+		t.Errorf("失败的任务不应该计入本月次数，used=%d", used())
 	}
 	e.aiFail.Store(false)
 
-	// 预扣中进程退出：启动时全额退回
-	if _, err := e.st.Reserve(ctx, uid, "chat", "假模型", 10); err != nil || credits() != 38 {
-		t.Fatalf("预扣失败: %v %d", err, credits())
+	// 占位中进程退出：启动时释放，不占本月次数
+	if _, err := e.st.ReserveCall(ctx, uid, "chat", "假模型", 150, e.st.MonthStart(ctx)); err != nil {
+		t.Fatalf("占位失败: %v", err)
 	}
-	if n := e.st.RefundPending(ctx); n != 1 || credits() != 48 {
-		t.Errorf("重启时应该退回没结算的预扣: n=%d 余额 %d", n, credits())
+	if n := e.st.CleanupPendingCalls(ctx); n != 1 || used() != beforeFail {
+		t.Errorf("重启时应该释放未结束占位: n=%d used=%d", n, used())
 	}
 
-	// 后台：扣减不会扣成负数；停用后登录失效
+	// 后台：停用后登录失效
 	e.cookie = nil
 	e.login()
-	e.do("POST", fmt.Sprintf("/admin/users/%d/credits", uid), url.Values{"delta": {"-1000"}})
-	if credits() != 0 || e.count(`SELECT count(*) FROM ledger WHERE user_id=$1 AND kind='admin' AND credits=-48`, uid) != 1 {
-		t.Errorf("扣减不能扣成负数，流水记实际扣掉的数: %d", credits())
-	}
 	e.do("POST", fmt.Sprintf("/admin/users/%d/disable", uid), url.Values{})
 	e.cookie = userCookie
 	if rec := e.do("GET", "/settings", nil); rec.Code != http.StatusSeeOther {
@@ -874,12 +835,12 @@ func TestE2EBilling(t *testing.T) {
 		!strings.Contains(body, "默认（不思考）") {
 		t.Errorf("模型表单里应该有思考强度的设置: %s", body)
 	}
-	// 积分明细里标出命中缓存的 tokens
+	// 调用记录显示总 tokens 和有效计次
 	if _, err := e.st.Pool.Exec(ctx, `INSERT INTO ledger(user_id,kind,model,prompt_tokens,completion_tokens,cached_tokens,credits) VALUES(1,'chat','假模型',52000,8000,41000,-3)`); err != nil {
 		t.Fatal(err)
 	}
-	if body := e.do("GET", "/credits", nil).Body.String(); !strings.Contains(body, "60K") || !strings.Contains(body, "其中 41K 命中缓存") {
-		t.Errorf("积分明细应该标出命中缓存的 tokens: %s", body)
+	if body := e.do("GET", "/settings", nil).Body.String(); !strings.Contains(body, "60K") || !strings.Contains(body, "计 1 次") {
+		t.Errorf("调用记录应该标出总 tokens 和有效计次: %s", body)
 	}
 	if pricey.APIKey != "k2" || e.count(`SELECT count(*) FROM ai_models WHERE api_key='k2'`) != 0 {
 		t.Error("模型的 API Key 应该加密保存")
@@ -964,7 +925,7 @@ func TestE2EErrorPages(t *testing.T) {
 			t.Errorf("%s 应该是同样的 404 页: %d", name, rec.Code)
 		}
 	}
-	if rec := e.do("POST", "/admin/settings", url.Values{"signup_bonus": {"999"}}); rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "<html") {
+	if rec := e.do("POST", "/admin/settings", url.Values{"ai_daily_token_cap": {"999"}}); rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "<html") {
 		t.Errorf("普通用户提交后台表单应该 404 且只有一行文字: %d", rec.Code)
 	}
 
@@ -1111,14 +1072,19 @@ func TestE2EPlans(t *testing.T) {
 	if _, err := e.st.CreateSite(uctx, store.Site{Name: "一号", Timezone: "UTC"}); err != nil {
 		t.Fatal(err)
 	}
-	if rec := e.do("POST", "/settings/sites/0", url.Values{"name": {"二号"}, "timezone": {"UTC"}}); !strings.Contains(rec.Header().Get("HX-Trigger"), asciiJSON("最多 1 个网站")) {
-		t.Errorf("免费版只能有 1 个网站: %q", rec.Header().Get("HX-Trigger"))
+	for _, name := range []string{"三号", "四号"} {
+		if _, err := e.st.CreateSite(uctx, store.Site{Name: name, Timezone: "UTC"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rec := e.do("POST", "/settings/sites/0", url.Values{"name": {"二号"}, "timezone": {"UTC"}}); !strings.Contains(rec.Header().Get("HX-Trigger"), asciiJSON("最多 3 个网站")) {
+		t.Errorf("免费版只能有 3 个网站: %q", rec.Header().Get("HX-Trigger"))
 	}
 	if body := e.do("GET", "/overview?cmp=yoy", nil).Body.String(); !strings.Contains(body, "比去年同期 🔒") {
 		t.Error("免费版的“比去年同期”应该是锁着的")
 	}
-	if body := e.do("GET", "/settings", nil).Body.String(); !strings.Contains(body, "当前套餐</span> <b>免费版</b>") || strings.Contains(body, `name="digest"`) {
-		t.Error("设置页应该显示免费版，没有邮件简报开关")
+	if body := e.do("GET", "/settings", nil).Body.String(); !strings.Contains(body, "当前版本</span> <b>免费版</b>") || !strings.Contains(body, `name="digest"`) {
+		t.Error("设置页应该显示免费版，有邮件简报开关")
 	}
 
 	// 管理员生成 30 天专业版卡密
@@ -1133,8 +1099,8 @@ func TestE2EPlans(t *testing.T) {
 	if !strings.Contains(rec.Header().Get("HX-Trigger"), asciiJSON("已开通专业版")) {
 		t.Fatalf("兑换套餐卡密应该提示开通: %q", rec.Header().Get("HX-Trigger"))
 	}
-	if p := e.st.PlanOf(ctx, uid); p.ID != store.PlanPro || e.count(`SELECT credits FROM users WHERE id=$1`, uid) != 2000 {
-		t.Errorf("兑换后应该是专业版、送 2000 积分: %s", p.ID)
+	if p := e.st.PlanOf(ctx, uid); p.ID != store.PlanPro || p.MonthlyCalls != 600 {
+		t.Errorf("兑换后应该是专业版、每月 600 次 AI 分析: %+v", p)
 	}
 	if rec := e.do("POST", "/settings/sites/0", url.Values{"name": {"二号"}, "timezone": {"UTC"}}); strings.Contains(rec.Header().Get("HX-Trigger"), asciiJSON("最多")) {
 		t.Error("专业版可以添加更多网站")
@@ -1167,7 +1133,7 @@ func TestE2EPlans(t *testing.T) {
 	}
 	e.cookie = userCookie
 	if body := e.do("GET", "/settings", nil).Body.String(); !strings.Contains(body, "已暂停：超出套餐的网站数") {
-		t.Error("降回免费版后，第二个网站应该显示暂停")
+		t.Error("降回免费版后，第四个网站应该显示暂停")
 	}
 }
 
@@ -1210,7 +1176,7 @@ func TestE2EInsightRegenShowsProgress(t *testing.T) {
 	if _, err := e.st.CreateSite(uctx, store.Site{Name: "甲", Timezone: "UTC"}); err != nil {
 		t.Fatal(err)
 	}
-	rg := period.Resolve("d7", time.Now(), time.UTC)
+	rg := period.Resolve("d7", time.Now(), e.srv.loc())
 	if _, err := e.st.CreateInsight(uctx, nil, "d7", rg.Start, rg.End); err != nil { // 一条停在“生成中”的旧记录（服务重启打断的）
 		t.Fatal(err)
 	}
@@ -1231,15 +1197,20 @@ func TestE2EInsightRegenShowsProgress(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 
-	// 开始不了：积分不够时弹出原因
-	e.exec(`UPDATE users SET credits=0 WHERE id=1`)
-	rec = e.do("POST", "/part/overview-insight?range=d7", url.Values{})
-	if trig := rec.Header().Get("HX-Trigger"); !strings.Contains(trig, "\\u79ef\\u5206") && !strings.Contains(trig, "积分") {
-		t.Errorf("开始不了时应该弹出原因（积分不足），实际提示头：%q", trig)
+	// 开始不了：普通用户本月次数用完时弹出原因
+	u2 := e.newUser("quota-empty@example.com")
+	freeLimit := e.st.Plans(uctx).Get(store.PlanFree).MonthlyCalls
+	for i := 0; i < freeLimit; i++ {
+		e.exec(`INSERT INTO ledger(user_id,kind,model) VALUES($1,'insight','假模型')`, u2)
 	}
+	rec = e.do("POST", "/part/overview-insight?range=d7", url.Values{})
+	if trig := rec.Header().Get("HX-Trigger"); !strings.Contains(trig, asciiJSON("用完")) {
+		t.Errorf("开始不了时应该弹出原因（本月次数已用完），实际提示头：%q", trig)
+	}
+	e.login()
 }
 
-// 诊断还没出结果就关掉窗口：页面会调 /stop，后台要马上停下来，不再接着跑完、照常扣积分。
+// 诊断还没出结果就关掉窗口：页面会调 /stop，后台要马上停下来，不再接着跑完。
 func TestE2EDiagnosisStop(t *testing.T) {
 	e := newE2E(t)
 	e.login()
@@ -1275,9 +1246,9 @@ func TestE2EDiagnosisStop(t *testing.T) {
 	if took := time.Since(began); took > 2*time.Second {
 		t.Errorf("停止应该马上生效，不用等 AI 答完，实际用了 %v", took)
 	}
-	// 一轮都没跑完，用量是 0：预扣的积分全部退回，账上不留“处理中”
-	if n := e.count(`SELECT count(*) FROM ledger WHERE kind='diagnose' AND (pending OR credits<>0)`); n != 0 {
-		t.Errorf("刚开始就停的诊断不应该扣积分，也不应该还挂着预扣（%d 条）", n)
+	// 一轮都没跑完，用量是 0：标成 failed，不计入本月次数，账上不留“处理中”
+	if n := e.count(`SELECT count(*) FROM ledger WHERE kind='diagnose' AND (pending OR NOT failed OR credits<>0)`); n != 0 {
+		t.Errorf("刚开始就停的诊断应该标为失败且不留占位（%d 条）", n)
 	}
 	if n := e.count(`SELECT count(*) FROM ledger WHERE kind='diagnose' AND note LIKE '%中途停止%'`); n != 1 {
 		t.Errorf("流水里应该注明是中途停止的（%d 条）", n)
@@ -1488,7 +1459,7 @@ func TestE2EInsightCardAndLocalReport(t *testing.T) {
 		t.Fatal(err)
 	}
 	body = e.do("GET", fmt.Sprintf("/reports/%d", rid), nil).Body.String()
-	if !strings.Contains(body, "本次未扣积分") || strings.Contains(body, "100 tokens") || !strings.Contains(body, "stat-lines") || !strings.Contains(body, fmt.Sprintf(`name="site_id" value="%d"`, site)) {
+	if !strings.Contains(body, "本次未计入次数") || strings.Contains(body, "100 tokens") || !strings.Contains(body, "stat-lines") || !strings.Contains(body, fmt.Sprintf(`name="site_id" value="%d"`, site)) {
 		t.Fatal("local report lost its formatting, billing label or site")
 	}
 }
@@ -1511,6 +1482,7 @@ func TestE2EInsightLocalSummary(t *testing.T) {
 	e.exec("INSERT INTO gsc_daily(site_id,date,clicks,impressions) SELECT $1,d,CASE WHEN d < $4 THEN 30 WHEN d=$3 THEN 20 ELSE 21 END,300 FROM generate_series($2::date,$3::date,'1 day') d", id, r.PrevStart, r.End, r.Start)
 	e.exec("INSERT INTO ga_daily_pages(site_id,date,path,title,page_views) VALUES ($1,$2,'/','首页',158525),($1,$3,'/','首页',155260),($1,$2,'/search','站内搜索',123811),($1,$3,'/search','站内搜索',127644),($1,$2,'/movie/20256911','小幅影响',143),($1,$3,'/movie/20256911','小幅影响',892)", id, r.End, r.PrevEnd)
 	e.exec("INSERT INTO ga_daily_pages(site_id,date,path,title,page_views) SELECT $1,d,path,title,10000 FROM generate_series($2::date,$3::date,'1 day') d CROSS JOIN (VALUES ('/','首页'),('/search','站内搜索')) p(path,title)", id, r.Start, r.End.AddDate(0, 0, -1))
+	e.exec("INSERT INTO ga_daily_pages(site_id,date,path,title,page_views) SELECT $1,d,'/other','Other',2 FROM generate_series($2::date,$3::date,'1 day') d", id, r.PrevStart, r.End)
 	key := fmt.Sprintf("totals:%d:%s:%s:%s:%s", id, r.Key, period.D(r.Start), period.D(r.End), period.D(r.PrevStart))
 	e.st.CacheSet(ctx, key, map[string]metrics.Totals{"Cur": {Users: 249179, PV: 1111589}, "Prev": {Users: 192235, PV: 768392}}, time.Minute)
 	e.aiFail.Store(true)
@@ -1527,7 +1499,7 @@ func TestE2EInsightLocalSummary(t *testing.T) {
 		t.Fatal(rec.Code)
 	}
 	visible, details, ok := strings.Cut(body, `<details class="ins-basis">`)
-	if !ok || strings.Contains(visible, "249,179") || !strings.Contains(details, "249,179") || !strings.Contains(details, "本次未扣积分") || strings.Contains(body, "小幅影响") {
+	if !ok || strings.Contains(visible, "249,179") || !strings.Contains(details, "249,179") || !strings.Contains(details, "本次未计入次数") || strings.Contains(body, "小幅影响") {
 		t.Fatalf("local evidence presentation: %s", body)
 	}
 	for _, want := range []string{"5.7 万人", "0.5 页", "35%", "64 次", "单页分析", "查看流量来源", "AI 分析来源"} {
@@ -1567,5 +1539,32 @@ func TestE2EInsightLocalSummary(t *testing.T) {
 	}
 	if e.aiCalls.Load() != calls+1 || e.st.InsightFailStreak(ctx, &id, r.Key) != agent.InsightMaxFails+1 {
 		t.Fatal("manual retry was blocked")
+	}
+}
+
+func TestE2EPartialSiteNameUpdateKeepsHistory(t *testing.T) {
+	e := newE2E(t)
+	e.login()
+	ctx := store.WithUser(context.Background(), 1)
+	id, err := e.st.CreateSite(ctx, store.Site{Name: "旧站名", Domain: "a.example", GAProperty: "properties/888", GSCSite: "sc-domain:a.example", Timezone: "UTC"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 14; i++ {
+		e.exec(`INSERT INTO ga_daily(site_id,date,active_users,page_views) VALUES($1,current_date-$2::int,10,20)`, id, i)
+	}
+	e.exec(`INSERT INTO gsc_daily(site_id,date,clicks,impressions) VALUES($1,current_date-3,5,50)`, id)
+
+	// 只提交 name 字段：绝不能将缺席的 ga_property/gsc_site 置空并误删历史数据
+	e.do("POST", fmt.Sprintf("/settings/sites/%d", id), url.Values{"name": {"新站名"}})
+	site, err := e.st.Site(ctx, id)
+	if err != nil || site.Name != "新站名" || site.GAProperty != "properties/888" || site.GSCSite != "sc-domain:a.example" {
+		t.Fatalf("partial name update corrupted site config: %+v err=%v", site, err)
+	}
+	var gaCnt, gscCnt int
+	_ = e.st.Pool.QueryRow(ctx, `SELECT count(*) FROM ga_daily WHERE site_id=$1`, id).Scan(&gaCnt)
+	_ = e.st.Pool.QueryRow(ctx, `SELECT count(*) FROM gsc_daily WHERE site_id=$1`, id).Scan(&gscCnt)
+	if gaCnt != 14 || gscCnt != 1 {
+		t.Fatalf("partial name update wiped history: ga=%d gsc=%d", gaCnt, gscCnt)
 	}
 }

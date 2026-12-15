@@ -63,6 +63,7 @@ func run(log *slog.Logger) error {
 	}
 
 	st := store.New(pool, secret.New(cfg.AppSecret))
+	st.SelfHosted = cfg.SelfHosted
 	if err := st.EnsureAdmin(ctx, cfg.AdminEmail, cfg.AdminPassword); err != nil {
 		return fmt.Errorf("建管理员账号失败：%w", err)
 	}
@@ -129,8 +130,8 @@ func run(log *slog.Logger) error {
 	if n := st.MarkInterrupted(ctx); n > 0 {
 		log.Info("上次退出时有任务没做完，已标记为中断", "count", n)
 	}
-	if n := st.RefundPending(ctx); n > 0 {
-		log.Info("上次退出时有 AI 任务没结算，预扣的积分已全额退回", "count", n)
+	if n := st.CleanupPendingCalls(ctx); n > 0 {
+		log.Info("上次退出时有 AI 任务未结束，已释放配额占位", "count", n)
 	}
 	go sched.Run(ctx)
 

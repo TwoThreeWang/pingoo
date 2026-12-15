@@ -99,3 +99,132 @@ func TestDetectWithLevelsAndMute(t *testing.T) {
 		t.Errorf("关掉的类型不应该再产生，实际 %d 条", n)
 	}
 }
+
+func TestDetectSkipsPartialDetailBaseline(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.Open(t)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	st := store.New(pool, secret.New("0123456789abcdef0123456789abcdef"))
+	m := metrics.New(st, syncer.New(st, log), log)
+	det := &signals.Detector{M: m}
+	uid := testdb.User(t, pool, "partial-detail@example.test")
+	ctx = store.WithUser(ctx, uid)
+	id, err := st.CreateSite(ctx, store.Site{Name: "历史明细截断站", Timezone: "UTC"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// ga_daily 连续 56 天完整，每日访问持平（12 PV / 8 AI sessions）。
+	for d := 1; d <= 56; d++ {
+		if _, err := pool.Exec(ctx, `INSERT INTO ga_daily(site_id,date,active_users,new_users,returning_users,sessions,engaged_sessions,page_views,engagement_seconds)
+			VALUES($1,current_date-$2::int,10,5,5,10,8,12,100)`, id, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 但明细表只保留了近 32 天（本期 28 天 + 对比期 4 天）：如果误信 ga_daily 覆盖，会报虚假 600% 增长。
+	for d := 1; d <= 32; d++ {
+		if _, err := pool.Exec(ctx, `INSERT INTO ga_daily_pages(site_id,date,path,title,page_views,users,engagement_seconds)
+			VALUES($1,current_date-$2::int,'/post','文章',$3,10,100)`, id, d, 12); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO ga_daily_sources(site_id,date,channel,source,medium,campaign,sessions,engaged_sessions,engagement_seconds)
+			VALUES($1,current_date-$2::int,'Referral','chatgpt.com','referral','',8,6,80)`, id, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	site, _ := st.Site(ctx, id)
+	det.Detect(ctx, site)
+	var kinds []string
+	rows, err := pool.Query(ctx, `SELECT kind FROM signals WHERE site_id=$1`, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var k string
+		_ = rows.Scan(&k)
+		kinds = append(kinds, k)
+	}
+	rows.Close()
+	if len(kinds) != 0 {
+		t.Fatalf("历史明细不完整时不应产生虚假增长/新来源提醒，实际产生: %v", kinds)
+	}
+}
+
+func TestDetectAISourcesZeroDropNotFalseGrowth(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.Open(t)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	st := store.New(pool, secret.New("0123456789abcdef0123456789abcdef"))
+	m := metrics.New(st, syncer.New(st, log), log)
+	det := &signals.Detector{M: m}
+	uid := testdb.User(t, pool, "ai-zero-drop@example.test")
+	ctx = store.WithUser(ctx, uid)
+	id, err := st.CreateSite(ctx, store.Site{Name: "AI总量持平站", Timezone: "UTC"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for d := 1; d <= 56; d++ {
+		if _, err := pool.Exec(ctx, `INSERT INTO ga_daily(site_id,date,active_users,new_users,returning_users,sessions,engaged_sessions,page_views,engagement_seconds)
+			VALUES($1,current_date-$2::int,10,5,5,8,6,12,100)`, id, d); err != nil {
+			t.Fatal(err)
+		}
+		if d <= 28 {
+			// 本期：ChatGPT 每天 8 次（合计 224），Perplexity 归零
+			if _, err := pool.Exec(ctx, `INSERT INTO ga_daily_sources(site_id,date,channel,source,medium,campaign,sessions,engaged_sessions,engagement_seconds)
+				VALUES($1,current_date-$2::int,'Referral','chatgpt.com','referral','',8,6,80)`, id, d); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			// 上期：ChatGPT 每天 2 次（56）+ Perplexity 每天 6 次（168）= 合计 224
+			if _, err := pool.Exec(ctx, `INSERT INTO ga_daily_sources(site_id,date,channel,source,medium,campaign,sessions,engaged_sessions,engagement_seconds)
+				VALUES($1,current_date-$2::int,'Referral','chatgpt.com','referral','',2,1,20),($1,current_date-$2::int,'Referral','perplexity.ai','referral','',6,4,60)`, id, d); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	site, _ := st.Site(ctx, id)
+	det.Detect(ctx, site)
+	var n int
+	_ = pool.QueryRow(ctx, `SELECT count(*) FROM signals WHERE site_id=$1 AND kind='ai_referrer'`, id).Scan(&n)
+	if n != 0 {
+		t.Fatalf("AI 来源总访问持平(224 vs 224)不应误触发 ai_referrer，实际触发 %d 条", n)
+	}
+}
+
+func TestDetectGSCOnlySiteTriggersRankDrop(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.Open(t)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	st := store.New(pool, secret.New("0123456789abcdef0123456789abcdef"))
+	m := metrics.New(st, syncer.New(st, log), log)
+	det := &signals.Detector{M: m}
+	uid := testdb.User(t, pool, "gsc-only-signal@example.test")
+	ctx = store.WithUser(ctx, uid)
+
+	id, err := st.CreateSite(ctx, store.Site{Name: "纯GSC站", GSCSite: "sc-domain:gsconly.example", Timezone: "UTC"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 无任何 ga_daily 数据；连续 14 天有 gsc_daily 与 gsc_daily_queries，且主关键词排名从第 2 跌至第 10
+	for d := 3; d <= 16; d++ {
+		if _, err := pool.Exec(ctx, `INSERT INTO gsc_daily(site_id,date,clicks,impressions,pos_x_impr)
+			VALUES($1,current_date-$2::int,20,200,1000)`, id, d); err != nil {
+			t.Fatal(err)
+		}
+		clicks, pos := 2, 10.0
+		if d > 9 {
+			clicks, pos = 10, 2.0 // 上期 70 次点击、均排名 2.0
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO gsc_daily_queries(site_id,date,query,page,path,clicks,impressions,pos_x_impr)
+			VALUES($1,current_date-$2::int,'核心词','https://gsconly.example/p','/p', $3, 100, $4)`, id, d, clicks, pos*100); err != nil {
+			t.Fatal(err)
+		}
+	}
+	site, _ := st.Site(ctx, id)
+	det.Detect(ctx, site)
+
+	var n int
+	_ = pool.QueryRow(ctx, `SELECT count(*) FROM signals WHERE site_id=$1 AND kind='rank_drop'`, id).Scan(&n)
+	if n != 1 {
+		t.Fatalf("纯 GSC 网站排名从 2 降至 10 应触发 rank_drop 告警，实际 %d 条", n)
+	}
+}

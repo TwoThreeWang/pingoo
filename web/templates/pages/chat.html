@@ -32,7 +32,7 @@
         {{else}}
         <div class="chat-empty">
           <h1 class="headline">想知道什么，直接问。</h1>
-          <p>{{if $d.AIReady}}AI 会自己去查 GA 和 Search Console，并告诉你它查了哪些数据。{{else}}{{$d.AIMsg}}{{if $d.CanAsk}}。仍可直接查询数字，例如“昨天的访客有多少”。{{end}}{{if not (contains $d.AIMsg "演示")}} <a class="tlink" href="/settings#ai">AI 与积分 →</a>{{end}}{{end}}</p>
+          <p>{{if $d.AIReady}}AI 会自己去查 GA 和 Search Console，并告诉你它查了哪些数据。{{else}}{{$d.AIMsg}}{{if $d.CanAsk}}。仍可直接查询数字，例如“昨天的访客有多少”。{{end}}{{if not (contains $d.AIMsg "演示")}} <a class="tlink" href="/settings#ai">套餐与 AI →</a>{{end}}{{end}}</p>
           <div class="sugg">{{range $d.Suggest}}<button type="button" data-ask="{{index . 0}}"><span class="q">{{index . 0}}</span><span class="w">{{index . 1}}</span></button>{{end}}</div>
         </div>
         {{end}}

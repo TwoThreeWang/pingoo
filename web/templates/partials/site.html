@@ -1,9 +1,12 @@
 {{define "site-insight"}}
 <div {{if .Running}}hx-get="{{.PollURL}}" hx-trigger="every 3s" hx-target="#insight-body" hx-swap="innerHTML"{{end}}>
-{{if and .NoAI (not .Content.Headline)}}
+{{if .Running}}
+  <div class="kicker mono"><span class="dia"></span>{{.Range.Kicker}}洞察 · AI 正在查数据，大约 30～60 秒</div>
+  {{template "insight-wait"}}
+{{else if and .NoAI (not .Content.Headline)}}
   <div class="kicker mono"><span class="dia"></span>{{.Range.Kicker}}洞察</div>
   <h2 class="headline">AI 洞察会告诉你发生了什么、为什么，以及下一步做什么。</h2>
-  <p class="say" style="margin-top:0">{{.AIMsg}} 下面的指标、内容、来源、搜索数据都不依赖 AI，已经可以用了。{{if not (contains .AIMsg "演示")}}<a class="tlink" href="/settings#ai">AI 与积分 →</a>{{end}}</p>
+  <p class="say" style="margin-top:0">{{.AIMsg}} 下面的指标、内容、来源、搜索数据都不依赖 AI，已经可以用了。{{if not (contains .AIMsg "演示")}}<a class="tlink" href="/settings#ai">套餐与 AI →</a>{{end}}</p>
 {{else if .Content.Headline}}
   {{template "insight-meta" .}}
   {{$range := printf "%s_%s" (ymd .Insight.PeriodStart) (ymd .Insight.PeriodEnd)}}
@@ -45,9 +48,6 @@
   </div>
   {{end}}
   {{template "insight-details" .}}
-{{else if .Running}}
-  <div class="kicker mono"><span class="dia"></span>{{.Range.Kicker}}洞察 · AI 正在查数据，大约 30～60 秒</div>
-  {{template "insight-wait"}}
 {{else if .Manual}}
   <div class="kicker mono"><span class="dia"></span>{{.Range.Kicker}}洞察</div>
   <h2 class="headline">这段时间还没有 AI 洞察。</h2>
@@ -65,7 +65,7 @@
 {{define "site-chart"}}
 <div class="chart-head">
   <h3>每{{if .Range.Hourly}}小时{{else}}日{{end}}{{.Tile.Label}}{{if eq .Tile.Kind "pos"}} · 越靠上排名越好{{end}}</h3>
-  <div class="legend"><span><i style="background:var(--accent)"></i>本期</span><span><i style="background:var(--prev)"></i>{{.Range.PrevName}}</span>{{if .Chart.Markers}}<span><span class="mk"></span>异常点，点击让 AI 诊断</span>{{end}}</div>
+  <div class="legend"><span><i style="background:var(--accent)"></i>本期</span>{{if .Chart.Prev}}<span><i style="background:var(--prev)"></i>{{.Range.PrevName}}</span>{{end}}{{if .Chart.Markers}}<span><span class="mk"></span>异常点，点击让 AI 诊断</span>{{end}}</div>
 </div>
 <div class="main-chart chart" tabindex="0" aria-label="每日{{.Tile.Label}}趋势，按左右方向键逐天查看" data-chart="{{json .Chart}}"></div>
 {{end}}
@@ -80,7 +80,8 @@
 <div id="content-body" class="loading-dim">
   {{template "tabs" (dict "Tabs" .Tabs "Tab" .Tab "URL" (printf "/sites/%d/part/content?range=%s" .SiteID .Range.Key) "ID" "content-body")}}
   {{if .Error}}<div class="err">{{.Error}}</div>{{end}}
-  {{if not .Rows}}<div class="empty">{{if eq .Tab "rising"}}这段时间没有明显起势的页面。{{else if eq .Tab "declining"}}没有明显下滑的页面，很好。{{else if eq .Tab "evergreen"}}需要至少 12 周的数据才能判断哪些是常青内容。{{else if eq .Tab "fresh"}}这段时间没有新出现、且有一定浏览的页面。{{else if eq .Tab "optimize"}}没有发现“流量不小但读者没认真看”的页面。{{else}}暂无数据。{{end}}</div>
+  {{if .Incomplete}}<div class="empty">{{gapText .GapNote}}，无法筛选变化明显的页面。</div>
+  {{else if not .Rows}}<div class="empty">{{if eq .Tab "rising"}}这段时间没有明显起势的页面。{{else if eq .Tab "declining"}}没有明显下滑的页面，很好。{{else if eq .Tab "evergreen"}}需要至少 12 周的数据才能判断哪些是常青内容。{{else if eq .Tab "fresh"}}这段时间没有新出现、且有一定浏览的页面。{{else if eq .Tab "optimize"}}没有发现“流量不小但读者没认真看”的页面。{{else}}暂无数据。{{end}}</div>
   {{else}}
   <div class="tbl-wrap"><table class="tbl">
     <tr><th class="l" colspan="2">{{if or (eq .Tab "landing") (eq .Tab "optimize")}}入口页{{else}}页面{{end}}</th>
@@ -131,7 +132,8 @@
 <div id="sources-body" class="loading-dim">
   {{template "tabs" (dict "Tabs" .Tabs "Tab" .Tab "URL" (printf "/sites/%d/part/sources?range=%s" .SiteID .Range.Key) "ID" "sources-body")}}
   {{if .Error}}<div class="err">{{.Error}}</div>{{end}}
-  {{if not .Rows}}
+  {{if and .Incomplete (eq .Tab "referrers")}}<div class="empty">{{gapText .GapNote}}，无法判断新出现的外链。</div>
+  {{else if not .Rows}}
     {{if eq .Tab "utm"}}<div class="empty">还没有带推广参数的访问。<br>在你发到外部的链接后面加上 <code>?utm_source=twitter&amp;utm_campaign=新文章</code>，这里就能看到每一次推广各带来了多少人、读得怎么样。</div>
     {{else if eq .Tab "referrers"}}<div class="empty">这段时间没有新出现的外链网站。被别人推荐（比如 Hacker News、Reddit、V2EX、Newsletter）时，这里会第一时间显示。</div>
     {{else if eq .Tab "ai"}}<div class="empty">还没有来自 AI 助手（ChatGPT、Perplexity、Claude、Gemini 等）的访客。</div>
@@ -142,21 +144,22 @@
       <tr><th class="l">渠道</th><th>访问</th><th>变化</th><th>认真阅读</th><th>人均看几页</th><th>平均停留</th><th class="l">一句话</th></tr>
       {{range .Rows}}<tr><td class="pg l" style="min-width:140px"><span class="t1">{{.Name}}</span><span class="t2">{{.Sub}}</span></td>
         <td><span class="bar"><b style="font-weight:600">{{num .Sessions}}</b><span class="track"><span class="fill" style="width:{{widthPct .Sessions $v.Max}}"></span></span></span></td>
-        <td>{{delta .Sessions .Prev 1}}</td><td>{{pct0 .EngRate}}</td><td>{{printf "%.1f" .PPV}}</td><td>{{durShort .Dwell}}</td><td class="why">{{.Note}}</td></tr>{{end}}
+        <td>{{if $v.Incomplete}}<span class="d flat">{{gapText $v.GapNote}}</span>{{else}}{{delta .Sessions .Prev 1}}{{end}}</td><td>{{pct0 .EngRate}}</td><td>{{printf "%.1f" .PPV}}</td><td>{{durShort .Dwell}}</td><td class="why">{{.Note}}</td></tr>{{end}}
     {{else if eq .Tab "referrers"}}
       <tr><th class="l">来源网站</th><th>首次出现</th><th>带来访问</th><th>认真阅读</th><th>平均停留</th><th class="l">落在哪里</th></tr>
       {{range .Rows}}<tr><td class="l"><span class="t1">{{.Name}}<span class="tag-new">新</span></span></td><td>{{md .FirstSeen}}</td><td><b>{{num .Sessions}}</b></td><td>{{pct0 .EngRate}}</td><td>{{durShort .Dwell}}</td><td class="why">{{.Landing}}</td></tr>{{end}}
     {{else if eq .Tab "utm"}}
       <tr><th class="l">推广活动</th><th class="l">来源</th><th>访问</th><th>变化</th><th>认真阅读</th><th>平均停留</th></tr>
-      {{range .Rows}}<tr><td class="l"><span class="t1">{{.Name}}</span></td><td class="l mono">{{.Sub}}</td><td><b>{{num .Sessions}}</b></td><td>{{delta .Sessions .Prev 1}}</td><td>{{pct0 .EngRate}}</td><td>{{durShort .Dwell}}</td></tr>{{end}}
+      {{range .Rows}}<tr><td class="l"><span class="t1">{{.Name}}</span></td><td class="l mono">{{.Sub}}</td><td><b>{{num .Sessions}}</b></td><td>{{if $v.Incomplete}}<span class="d flat">{{gapText $v.GapNote}}</span>{{else}}{{delta .Sessions .Prev 1}}{{end}}</td><td>{{pct0 .EngRate}}</td><td>{{durShort .Dwell}}</td></tr>{{end}}
     {{else}}
       <tr><th class="l">{{if eq .Tab "ai"}}AI 助手{{else}}网站{{end}}</th><th>访问</th><th>变化</th><th>认真阅读</th><th>平均停留</th><th class="l">最常落在</th></tr>
       {{range .Rows}}<tr><td class="l"><span class="t1">{{.Name}}{{if .IsNew}}<span class="tag-new">新</span>{{end}}</span></td>
         <td><span class="bar"><b style="font-weight:600">{{num .Sessions}}</b><span class="track"><span class="fill" style="width:{{widthPct .Sessions $v.Max}}"></span></span></span></td>
-        <td>{{if .IsNew}}<span class="d flat">新</span>{{else}}{{delta .Sessions .Prev 1}}{{end}}</td><td>{{pct0 .EngRate}}</td><td>{{durShort .Dwell}}</td><td class="why">{{.Landing}}</td></tr>{{end}}
+        <td>{{if $v.Incomplete}}<span class="d flat">{{gapText $v.GapNote}}</span>{{else if .IsNew}}<span class="d flat">新</span>{{else}}{{delta .Sessions .Prev 1}}{{end}}</td><td>{{pct0 .EngRate}}</td><td>{{durShort .Dwell}}</td><td class="why">{{.Landing}}</td></tr>{{end}}
     {{end}}
   </table></div>
   {{end}}
+  {{if and .Incomplete (ne .Tab "referrers")}}<p class="note">{{gapText .GapNote}}，暂不展示变化幅度。</p>{{end}}
   {{if eq .Tab "channels"}}<p class="note">「AI 助手」是 Pingoo 自己的分组：GA 默认把 chatgpt.com、perplexity.ai 等算进“外链”，这里单独拎出来。</p>{{end}}
 </div>
 {{end}}
@@ -187,6 +190,8 @@
     <div class="tbl-wrap"><table class="tbl"><tr><th class="l">页面</th><th>点击</th><th class="l">带来点击最多的搜索词</th></tr>
       {{range .Pages}}<tr><td class="l mono">{{.Path}}</td><td><b>{{num .Clicks}}</b></td><td class="l" style="white-space:normal">{{range .Queries}}<span style="display:inline-block;margin:0 18px 4px 0">{{.Query}} <b class="tnum">{{num .Clicks}}</b></span>{{end}}</td></tr>{{end}}
     </table></div>{{end}}
+  {{else if and .Incomplete (or (eq .Tab "rising") (eq .Tab "drops"))}}
+    <div class="empty">{{gapText .GapNote}}，无法筛选搜索词的升降变化。</div>
   {{else if not .Rows}}
     <div class="empty">{{if eq .Tab "near"}}没有排在第 8～20 位、曝光又不少的搜索词。{{else if eq .Tab "ctr"}}没有发现“曝光高但点击率明显偏低”的搜索词。{{else if eq .Tab "drops"}}没有排名明显下滑的搜索词。{{else if eq .Tab "rising"}}这段时间没有明显上升的搜索词。{{else}}暂无数据。{{end}}</div>
   {{else}}
@@ -204,11 +209,12 @@
       <tr><th class="l">搜索词</th><th>点击</th><th>{{if eq .Tab "rising"}}变化{{else}}曝光{{end}}</th><th>点击率</th><th>排名</th><th class="l">落地页</th></tr>
       {{range .Rows}}<tr><td class="l"><span class="t1">{{.Query}}{{if and (eq $v.Tab "rising") (eq .PrevClicks 0)}}<span class="tag-new">新</span>{{end}}</span></td><td><b>{{num .Clicks}}</b></td>
         <td>{{if eq $v.Tab "rising"}}{{delta .Clicks .PrevClicks 1}}{{else}}{{num .Impr}}{{end}}</td><td>{{pct .CTR}}</td>
-        <td><span class="posc"><b>{{printf "%.1f" .Pos}}</b>{{if .PrevPos}}<span class="from">{{printf "%.1f" .PrevPos}} →</span>{{if lt (add0 .Pos 0.3) .PrevPos}}<span class="d good">前进</span>{{else if gt .Pos (add0 .PrevPos 0.3)}}<span class="d bad">后退</span>{{end}}{{end}}</span></td>
+        <td><span class="posc"><b>{{printf "%.1f" .Pos}}</b>{{if and (not $v.Incomplete) .PrevPos}}<span class="from">{{printf "%.1f" .PrevPos}} →</span>{{if lt (add0 .Pos 0.3) .PrevPos}}<span class="d good">前进</span>{{else if gt .Pos (add0 .PrevPos 0.3)}}<span class="d bad">后退</span>{{end}}{{end}}</span></td>
         <td class="l mono">{{.Path}}</td></tr>{{end}}
     {{end}}
   </table></div>
   {{end}}
+  {{if and .Incomplete (eq .Tab "top")}}<p class="note">{{gapText .GapNote}}，暂不展示排名变化。</p>{{end}}
   {{if eq .Tab "near"}}<p class="note">“进前 3 预计多”按排名第 3 的平均点击率约 11% 估算，只作参考。</p>{{end}}
 </div>
 {{end}}
@@ -272,7 +278,7 @@
 <div class="dr-b" {{if and .D.ID (not .Done) (not .NoAI) (not .Error)}}data-running="{{.D.ID}}" hx-get="/diagnoses/{{.D.ID}}" hx-trigger="every 1.5s" hx-target="#drawer-body" hx-swap="innerHTML"{{end}}>
   {{if .Example}}<div class="notice" style="margin-bottom:14px">{{icon "info14"}}<span>演示示例：演示账号不能调用 AI，这是预先写好的一份诊断，让你看看诊断是什么样子。<a class="tlink" href="/register">注册</a>后就能诊断自己的网站。</span></div>{{end}}
   {{if .NoAI}}
-    <p class="say">{{.Error}}{{if not (contains .Error "演示")}} <a class="tlink" href="/settings#ai">AI 与积分 →</a>{{end}}</p>
+    <p class="say">{{.Error}}{{if not (contains .Error "演示")}} <a class="tlink" href="/settings#ai">套餐与 AI →</a>{{end}}</p>
   {{else if and .Error (not .Result.Conclusion)}}
     {{range .D.Steps}}<div class="step"><div class="ic">{{icon "ok"}}</div><div><div class="s1">{{.Title}}</div>{{if .Detail}}<div class="s2 mono">{{.Detail}}</div>{{end}}</div></div>{{end}}
     <p class="err">{{.Error}}</p>
@@ -302,7 +308,7 @@
     {{range .Tiles}}<div class="tile static">
       <span class="k">{{.Label}}{{if eq .Key "rev"}}{{if $a.Currency}}（{{$a.Currency}}）{{end}}{{end}}<span class="qm" title="{{.Tip}}">?</span></span>
       <div class="n">{{if eq .Kind "dec"}}{{money .Cur}}{{else}}{{fmtTile .Kind .Cur}}{{end}}</div>
-      <div class="m">{{tileDelta .}}<span>{{$v.Range.PrevName}} {{if eq .Kind "dec"}}{{money .Prev}}{{else}}{{fmtTile .Kind .Prev}}{{end}}</span></div>
+      {{if .NoCompare}}<div class="m">{{tileDelta .}}</div>{{else}}<div class="m">{{tileDelta .}}<span>{{$v.Range.PrevName}} {{if eq .Kind "dec"}}{{money .Prev}}{{else}}{{fmtTile .Kind .Prev}}{{end}}</span></div>{{end}}
     </div>{{end}}
   </div>
   <div class="chart-box" hx-get="/sites/{{.SiteID}}/part/chart?range={{.Range.Key}}&metric=rev" hx-trigger="load"><div class="main-chart"></div></div>
@@ -313,7 +319,7 @@
   <div class="tbl-wrap"><table class="tbl">
     <tr><th class="l">页面</th><th>广告收入</th><th>变化</th><th>浏览</th><th>每千次浏览收入</th>{{if eq .Tab "low"}}<th>是全站的</th>{{end}}</tr>
     {{range $a.Pages}}<tr><td class="pg l"><span class="t1">{{if .Title}}{{truncate .Title 40}}{{else}}{{.Path}}{{end}}</span><span class="t2">{{.Path}}</span></td>
-      <td><b>{{money .Revenue}}</b></td><td>{{if .HasPrevValue}}{{decDelta .Revenue .PrevRevenue}}{{else}}<span class="d flat">新</span>{{end}}</td>
+      <td><b>{{money .Revenue}}</b></td><td>{{if $v.Incomplete}}<span class="d flat">{{gapText $v.GapNote}}</span>{{else if .HasPrevValue}}{{decDelta .Revenue .PrevRevenue}}{{else}}<span class="d flat">新</span>{{end}}</td>
       <td>{{num .Views}}</td><td>{{money .RPM}}</td>{{if eq $v.Tab "low"}}<td>{{printf "%.0f%%" (mul .RPMVsSite 100)}}</td>{{end}}</tr>{{end}}
   </table></div>
   {{end}}

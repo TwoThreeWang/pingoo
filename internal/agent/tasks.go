@@ -67,7 +67,8 @@ func InsightKey(uid int64, site *store.Site, rangeKey string) string {
 }
 
 // ErrInsightFallback means the AI attempt failed but the local summary is saved.
-var ErrInsightFallback = errors.New("AI 分析未完成，已展示本地统计，本次未扣积分。")
+// ErrInsightFallback 在 AI 洞察没生成出来、改由本地统计兜底时返回：这次失败不计入本月次数。
+var ErrInsightFallback = errors.New("AI 分析未完成，已展示本地统计，本次未计入本月次数。")
 
 func (a *Agent) GenerateInsight(ctx context.Context, site *store.Site, r period.Range) (id int64, err error) {
 	var sid *int64
@@ -88,14 +89,20 @@ func (a *Agent) GenerateInsight(ctx context.Context, site *store.Site, r period.
 	if err != nil {
 		return 0, err
 	}
+	e, err := a.scope(ctx, sid)
+	if err != nil {
+		b.finish(llm.Usage{}, true)
+		return 0, err
+	}
 	id, err = a.Store.CreateInsight(ctx, sid, r.Key, r.Start, r.End)
 	if err != nil {
 		b.finish(llm.Usage{}, true)
 		return 0, err
 	}
 	model := c.Model
+	var usage llm.Usage
 	finish := func(content any, trace, errMsg string) error {
-		fctx, cancel := finishCtx()
+		fctx, cancel := finishCtx(ctx)
 		defer cancel()
 		return a.Store.FinishInsight(fctx, id, content, trace, model, errMsg)
 	}
@@ -104,19 +111,29 @@ func (a *Agent) GenerateInsight(ctx context.Context, site *store.Site, r period.
 			_ = finish(nil, "", errInternal)
 			err = errors.New(errInternal)
 		}
-		b.finish(llm.Usage{}, true) // 正常结束时已经结算过，这里不会重复；出错、panic 时全额退回
+		b.finish(usage, true) // 正常落库结算后不会重复；异常、取消或失败时退回次数并记下真实 token 成本
 	}()
-	e, err := a.scope(ctx, sid)
-	if err != nil {
-		_ = finish(nil, "", err.Error())
-		return id, err
-	}
 	data := e.briefFacts(ctx, r)
 	task := insightPrompt
 	if site == nil {
 		task += "只写 headline 和 lede，点出最值得关注的网站及下一步，不写卡片和待办。"
 	}
-	draft, _, ok, callErr := brief(ctx, c, b, data.lines, task, e.validInsight)
+	draft, u, ok, callErr := brief(ctx, c, data.lines, task, e.validInsight)
+	usage = u
+	fctx, fcancel := finishCtx(ctx)
+	defer fcancel()
+	check := func() error {
+		err := a.checkSources(fctx, sid, e.sites)
+		if errors.Is(err, ErrSourceChanged) {
+			_ = a.Store.DeleteInsight(fctx, id)
+		} else if err != nil {
+			_ = finish(nil, "", "暂时无法核对数据源，请重试")
+		}
+		return err
+	}
+	if err := check(); err != nil {
+		return id, err
+	}
 	content := e.presentInsight(data, draft, site != nil)
 	if !ok {
 		model = localModel
@@ -131,11 +148,19 @@ func (a *Agent) GenerateInsight(ctx context.Context, site *store.Site, r period.
 		}
 		return id, ErrInsightFallback
 	}
+	if err := finish(content, "", ""); err != nil {
+		return id, err
+	}
+	if err := check(); err != nil {
+		return id, err
+	}
 	if site != nil && len(content.Todos) > 0 {
 		t := &content.Todos[0]
-		t.ID, _ = a.Store.AddTodo(ctx, store.Todo{SiteID: sid, Source: "insight", SourceID: id, Text: t.Text, Why: t.Why})
+		t.ID, _ = a.Store.AddTodo(fctx, store.Todo{SiteID: sid, Source: "insight", SourceID: id, Text: t.Text, Why: t.Why})
+		_ = finish(content, "", "")
 	}
-	return id, finish(content, "", "")
+	b.finish(usage, false)
+	return id, nil
 }
 
 // ========== 诊断 ==========
@@ -224,17 +249,18 @@ func (a *Agent) StartDiagnosis(ctx context.Context, site store.Site, title, ques
 			delete(a.stops, id)
 			a.mu.Unlock()
 		}()
-		defer b.finish(llm.Usage{}, true) // 出错、panic 时全额退回；正常结算后不会重复
+		var usage llm.Usage
+		defer func() { b.finish(usage, true) }() // 出错、panic 或数据源已变更时退回次数并记真实用量
 		tr := &stepTracker{save: func(s []store.Step) { a.Store.SetDiagnosisSteps(ctx, id, s) }}
 		model := c.Model
-		finish := func(steps []store.Step, result any, trace, errMsg string) {
-			fctx, cancel := finishCtx()
+		finish := func(steps []store.Step, result any, trace, errMsg string) error {
+			fctx, cancel := finishCtx(ctx)
 			defer cancel()
-			_ = a.Store.FinishDiagnosis(fctx, id, steps, result, trace, model, errMsg)
+			return a.Store.FinishDiagnosis(fctx, id, steps, result, trace, model, errMsg)
 		}
 		defer func() {
 			if a.recovered("diagnose", recover()) {
-				finish(tr.snapshot(), nil, "", errInternal)
+				_ = finish(tr.snapshot(), nil, "", errInternal)
 			}
 		}()
 		plan := chatPlan{Range: "d7"}
@@ -242,7 +268,8 @@ func (a *Agent) StartDiagnosis(ctx context.Context, site store.Site, title, ques
 		switch {
 		case sig.ID != 0:
 			days := 7
-			if sig.Kind == "page_decline" {
+			switch sig.Kind {
+			case "page_decline", "near_top", "low_ctr", "ad_low_page", "ai_referrer", "mobile_gap":
 				days = 28
 			}
 			plan.Range = period.CustomKey(sig.EventDate.AddDate(0, 0, 1-days), sig.EventDate)
@@ -259,10 +286,10 @@ func (a *Agent) StartDiagnosis(ctx context.Context, site store.Site, title, ques
 				plan.Topics = []string{topic}
 			}
 			if card.Path != "" {
-				plan.Objects = []chatObject{{site.ID, "pages", card.Path}}
+				plan.Objects = append(plan.Objects, chatObject{site.ID, "pages", card.Path})
 			}
 			if card.Query != "" {
-				plan.Objects = []chatObject{{site.ID, "queries", card.Query}}
+				plan.Objects = append(plan.Objects, chatObject{site.ID, "queries", card.Query})
 			}
 		case target["path"] != nil:
 			if p, _ := target["path"].(string); p != "" {
@@ -278,33 +305,54 @@ func (a *Agent) StartDiagnosis(ctx context.Context, site store.Site, title, ques
 		if signal != "" {
 			facts += "\n" + signal
 		}
-		task := "根据证据诊断变化。需要时查渠道、页面、搜索词或逐日趋势，区分定位到的贡献和未经验证的原因。只输出 JSON：" + diagnosisFormat
+		task := "根据证据诊断变化或优化机会。需要时查渠道、页面、搜索词或逐日趋势，区分定位到的贡献与未经验证的原因；若是搜索排名、低点击率、广告低收益或页面下滑机会，给出基于已有数据的具体标题、内容或广告位优化方向（原样保留 [[P1]]、[[Q1]] 等编号）。只输出 JSON：" + diagnosisFormat
 		res, err := e.runner(c, b, tr.on).Run(ctx, []llm.Message{{Role: "system", Content: systemPrompt}, {Role: "user", Content: facts + "\n" + task}})
+		usage = res.Usage
 		var out DiagnosisResult
 		parsed := false
 		if err == nil {
 			out, parsed = parseOrRepair(ctx, c, res, diagnosisFormat, facts, func(x DiagnosisResult) bool { return x.Conclusion != "" })
+			usage = res.Usage
 		}
 		if errors.Is(context.Cause(ctx), errStopped) {
-			// 用户关掉了诊断窗口：不再往下查。没有结果，但已经跑完的那几轮 token 是实实在在花出去的，按实际用量计费
-			// （正在进行的那一轮被打断，拿不到用量，不算）；刚开始就停的用量是 0，不扣。
-			b.close(res.Usage, false, "中途停止，按已经用掉的 token 计费")
-			finish(tr.snapshot(), nil, joinTrace(res.Trace), StoppedMsg)
+			// 用户关掉了诊断窗口：如果模型还没实际消耗 token，标成失败不计入本月次数；否则记录实际消耗。
+			noUsage := usage.PromptTokens == 0 && usage.CompletionTokens == 0
+			note := "中途停止"
+			if noUsage {
+				note = "中途停止，未消耗模型，未计入本月次数"
+			}
+			b.close(usage, noUsage, note)
+			_ = finish(tr.snapshot(), nil, joinTrace(res.Trace), StoppedMsg)
 			return
 		}
-		b.settle(res.Usage, err, parsed)
+		fctx, fcancel := finishCtx(ctx)
+		defer fcancel()
+		if err := a.checkSources(fctx, &site.ID, e.sites); err != nil {
+			_ = finish(tr.snapshot(), nil, joinTrace(res.Trace), err.Error())
+			return
+		}
 		if errors.Is(err, llm.ErrContentFilter) || err == nil && !parsed {
 			model = localModel
 			out = DiagnosisResult{Confidence: "low", Conclusion: localSummary, Caveat: "现有统计无法确认原因。", Steps: []store.Step{{Title: "已取得的证据", Detail: facts}}}
-		} else if err != nil {
-			finish(tr.snapshot(), nil, joinTrace(res.Trace), err.Error())
+			_ = finish(out.Steps, out, joinTrace(res.Trace), "")
+			return
+		}
+		if err != nil {
+			_ = finish(tr.snapshot(), nil, joinTrace(res.Trace), err.Error())
 			return
 		}
 		out = restore(e, out)
 		for i := range out.Steps {
 			out.Steps[i].Done = true
 		}
-		finish(out.Steps, out, joinTrace(res.Trace), "")
+		if err := finish(out.Steps, out, joinTrace(res.Trace), ""); err != nil {
+			return
+		}
+		if err := a.checkSources(fctx, &site.ID, e.sites); err != nil {
+			_ = finish(tr.snapshot(), nil, joinTrace(res.Trace), err.Error())
+			return
+		}
+		b.finish(usage, false)
 	}()
 	return id, nil
 }
@@ -324,10 +372,10 @@ func (a *Agent) Answer(ctx context.Context, conv store.Conversation, msgID int64
 			return
 		}
 		// 最后的结果用单独的 ctx 写：ctx 超时后再用它写会失败，消息就一直是“回答中”，这个对话再也问不了新问题
-		save := func() {
-			fctx, cancel := finishCtx()
+		save := func() error {
+			fctx, cancel := finishCtx(ctx)
 			defer cancel()
-			_ = a.Store.UpdateMessage(fctx, msg)
+			return a.Store.UpdateMessage(fctx, msg)
 		}
 		fail := func(e error) {
 			msg.Status, msg.Error = "error", e.Error()
@@ -351,14 +399,14 @@ func (a *Agent) Answer(ctx context.Context, conv store.Conversation, msgID int64
 		var last chatPlan
 		_ = json.Unmarshal(previous, &last)
 		plan := e.plan(ctx, question, last)
-		done := func(body string) {
+		done := func(body string) error {
 			msg.Content, msg.Followups = splitFollowups(body)
 			if plan.pathOnly && plan.Clarify == "" && len(plan.Objects) > 0 {
 				msg.Content = "页面数据按路径汇总，包含所有查询参数对应的访问。\n\n" + msg.Content
 			}
 			msg.Status = "done"
 			msg.ChatPlan, _ = json.Marshal(plan)
-			save()
+			return save()
 		}
 		if len(e.sites) == 0 {
 			done("还没有可分析的网站。连接网站并同步数据后，就可以查询访客和搜索表现。")
@@ -378,14 +426,15 @@ func (a *Agent) Answer(ctx context.Context, conv store.Conversation, msgID int64
 			fail(err)
 			return
 		}
-		defer b.finish(llm.Usage{}, true)
+		var usage llm.Usage
+		defer func() { b.finish(usage, true) }()
 		msgs := []llm.Message{{Role: "system", Content: systemPrompt}, {Role: "user", Content: facts + "\n按问题目标作答，用 Markdown，必要时补查。末行可写 追问建议：问题一|问题二。"}}
 		tr := &stepTracker{save: func(s []store.Step) {
 			msg.Steps = s
 			_ = a.Store.UpdateMessage(ctx, msg)
 		}}
 		res, err := e.runner(c, b, tr.on).Run(ctx, msgs)
-		b.settle(res.Usage, err, true)
+		usage = res.Usage
 		msg.Trace = joinTrace(res.Trace)
 		msg.Steps = tr.snapshot()
 		if errors.Is(err, llm.ErrContentFilter) {
@@ -410,7 +459,15 @@ func (a *Agent) Answer(ctx context.Context, conv store.Conversation, msgID int64
 				plan.LastMention = append(plan.LastMention, chatObject{x.site, "queries", x.value})
 			}
 		}
-		done(e.display(res.Content))
+		// 站点或会话可能在模型生成期间被删除。只有答案确实写回后才计次。
+		if err := done(e.display(res.Content)); err != nil {
+			if !errors.Is(err, store.ErrNotFound) {
+				a.Log.Error("保存问答失败", "message", msgID, "err", err)
+				fail(errors.New("保存回答失败，请重试"))
+			}
+			return
+		}
+		b.finish(usage, false)
 	}()
 }
 

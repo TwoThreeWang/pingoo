@@ -36,14 +36,26 @@ type Syncer struct {
 	Log   *slog.Logger
 
 	mu      sync.Mutex
+	locks   map[int64]*sync.Mutex
 	running map[int64]bool
 }
 
 func New(st *store.Store, log *slog.Logger) *Syncer {
-	return &Syncer{Store: st, Log: log, running: map[int64]bool{}}
+	return &Syncer{Store: st, Log: log, locks: map[int64]*sync.Mutex{}, running: map[int64]bool{}}
 }
 
-var ErrNoGoogle = errors.New("还没有配置 Google 服务账号")
+var (
+	ErrNoGoogle  = errors.New("还没有配置 Google 服务账号")
+	ErrStaleSync = errors.New("数据源配置已变更，已放弃写入过期同步数据")
+)
+
+type sourceGuard struct {
+	ga  *string
+	gsc *string
+}
+
+func guardGA(site store.Site) sourceGuard  { return sourceGuard{ga: &site.GAProperty} }
+func guardGSC(site store.Site) sourceGuard { return sourceGuard{gsc: &site.GSCSite} }
 
 // Client 读取服务账号配置并返回 Google 客户端。
 func (s *Syncer) Client(ctx context.Context) (*google.Client, error) {
@@ -57,6 +69,49 @@ func (s *Syncer) Client(ctx context.Context) (*google.Client, error) {
 	return google.Cached(ctx, sa)
 }
 
+func (s *Syncer) siteLock(siteID int64) *sync.Mutex {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.locks == nil {
+		s.locks = map[int64]*sync.Mutex{}
+	}
+	mu := s.locks[siteID]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		s.locks[siteID] = mu
+	}
+	return mu
+}
+
+// LockSite 获取站点级同步互斥锁，保证后台同步与换源操作互斥执行。
+func (s *Syncer) LockSite(siteID int64) func() {
+	mu := s.siteLock(siteID)
+	mu.Lock()
+	return mu.Unlock
+}
+
+// TryLockSite 尝试非阻塞获取站点级互斥锁；已有同步或换源持有锁时返回 false。
+func (s *Syncer) TryLockSite(siteID int64) (func(), bool) {
+	mu := s.siteLock(siteID)
+	if !mu.TryLock() {
+		return nil, false
+	}
+	return mu.Unlock, true
+}
+
+func (s *Syncer) setRunning(siteID int64, v bool) {
+	s.mu.Lock()
+	if s.running == nil {
+		s.running = map[int64]bool{}
+	}
+	if v {
+		s.running[siteID] = true
+	} else {
+		delete(s.running, siteID)
+	}
+	s.mu.Unlock()
+}
+
 // Running 报告某个网站是否正在同步。
 func (s *Syncer) Running(siteID int64) bool {
 	s.mu.Lock()
@@ -64,19 +119,28 @@ func (s *Syncer) Running(siteID int64) bool {
 	return s.running[siteID]
 }
 
-// SyncSite 同步一个网站的 GA 和 GSC 数据。同一个网站同一时间只会有一个同步在跑。
+// SyncSite 同步一个网站的 GA 和 GSC 数据。持有站点级锁并重新读取最新配置，避免过期配置写回旧数据。
 func (s *Syncer) SyncSite(ctx context.Context, site store.Site) error {
 	if site.Demo {
 		return nil
 	}
-	s.mu.Lock()
-	if s.running[site.ID] {
-		s.mu.Unlock()
+	unlock := s.LockSite(site.ID)
+	defer unlock()
+
+	latest, err := s.Store.SiteAny(ctx, site.ID)
+	if errors.Is(err, store.ErrNotFound) {
 		return nil
 	}
-	s.running[site.ID] = true
-	s.mu.Unlock()
-	defer func() { s.mu.Lock(); delete(s.running, site.ID); s.mu.Unlock() }()
+	if err != nil {
+		return err
+	}
+	site = latest
+	if site.Demo || (site.GAProperty == "" && site.GSCSite == "") {
+		return nil
+	}
+
+	s.setRunning(site.ID, true)
+	defer s.setRunning(site.ID, false)
 
 	gc, err := s.Client(ctx)
 	if err != nil {
@@ -84,12 +148,12 @@ func (s *Syncer) SyncSite(ctx context.Context, site store.Site) error {
 	}
 	var errs []string
 	if site.GAProperty != "" {
-		if err := s.syncGA(ctx, gc, site); err != nil {
+		if err := s.syncGA(ctx, gc, site); err != nil && !errors.Is(err, ErrStaleSync) {
 			errs = append(errs, "GA: "+err.Error())
 		}
 	}
 	if site.GSCSite != "" {
-		if err := s.syncGSC(ctx, gc, site); err != nil {
+		if err := s.syncGSC(ctx, gc, site); err != nil && !errors.Is(err, ErrStaleSync) {
 			errs = append(errs, "Search Console: "+err.Error())
 		}
 	}
@@ -165,19 +229,25 @@ func (w window) split(from, to time.Time) (totals chunk, totalsOK bool, full chu
 // ========== GA ==========
 
 func (s *Syncer) syncGA(ctx context.Context, gc *google.Client, site store.Site) error {
+	g := guardGA(site)
+	if err := checkSource(ctx, s.Store.Pool, site.ID, g); err != nil {
+		return err
+	}
 	w := s.window(ctx, site)
 	st, err := s.Store.SyncState(ctx, site.ID, "ga")
 	if err != nil {
 		return err
 	}
 	from, backfilling := plan(st, w.yesterday, int(w.yesterday.Sub(w.detail).Hours()/24)+1, gaResyncDays)
-	if !backfilling && syncedTo(st, w.yesterday) {
+	if !backfilling && st.Status == "ok" && syncedTo(st, w.yesterday) {
 		// 今天已经同步过了，这是当天后面的刷新：最近 3 天早上那一次已经重拉过，这里只管昨天；
 		// 而且先花一次很小的查询比对昨天的每日总数，GA 那边没变就什么都不写。
 		// 昨天的数一般过几个小时就定了，之后的刷新基本都停在这一步，不会把同样的几千行明细删了再写一遍。
 		from = w.yesterday
 		if same, err := s.gaUnchanged(ctx, gc, site, w.yesterday); err == nil && same {
-			s.skipRun(ctx, &st, "昨天的数据没有变化，这次没有重新拉取")
+			if err := s.skipRun(ctx, &st, g, "昨天的数据没有变化，这次没有重新拉取"); err != nil {
+				return err
+			}
 			from = w.yesterday.AddDate(0, 0, 1)
 		}
 	}
@@ -189,20 +259,16 @@ func (s *Syncer) syncGA(ctx context.Context, gc *google.Client, site store.Site)
 			st.BackfilledFrom = &bf
 			st.Progress = 0
 		}
-		_ = s.Store.SaveSyncState(ctx, st)
-		total := 0
-		fail := func(err error) error {
-			st.Status, st.LastError = "error", err.Error()
-			_ = s.Store.SaveSyncState(ctx, st)
-			s.Store.FinishRun(ctx, runID, "error", total, err.Error())
-			return err
+		if err := s.saveSyncState(ctx, st, g); err != nil {
+			return s.finishSyncErr(ctx, runID, 0, &st, g, err)
 		}
+		total := 0
 		// 很久没同步（比如网站暂停了一阵）时，明细保留期以前的日子只补每日总数
 		tc, tok, fc, fok := w.split(from, w.yesterday)
 		if tok {
 			n, err := s.gaTotals(ctx, gc, site, tc.from, tc.to)
 			if err != nil {
-				return fail(err)
+				return s.finishSyncErr(ctx, runID, total, &st, g, err)
 			}
 			total += n
 		}
@@ -211,23 +277,30 @@ func (s *Syncer) syncGA(ctx context.Context, gc *google.Client, site store.Site)
 			for i, c := range cs {
 				n, err := s.gaChunk(ctx, gc, site, c.from, c.to)
 				if err != nil {
-					return fail(err)
+					return s.finishSyncErr(ctx, runID, total, &st, g, err)
 				}
 				total += n
 				last := c.to
 				st.LastSynced = &last
 				st.Progress = (i + 1) * 100 / len(cs)
-				_ = s.Store.SaveSyncState(ctx, st)
+				if err := s.saveSyncState(ctx, st, g); err != nil {
+					return s.finishSyncErr(ctx, runID, total, &st, g, err)
+				}
 			}
 		}
 		last := w.yesterday
 		st.LastSynced, st.Status, st.Progress = &last, "ok", 100
-		_ = s.Store.SaveSyncState(ctx, st)
+		if err := s.saveSyncState(ctx, st, g); err != nil {
+			return s.finishSyncErr(ctx, runID, total, &st, g, err)
+		}
 		s.Store.FinishRun(ctx, runID, "ok", total, fmt.Sprintf("%s – %s", period.D(from), period.D(w.yesterday)))
 		s.Log.Info("GA 同步完成", "site", site.Name, "from", period.D(from), "to", period.D(w.yesterday), "rows", total)
 	}
 	s.checkAdSense(ctx, gc, site)
 	if err := s.extendGA(ctx, gc, site, w); err != nil {
+		if errors.Is(err, ErrStaleSync) {
+			return err
+		}
 		s.Log.Warn("GA 往前补数据失败，下次同步时再试", "site", site.Name, "err", err)
 	}
 	return nil
@@ -238,12 +311,29 @@ func syncedTo(st store.SyncState, day time.Time) bool {
 	return st.LastSynced != nil && st.BackfilledFrom != nil && !localDay(*st.LastSynced, day.Location()).Before(day)
 }
 
+func (s *Syncer) finishSyncErr(ctx context.Context, runID int64, total int, st *store.SyncState, g sourceGuard, err error) error {
+	if errors.Is(err, ErrStaleSync) {
+		s.Store.FinishRun(ctx, runID, "canceled", total, err.Error())
+		return err
+	}
+	st.Status, st.LastError = "error", err.Error()
+	_ = s.saveSyncState(ctx, *st, g)
+	s.Store.FinishRun(ctx, runID, "error", total, err.Error())
+	return err
+}
+
 // skipRun 记下“检查过了，没有变化”：同步状态的时间更新一下（下一次刷新从现在算起），同步记录里留一行说明。
-func (s *Syncer) skipRun(ctx context.Context, st *store.SyncState, msg string) {
-	runID := s.Store.StartRun(ctx, st.SiteID, st.Source)
+func (s *Syncer) skipRun(ctx context.Context, st *store.SyncState, g sourceGuard, msg string) error {
+	if err := checkSource(ctx, s.Store.Pool, st.SiteID, g); err != nil {
+		return err
+	}
 	st.Status, st.LastError, st.Progress = "ok", "", 100
-	_ = s.Store.SaveSyncState(ctx, *st)
+	if err := s.saveSyncState(ctx, *st, g); err != nil {
+		return err
+	}
+	runID := s.Store.StartRun(ctx, st.SiteID, st.Source)
 	s.Store.FinishRun(ctx, runID, "ok", 0, msg)
+	return nil
 }
 
 // gaUnchanged 比对某一天 GA 现在给的每日总数和库里存的是不是一样（访客、新访客、会话、认真阅读的会话、浏览量）。
@@ -325,12 +415,16 @@ func (s *Syncer) checkAdSense(ctx context.Context, gc *google.Client, site store
 		}
 		return
 	}
+	if checkSource(ctx, s.Store.Pool, site.ID, guardGA(site)) != nil {
+		return
+	}
 	s.Store.SetAdSenseStatus(ctx, site.ID, len(links) > 0, adSenseTTL)
 }
 
 // extendGA 往前补数据：第一次同步、或者升级套餐后保留期变长时，把明细补到 w.detail、每日总数补到 w.total。
 // “已经有哪天开始的数据”记在 sync_state 里：ga 记明细，ga_hist 记每日总数（清理过期数据时会跟着往后挪）。
 func (s *Syncer) extendGA(ctx context.Context, gc *google.Client, site store.Site, w window) error {
+	g := guardGA(site)
 	loc := site.Location()
 	st, err := s.Store.SyncState(ctx, site.ID, "ga")
 	if err != nil || st.BackfilledFrom == nil {
@@ -345,7 +439,7 @@ func (s *Syncer) extendGA(ctx context.Context, gc *google.Client, site store.Sit
 		}
 		d := w.detail
 		st.BackfilledFrom = &d
-		if err := s.Store.SaveSyncState(ctx, st); err != nil {
+		if err := s.saveSyncState(ctx, st, g); err != nil {
 			return err
 		}
 		cov = w.detail
@@ -369,7 +463,7 @@ func (s *Syncer) extendGA(ctx context.Context, gc *google.Client, site store.Sit
 	}
 	t := w.total
 	hist.Status, hist.Progress, hist.BackfilledFrom, hist.LastSynced, hist.LastError = "ok", 100, &t, &to, ""
-	if err := s.Store.SaveSyncState(ctx, hist); err != nil {
+	if err := s.saveSyncState(ctx, hist, g); err != nil {
 		return err
 	}
 	s.Log.Info("GA 每日总数已往前补到套餐的保留期", "site", site.Name, "from", period.D(w.total), "to", period.D(to), "rows", rows)
@@ -378,6 +472,7 @@ func (s *Syncer) extendGA(ctx context.Context, gc *google.Client, site store.Sit
 
 // gaTotals 只同步一段日期的每日总数（ga_daily）。一天只有一行，一年也只要两次查询。
 func (s *Syncer) gaTotals(ctx context.Context, gc *google.Client, site store.Site, from, to time.Time) (int, error) {
+	g := guardGA(site)
 	rng := []google.DateRange{{StartDate: period.D(from), EndDate: period.D(to)}}
 	t, ai, err := gaDailyTable(func(dims, metrics []string) (*google.Report, error) {
 		return gc.RunReport(ctx, site.GAProperty, google.ReportRequest{Ranges: rng, Dimensions: dims, Metrics: metrics})
@@ -386,17 +481,41 @@ func (s *Syncer) gaTotals(ctx context.Context, gc *google.Client, site store.Sit
 		return 0, err
 	}
 	s.logAdErr(site, "每日广告收益", ai.err)
-	if ai.impressions > 0 {
+	n, err := s.replace(ctx, site.ID, g, from, to, []table{t})
+	if err != nil {
+		return 0, err
+	}
+	if ai.err == nil && ai.impressions > 0 {
 		s.Store.SetSiteCurrency(ctx, site.ID, ai.currency)
 	}
-	return s.replace(ctx, site.ID, from, to, []table{t})
+	if err := s.adFailure(ctx, site, ai.err); err != nil {
+		return n, err
+	}
+	return n, nil
 }
 
-// logAdErr 记下广告数据没查到的原因（同步照常完成，广告当作 0）。
+// logAdErr 记下广告数据没查到的原因。
 func (s *Syncer) logAdErr(site store.Site, what string, err error) {
-	if err != nil {
-		s.Log.Warn("GA 广告数据没查到，这次按 0 记", "site", site.Name, "what", what, "err", err)
+	if err != nil && s.Log != nil {
+		s.Log.Warn("GA 广告数据查询失败，保留已有广告记录", "site", site.Name, "what", what, "err", err)
 	}
+}
+
+func isGA400(err error) bool {
+	var ae *google.APIError
+	return errors.As(err, &ae) && ae.Status == 400
+}
+
+func (s *Syncer) adFailure(ctx context.Context, site store.Site, errs ...error) error {
+	for _, err := range errs {
+		if err == nil {
+			continue
+		}
+		if (s.Store != nil && (s.Store.HasAdData(ctx, site.ID) || s.Store.AdSenseStatus(ctx, site.ID) == store.AdSenseLinked)) || !isGA400(err) {
+			return fmt.Errorf("广告数据查询失败: %w", err)
+		}
+	}
+	return nil
 }
 
 // adMetrics 是网站上的广告收益（GA4 关联 AdSense 等广告平台后才有数据，没关联时都是 0）。
@@ -406,11 +525,11 @@ var adMetrics = []string{"totalAdRevenue", "publisherAdImpressions", "publisherA
 type adInfo struct {
 	impressions float64
 	currency    string
-	err         error // 广告数据没查到的原因：不影响其他数据，但要记日志，否则“没收益”和“查询失败”分不清
+	err         error // 广告数据没查到的原因：失败时不覆盖历史广告收入并按需中止本次同步
 }
 
 // gaDailyTable 查一段日期的每日汇总（访客、新访客、回头客、会话、浏览量、停留，以及广告收入、展示、点击），整理成 ga_daily 的行。
-// 广告数据单独查一次：查不到（比如接口报错）不影响其他数据，当作 0。
+// 广告数据查询失败时设置 preserveAds，写入流量数据时只更新非广告列，避免覆盖已有历史收入。
 func gaDailyTable(run func(dims, metrics []string) (*google.Report, error), id int64, loc *time.Location) (table, adInfo, error) {
 	t := table{name: "ga_daily", cols: []string{"site_id", "date", "active_users", "new_users", "returning_users", "sessions", "engaged_sessions", "page_views", "engagement_seconds",
 		"ad_revenue", "ad_impressions", "ad_clicks"}}
@@ -427,22 +546,42 @@ func gaDailyTable(run func(dims, metrics []string) (*google.Report, error), id i
 	if rep, err := run([]string{"date"}, adMetrics); err == nil {
 		ai.currency = rep.Currency
 		for _, r := range rep.Rows {
+			if len(r.Dims) != 1 || len(r.Metrics) != len(adMetrics) {
+				ai.err = errors.New("每日广告数据列数不完整")
+				t.preserveAds = true
+				break
+			}
+			if _, valid := parseGADate(r.Dims[0], loc); !valid {
+				ai.err = errors.New("每日广告数据日期无效")
+				t.preserveAds = true
+				break
+			}
 			ads[r.Dims[0]] = r.Metrics
 			ai.impressions += r.Metrics[1]
 		}
 	} else {
 		ai.err = err
+		t.preserveAds = true
 	}
 	returning := map[string]float64{}
 	for _, r := range ret.Rows {
+		if len(r.Dims) != 2 || len(r.Metrics) != 1 {
+			return t, ai, errors.New("回访数据列数不完整")
+		}
+		if _, valid := parseGADate(r.Dims[0], loc); !valid {
+			return t, ai, errors.New("回访数据日期无效")
+		}
 		if r.Dims[1] == "returning" {
 			returning[r.Dims[0]] = r.Metrics[0]
 		}
 	}
 	for _, r := range daily.Rows {
+		if len(r.Dims) != 1 || len(r.Metrics) != 6 {
+			return t, ai, errors.New("每日统计列数不完整")
+		}
 		d, ok := parseGADate(r.Dims[0], loc)
 		if !ok {
-			continue
+			return t, ai, errors.New("每日统计日期无效")
 		}
 		m := r.Metrics
 		a := ads[r.Dims[0]]
@@ -455,9 +594,10 @@ func gaDailyTable(run func(dims, metrics []string) (*google.Report, error), id i
 }
 
 type table struct {
-	name string
-	cols []string
-	rows [][]any
+	name        string
+	cols        []string
+	rows        [][]any
+	preserveAds bool // true 时仅 upsert 非广告列，保留 ga_daily 历史广告收入/展示/点击
 }
 
 func parseGADate(s string, loc *time.Location) (time.Time, bool) {
@@ -482,23 +622,36 @@ func (s *Syncer) gaChunk(ctx context.Context, gc *google.Client, site store.Site
 	tables = append(tables, t)
 	s.logAdErr(site, "每日广告收益", ai.err)
 
-	// 每个页面的广告收益：这段日期有广告展示才查（没放广告的网站不多花一次查询），查不到不影响其他数据
-	ads := table{name: "ga_daily_ads", cols: []string{"site_id", "date", "path", "revenue", "impressions", "clicks"}}
-	if ai.impressions > 0 {
-		s.Store.SetSiteCurrency(ctx, id, ai.currency)
-		rep, err := run([]string{"date", "pagePath"}, adMetrics)
-		s.logAdErr(site, "页面广告收益", err)
-		if err == nil {
-			for _, r := range rep.Rows {
-				d, ok := parseGADate(r.Dims[0], loc)
-				if !ok || r.Dims[1] == gaOther || (r.Metrics[0] <= 0 && r.Metrics[1] <= 0) {
-					continue
+	// 每个页面的广告收益：每日广告查询成功时才更新，查询失败保留历史页面广告记录
+	var pageAdsErr error
+	if ai.err == nil {
+		ads := table{name: "ga_daily_ads", cols: []string{"site_id", "date", "path", "revenue", "impressions", "clicks"}}
+		if ai.impressions > 0 {
+			rep, err := run([]string{"date", "pagePath"}, adMetrics)
+			s.logAdErr(site, "页面广告收益", err)
+			pageAdsErr = err
+			if err == nil {
+				for _, r := range rep.Rows {
+					if len(r.Dims) != 2 || len(r.Metrics) != len(adMetrics) {
+						pageAdsErr = errors.New("页面广告数据列数不完整")
+						break
+					}
+					d, ok := parseGADate(r.Dims[0], loc)
+					if !ok {
+						pageAdsErr = errors.New("页面广告数据日期无效")
+						break
+					}
+					if r.Dims[1] == gaOther || (r.Metrics[0] <= 0 && r.Metrics[1] <= 0) {
+						continue
+					}
+					ads.rows = append(ads.rows, []any{id, d, r.Dims[1], r.Metrics[0], int(r.Metrics[1]), int(r.Metrics[2])})
 				}
-				ads.rows = append(ads.rows, []any{id, d, r.Dims[1], r.Metrics[0], int(r.Metrics[1]), int(r.Metrics[2])})
 			}
 		}
+		if pageAdsErr == nil {
+			tables = append(tables, ads)
+		}
 	}
-	tables = append(tables, ads)
 
 	// 页面：同一路径可能对应多个标题，取浏览量最多的标题
 	pages, err := run([]string{"date", "pagePath", "pageTitle"}, []string{"screenPageViews", "activeUsers", "userEngagementDuration"})
@@ -514,8 +667,11 @@ func (s *Syncer) gaChunk(ctx context.Context, gc *google.Client, site store.Site
 	}
 	pm := map[[2]string]*pagg{}
 	for _, r := range pages.Rows {
+		if len(r.Dims) != 3 || len(r.Metrics) != 3 {
+			return 0, errors.New("页面数据列数不完整")
+		}
 		if r.Dims[1] == gaOther {
-			continue // GA 把超出表格上限的页面合并成了“(other)”，无法归到具体页面
+			continue // GA 把超出表格上限的页面合并成了“(other)”或返回字段不全时跳过
 		}
 		k := [2]string{r.Dims[0], r.Dims[1]}
 		a := pm[k]
@@ -536,7 +692,7 @@ func (s *Syncer) gaChunk(ctx context.Context, gc *google.Client, site store.Site
 	for k, a := range pm {
 		d, ok := parseGADate(k[0], loc)
 		if !ok {
-			continue
+			return 0, errors.New("页面数据日期无效")
 		}
 		title := a.title
 		if a.titles > dynamicTitles {
@@ -576,9 +732,12 @@ func (s *Syncer) gaChunk(ctx context.Context, gc *google.Client, site store.Site
 		t := table{name: sp.name, cols: sp.cols}
 		seen := map[string]bool{}
 		for _, r := range rep.Rows {
+			if len(r.Dims) != len(sp.dims) || len(r.Metrics) != len(sp.metrics) {
+				return 0, fmt.Errorf("%s 数据列数不完整", sp.name)
+			}
 			d, ok := parseGADate(r.Dims[0], loc)
 			if !ok {
-				continue
+				return 0, fmt.Errorf("%s 日期无效", sp.name)
 			}
 			if sp.name == "ga_daily_landing" && r.Dims[1] == gaOther {
 				continue
@@ -625,7 +784,17 @@ func (s *Syncer) gaChunk(ctx context.Context, gc *google.Client, site store.Site
 		}
 		tables = append(tables, t)
 	}
-	return s.replace(ctx, id, from, to, tables)
+	n, err := s.replace(ctx, id, guardGA(site), from, to, tables)
+	if err == nil && ai.err == nil && ai.impressions > 0 {
+		s.Store.SetSiteCurrency(ctx, id, ai.currency)
+	}
+	if err != nil {
+		return n, err
+	}
+	if adErr := s.adFailure(ctx, site, ai.err, pageAdsErr); adErr != nil {
+		return n, adErr
+	}
+	return n, nil
 }
 
 // 大网站每天有上万个只被看过一两次的页面，它们占了九成的行数，却几乎不影响任何分析，还会让查询慢上十几倍。
@@ -689,14 +858,81 @@ func num(v any) float64 {
 // gaOther 是 GA 在数据量超过表格上限时，把放不下的小项合并成的那一行。
 const gaOther = "(other)"
 
-func (s *Syncer) replace(ctx context.Context, siteID int64, from, to time.Time, tables []table) (int, error) {
+func checkSource(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, siteID int64, g sourceGuard) error {
+	if g.ga == nil && g.gsc == nil {
+		return nil
+	}
+	var curGA, curGSC string
+	err := q.QueryRow(ctx, `SELECT ga_property, gsc_site FROM sites WHERE id=$1 FOR SHARE`, siteID).Scan(&curGA, &curGSC)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrStaleSync
+	}
+	if err != nil {
+		return err
+	}
+	if (g.ga != nil && curGA != *g.ga) || (g.gsc != nil && curGSC != *g.gsc) {
+		return ErrStaleSync
+	}
+	return nil
+}
+
+func (s *Syncer) saveSyncState(ctx context.Context, st store.SyncState, g sourceGuard) error {
+	tx, err := s.Store.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err := checkSource(ctx, tx, st.SiteID, g); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO sync_state(site_id,source,backfilled_from,last_synced_date,status,progress,last_error,updated_at)
+		VALUES($1,$2,$3,$4,$5,$6,$7,now())
+		ON CONFLICT (site_id,source) DO UPDATE SET backfilled_from=EXCLUDED.backfilled_from,last_synced_date=EXCLUDED.last_synced_date,
+		status=EXCLUDED.status,progress=EXCLUDED.progress,last_error=EXCLUDED.last_error,updated_at=now()`,
+		st.SiteID, st.Source, st.BackfilledFrom, st.LastSynced, st.Status, st.Progress, st.LastError); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Syncer) replace(ctx context.Context, siteID int64, g sourceGuard, from, to time.Time, tables []table) (int, error) {
 	tx, err := s.Store.Pool.Begin(ctx)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback(ctx)
+	if err := checkSource(ctx, tx, siteID, g); err != nil {
+		return 0, err
+	}
 	total := 0
 	for _, t := range tables {
+		if t.preserveAds {
+			if len(t.rows) == 0 {
+				continue
+			}
+			b := &pgx.Batch{}
+			q := `INSERT INTO ga_daily(` + strings.Join(t.cols, ",") + `) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+				ON CONFLICT (site_id,date) DO UPDATE SET active_users=EXCLUDED.active_users,new_users=EXCLUDED.new_users,returning_users=EXCLUDED.returning_users,
+				sessions=EXCLUDED.sessions,engaged_sessions=EXCLUDED.engaged_sessions,page_views=EXCLUDED.page_views,engagement_seconds=EXCLUDED.engagement_seconds`
+			for _, row := range t.rows {
+				b.Queue(q, row...)
+			}
+			br := tx.SendBatch(ctx, b)
+			for range t.rows {
+				tag, err := br.Exec()
+				if err != nil {
+					_ = br.Close()
+					return 0, fmt.Errorf("写入 %s 失败: %w", t.name, err)
+				}
+				total += int(tag.RowsAffected())
+			}
+			if err := br.Close(); err != nil {
+				return 0, fmt.Errorf("写入 %s 失败: %w", t.name, err)
+			}
+			continue
+		}
 		if _, err := tx.Exec(ctx, `DELETE FROM `+t.name+` WHERE site_id=$1 AND date BETWEEN $2 AND $3`, siteID, from, to); err != nil {
 			return 0, err
 		}
@@ -723,6 +959,10 @@ func pathOf(page string) string {
 }
 
 func (s *Syncer) syncGSC(ctx context.Context, gc *google.Client, site store.Site) error {
+	g := guardGSC(site)
+	if err := checkSource(ctx, s.Store.Pool, site.ID, g); err != nil {
+		return err
+	}
 	w := s.window(ctx, site)
 	st, err := s.Store.SyncState(ctx, site.ID, "gsc")
 	if err != nil {
@@ -736,7 +976,9 @@ func (s *Syncer) syncGSC(ctx context.Context, gc *google.Client, site store.Site
 			if changed {
 				from = day
 			} else {
-				s.skipRun(ctx, &st, "最近几天的搜索数据没有变化，这次没有重新拉取")
+				if err := s.skipRun(ctx, &st, g, "最近几天的搜索数据没有变化，这次没有重新拉取"); err != nil {
+					return err
+				}
 				from = w.yesterday.AddDate(0, 0, 1)
 			}
 		}
@@ -749,19 +991,15 @@ func (s *Syncer) syncGSC(ctx context.Context, gc *google.Client, site store.Site
 			st.BackfilledFrom = &bf
 			st.Progress = 0
 		}
-		_ = s.Store.SaveSyncState(ctx, st)
-		total := 0
-		fail := func(err error) error {
-			st.Status, st.LastError = "error", err.Error()
-			_ = s.Store.SaveSyncState(ctx, st)
-			s.Store.FinishRun(ctx, runID, "error", total, err.Error())
-			return err
+		if err := s.saveSyncState(ctx, st, g); err != nil {
+			return s.finishSyncErr(ctx, runID, 0, &st, g, err)
 		}
+		total := 0
 		tc, tok, fc, fok := w.split(from, w.yesterday)
 		if tok {
 			n, err := s.gscRange(ctx, gc, site, tc.from, tc.to, false)
 			if err != nil {
-				return fail(err)
+				return s.finishSyncErr(ctx, runID, total, &st, g, err)
 			}
 			total += n
 		}
@@ -770,22 +1008,29 @@ func (s *Syncer) syncGSC(ctx context.Context, gc *google.Client, site store.Site
 			for i, c := range cs {
 				n, err := s.gscRange(ctx, gc, site, c.from, c.to, true)
 				if err != nil {
-					return fail(err)
+					return s.finishSyncErr(ctx, runID, total, &st, g, err)
 				}
 				total += n
 				last := c.to
 				st.LastSynced = &last
 				st.Progress = (i + 1) * 100 / len(cs)
-				_ = s.Store.SaveSyncState(ctx, st)
+				if err := s.saveSyncState(ctx, st, g); err != nil {
+					return s.finishSyncErr(ctx, runID, total, &st, g, err)
+				}
 			}
 		}
 		last := w.yesterday
 		st.LastSynced, st.Status, st.Progress = &last, "ok", 100
-		_ = s.Store.SaveSyncState(ctx, st)
+		if err := s.saveSyncState(ctx, st, g); err != nil {
+			return s.finishSyncErr(ctx, runID, total, &st, g, err)
+		}
 		s.Store.FinishRun(ctx, runID, "ok", total, fmt.Sprintf("%s – %s", period.D(from), period.D(w.yesterday)))
 		s.Log.Info("Search Console 同步完成", "site", site.Name, "rows", total)
 	}
 	if err := s.extendGSC(ctx, gc, site, w); err != nil {
+		if errors.Is(err, ErrStaleSync) {
+			return err
+		}
 		s.Log.Warn("Search Console 往前补数据失败，下次同步时再试", "site", site.Name, "err", err)
 	}
 	return nil
@@ -793,6 +1038,7 @@ func (s *Syncer) syncGSC(ctx context.Context, gc *google.Client, site store.Site
 
 // extendGSC 和 extendGA 一样：gsc 记明细（页面、搜索词）从哪天开始，gsc_hist 记每日总数从哪天开始。
 func (s *Syncer) extendGSC(ctx context.Context, gc *google.Client, site store.Site, w window) error {
+	g := guardGSC(site)
 	loc := site.Location()
 	st, err := s.Store.SyncState(ctx, site.ID, "gsc")
 	if err != nil || st.BackfilledFrom == nil {
@@ -807,7 +1053,7 @@ func (s *Syncer) extendGSC(ctx context.Context, gc *google.Client, site store.Si
 		}
 		d := w.detail
 		st.BackfilledFrom = &d
-		if err := s.Store.SaveSyncState(ctx, st); err != nil {
+		if err := s.saveSyncState(ctx, st, g); err != nil {
 			return err
 		}
 		cov = w.detail
@@ -834,7 +1080,7 @@ func (s *Syncer) extendGSC(ctx context.Context, gc *google.Client, site store.Si
 	}
 	t := w.total
 	hist.Status, hist.Progress, hist.BackfilledFrom, hist.LastSynced, hist.LastError = "ok", 100, &t, &to, ""
-	if err := s.Store.SaveSyncState(ctx, hist); err != nil {
+	if err := s.saveSyncState(ctx, hist, g); err != nil {
 		return err
 	}
 	s.Log.Info("Search Console 每日总数已往前补到套餐的保留期", "site", site.Name, "from", period.D(w.total), "rows", rows)
@@ -843,6 +1089,7 @@ func (s *Syncer) extendGSC(ctx context.Context, gc *google.Client, site store.Si
 
 // gscRange 同步一段日期：每日总数一定要；details 为 true 时再加页面和搜索词（搜索词按 7 天一段拉，避免单次结果过大）。
 func (s *Syncer) gscRange(ctx context.Context, gc *google.Client, site store.Site, from, to time.Time, details bool) (int, error) {
+	g := guardGSC(site)
 	loc := site.Location()
 	parse := func(k string) (time.Time, bool) {
 		d, err := time.ParseInLocation("2006-01-02", k, loc)
@@ -872,7 +1119,7 @@ func (s *Syncer) gscRange(ctx context.Context, gc *google.Client, site store.Sit
 		}
 		tables = append(tables, t)
 	}
-	total, err := s.replace(ctx, site.ID, from, to, tables)
+	total, err := s.replace(ctx, site.ID, g, from, to, tables)
 	if err != nil || !details {
 		return total, err
 	}
@@ -887,7 +1134,7 @@ func (s *Syncer) gscRange(ctx context.Context, gc *google.Client, site store.Sit
 				t.rows = append(t.rows, []any{site.ID, d, r.Keys[1], r.Keys[2], pathOf(r.Keys[2]), int(r.Clicks), int(r.Impressions), r.Position * r.Impressions})
 			}
 		}
-		n, err := s.replace(ctx, site.ID, qc.from, qc.to, []table{t})
+		n, err := s.replace(ctx, site.ID, g, qc.from, qc.to, []table{t})
 		if err != nil {
 			return total, err
 		}

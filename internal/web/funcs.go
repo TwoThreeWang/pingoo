@@ -18,6 +18,7 @@ import (
 	"github.com/yuin/goldmark/renderer"
 	"github.com/yuin/goldmark/util"
 
+	"pingoo/internal/agent"
 	"pingoo/internal/llm"
 	"pingoo/internal/metrics"
 	"pingoo/internal/period"
@@ -53,9 +54,9 @@ func toF(v any) float64 {
 }
 
 // num 把数字格式化成 12,400。
-// ledgerKinds 是积分明细里各类记录的中文名。
+// ledgerKinds 是 AI 调用与套餐记录里各类记录的中文名。
 var ledgerKinds = map[string]string{"insight": "AI 洞察", "diagnose": "AI 诊断", "chat": "AI 问答", "report": "AI 报告", "test": "测试",
-	"redeem": "卡密充值", "bonus": "赠送", "admin": "管理员调整"}
+	"plan": "套餐卡密"}
 
 func num(v any) string {
 	f := toF(v)
@@ -142,6 +143,9 @@ func cls(r float64, flat bool, better int) string {
 func tileDelta(t metrics.Tile) template.HTML {
 	if !t.HasVal {
 		return ""
+	}
+	if t.NoCompare || t.GapNote != "" {
+		return template.HTML(`<span class="d flat">` + template.HTMLEscapeString(gapText(t.GapNote)) + `</span>`)
 	}
 	switch t.Kind {
 	case "pct":
@@ -296,10 +300,10 @@ func tsMD(t time.Time) string { // 01-02
 	return inAppLoc(t).Format("01-02")
 }
 
-// chartData 把序列变成前端图表需要的 JSON。
+// chartData 把序列变成前端图表需要的 JSON（nil 元素序列化为 null，让图表按断线而非零处理）。
 type chartOpts struct {
-	Cur      []float64            `json:"cur"`
-	Prev     []float64            `json:"prev"`
+	Cur      []*float64           `json:"cur"`
+	Prev     []*float64           `json:"prev"`
 	Labels   map[string][]string  `json:"labels"`
 	Ann      []metrics.Annotation `json:"ann,omitempty"`
 	Markers  []metrics.Annotation `json:"markers,omitempty"`
@@ -313,13 +317,20 @@ type chartOpts struct {
 	Zero     bool                 `json:"zero,omitempty"`
 }
 
+func gapText(s string) string {
+	if s == "" {
+		return "对比期数据不完整"
+	}
+	return s
+}
+
 func chartJSON(s metrics.Series, title, name, kind string) chartOpts {
 	cur, prev := s.Cur, s.Prev
 	if cur == nil {
-		cur = []float64{}
+		cur = []*float64{}
 	}
 	if prev == nil {
-		prev = []float64{}
+		prev = []*float64{}
 	}
 	return chartOpts{Cur: cur, Prev: prev, Labels: map[string][]string{"cur": nz(s.Labels), "prev": nz(s.PrevLabels)}, Title: title, Name: name, Kind: kind}
 }
@@ -556,14 +567,18 @@ func funcMap() template.FuncMap {
 			}
 			return o
 		},
-		"smallDelta": func(sm metrics.SearchSmall) template.HTML {
-			return tileDelta(metrics.Tile{Kind: sm.Kind, Better: sm.Better, Cur: sm.Cur, Prev: sm.Prev, HasVal: true})
+		"gapText": gapText,
+		"hasRowGA": func(r agent.ReportRow) bool {
+			return r.HasGA || r.Visitors > 0 || r.PrevVis > 0 || r.VisitorsNoCompare || len(r.Spark) > 0
 		},
-		"spark": func(cur []float64, name string) chartOpts {
+		"smallDelta": func(sm metrics.SearchSmall) template.HTML {
+			return tileDelta(metrics.Tile{Kind: sm.Kind, Better: sm.Better, Cur: sm.Cur, Prev: sm.Prev, HasVal: true, NoCompare: sm.NoCompare, GapNote: sm.GapNote})
+		},
+		"spark": func(cur []*float64, name string) chartOpts {
 			if cur == nil {
-				cur = []float64{}
+				cur = []*float64{}
 			}
-			return chartOpts{Cur: cur, Prev: []float64{}, Labels: map[string][]string{"cur": {}, "prev": {}}, Title: name, Name: "访客"}
+			return chartOpts{Cur: cur, Prev: []*float64{}, Labels: map[string][]string{"cur": {}, "prev": {}}, Title: name, Name: "访客"}
 		},
 		"initial": func(s string) string {
 			for _, r := range s {
@@ -595,12 +610,20 @@ func funcMap() template.FuncMap {
 				return "audience"
 			case "not_found", "tracking_broken":
 				return "health"
+			case "ad_rpm_drop", "ad_low_page":
+				return "ads"
 			}
 			return "metrics"
 		},
-		"diagnosable": func(sev string) bool { return sev == "critical" || sev == "warn" },
-		"confBars":    func(c string) int { return map[string]int{"high": 3, "medium": 2, "low": 1}[c] },
-		"confLabel":   func(c string) string { return map[string]string{"high": "高", "medium": "中", "low": "低"}[c] },
+		"diagnosable": func(sev string) bool { return sev == "critical" || sev == "warn" || sev == "chance" },
+		"sigActionLabel": func(sev, kind string) string {
+			if sev == "chance" || kind == "page_decline" {
+				return "AI 优化建议"
+			}
+			return "AI 诊断"
+		},
+		"confBars":  func(c string) int { return map[string]int{"high": 3, "medium": 2, "low": 1}[c] },
+		"confLabel": func(c string) string { return map[string]string{"high": "高", "medium": "中", "low": "低"}[c] },
 		"verdict": func(v string) template.HTML {
 			switch v {
 			case "effective":

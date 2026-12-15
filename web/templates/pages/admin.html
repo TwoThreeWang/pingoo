@@ -1,9 +1,9 @@
 {{define "main"}}{{$d := .D}}
 <main class="wrap">
-  <div class="page-head"><div><h1>管理后台</h1><p>用户和积分、AI 模型和价格、卡密、全站设置。</p></div></div>
+  <div class="page-head"><div><h1>管理后台</h1><p>用户、AI 模型与成本、{{if not $d.SelfHosted}}套餐与卡密、{{end}}全站设置。</p></div></div>
   <div class="layout">
     <nav class="subnav">
-      <a href="#overview">概况</a><a href="#users">用户</a><a href="#plans">套餐</a><a href="#models">模型</a><a href="#codes">卡密</a><a href="#settings">设置</a>
+      <a href="#overview">概况</a><a href="#users">用户</a>{{if not $d.SelfHosted}}<a href="#plans">套餐</a>{{end}}<a href="#models">模型</a>{{if not $d.SelfHosted}}<a href="#codes">卡密</a>{{end}}<a href="#settings">设置</a>
     </nav>
     <div>
       <section class="spanel" id="p-overview">
@@ -26,10 +26,10 @@
         <div class="sblk">
           <div class="sec-h"><h2>本月 AI 用量<small>按模型，所有用户合计</small></h2></div>
           {{if $d.Usage}}<div class="tbl-wrap"><table class="tbl">
-            <tr><th class="l">模型</th><th>调用</th><th>输入 tokens</th><th>其中缓存</th><th>输出 tokens</th><th>扣除积分</th></tr>
-            {{range $d.Usage}}<tr><td class="l">{{if .Purpose}}{{.Purpose}}{{else}}<span class="muted">（未记录）</span>{{end}}</td><td class="tnum">{{num .Calls}}</td><td class="tnum">{{compact .In}}</td><td class="tnum">{{compact .Cached}}</td><td class="tnum">{{compact .Out}}</td><td class="tnum">{{num .Credits}}</td></tr>{{end}}
+            <tr><th class="l">模型</th><th>调用</th><th>输入 tokens</th><th>其中缓存</th><th>输出 tokens</th><th>估算成本</th></tr>
+            {{range $d.Usage}}<tr><td class="l">{{if .Purpose}}{{.Purpose}}{{else}}<span class="muted">（未记录）</span>{{end}}</td><td class="tnum">{{num .Calls}}</td><td class="tnum">{{compact .In}}</td><td class="tnum">{{compact .Cached}}</td><td class="tnum">{{compact .Out}}</td><td class="tnum">{{num .Cost}} 分</td></tr>{{end}}
           </table></div>
-          <p class="note">扣除积分 ÷ {{$d.PerYuan}} = 按“服务商价格 × 倍率”算出的金额（元）；除以倍率就是服务商成本。</p>
+          <p class="note">估算成本（分）÷ 100 = 按“服务商价格 × 倍率”算出的金额（元）。</p>
           {{else}}<p class="note" style="margin-top:0">本月还没有 AI 调用。</p>{{end}}
         </div>
       </section>
@@ -39,26 +39,26 @@
           <div class="sec-h"><h2>用户<small>最近 100 个</small></h2>
             <form class="r" method="get" action="/admin"><input class="input" name="q" value="{{$d.Q}}" placeholder="按邮箱搜索" style="width:200px;padding:4px 10px"><button class="btn sm" type="submit">搜索</button></form></div>
           <div class="tbl-wrap"><table class="tbl">
-            <tr><th class="l">邮箱</th><th>网站</th><th>积分</th><th class="l">套餐</th><th class="l">注册 / 最近登录</th><th class="l">调整积分</th><th></th></tr>
+            <tr><th class="l">邮箱</th><th>网站</th><th>本月 AI</th>{{if not $d.SelfHosted}}<th class="l">套餐</th>{{end}}<th class="l">注册 / 最近登录</th><th></th></tr>
             {{range $d.Users}}
             <tr><td class="l"><span class="t1">{{.Email}}{{if .IsAdmin}} <span class="pill">管理员</span>{{end}}{{if .Disabled}} <span class="pill">已停用</span>{{end}}{{if not .LastLoginAt}} <span class="pill">未登录过</span>{{end}}</span>
                 <span class="t2">{{if .AutoAI}}自动 AI 开{{else}}自动 AI 关{{end}}{{if .ModelID}} · {{index $d.ModelNames (deref .ModelID)}}{{end}}</span></td>
-              <td class="tnum">{{.Sites}}</td><td class="tnum">{{num .Credits}}</td>
-              <td class="l" style="font-size:12.5px">{{$pid := .PlanID $d.Now}}{{if .IsAdmin}}管理员{{else}}{{($d.Plans.Get $pid).Name}}{{if .PlanExpiresAt}}{{if ne $pid "free"}}<br><span class="muted mono">到 {{tsDate (deref2 .PlanExpiresAt)}}</span>{{else if ne .Plan "free"}}<br><span class="muted">已到期</span>{{end}}{{end}}{{end}}
-                {{if not .IsAdmin}}<form class="inline-f" hx-post="/admin/users/{{.ID}}/plan" style="margin-top:4px"><select class="select" name="plan" style="padding:2px 6px;font-size:12px">{{range $d.Plans.List}}<option value="{{.ID}}" {{if eq .ID $pid}}selected{{end}}>{{.Name}}</option>{{end}}</select><input class="input" name="days" inputmode="numeric" placeholder="天数" style="width:56px;padding:2px 6px"><button class="btn sm" type="submit" hx-confirm="直接设置这个用户的套餐（从现在起算天数）？">设置</button></form>{{end}}</td>
+              <td class="tnum">{{.Sites}}</td><td class="tnum">{{num (index $d.UserUsed .ID)}}</td>
+              {{if not $d.SelfHosted}}<td class="l" style="font-size:12.5px">{{$pid := .PlanID $d.Now}}{{if .IsAdmin}}管理员{{else}}{{($d.Plans.Get $pid).Name}}{{if .PlanExpiresAt}}{{if ne $pid "free"}}<br><span class="muted mono">到 {{tsDate (deref2 .PlanExpiresAt)}}</span>{{else if ne .Plan "free"}}<br><span class="muted">已到期</span>{{end}}{{end}}{{end}}
+                {{if not .IsAdmin}}<form class="inline-f" hx-post="/admin/users/{{.ID}}/plan" style="margin-top:4px"><select class="select" name="plan" style="padding:2px 6px;font-size:12px">{{range $d.Plans.List}}<option value="{{.ID}}" {{if eq .ID $pid}}selected{{end}}>{{.Name}}</option>{{end}}</select><input class="input" name="days" inputmode="numeric" placeholder="天数" style="width:56px;padding:2px 6px"><button class="btn sm" type="submit" hx-confirm="直接设置这个用户的套餐（从现在起算天数）？">设置</button></form>{{end}}</td>{{end}}
               <td class="l mono" style="font-size:12px">{{tsDate .CreatedAt}}<br>{{if .LastLoginAt}}{{ago (deref2 .LastLoginAt)}}{{else}}—{{end}}</td>
-              <td class="l"><form class="inline-f" hx-post="/admin/users/{{.ID}}/credits"><input class="input" name="delta" inputmode="numeric" placeholder="+100 / -50" style="width:90px;padding:3px 8px"><input class="input" name="note" placeholder="备注" style="width:100px;padding:3px 8px"><button class="btn sm" type="submit">确定</button></form></td>
               <td>{{if not .IsAdmin}}<button class="btn sm" hx-post="/admin/users/{{.ID}}/disable" hx-confirm="{{if .Disabled}}恢复{{else}}停用{{end}} {{.Email}}？">{{if .Disabled}}恢复{{else}}停用{{end}}</button>{{end}}</td></tr>
-            {{else}}<tr><td class="l" colspan="7"><span class="muted">没有找到用户</span></td></tr>{{end}}
+            {{else}}<tr><td class="l" colspan="{{if $d.SelfHosted}}5{{else}}6{{end}}"><span class="muted">没有找到用户</span></td></tr>{{end}}
           </table></div>
         </div>
       </section>
 
+      {{if not $d.SelfHosted}}
       <section class="spanel" id="p-plans">
         <form hx-post="/admin/plans" hx-swap="none">
           <div class="sblk">
             <div class="sec-h"><h2>套餐</h2></div>
-            <p class="note" style="margin:0 0 12px">付费套餐用“套餐卡密”开通（在「卡密」里生成）。AI 都按积分原价收费；付费套餐每 12 小时刷新一次数据、有每日邮件简报，这两项固定不改。到期后功能马上回到免费版，数据再保留 7 天。</p>
+            <p class="note" style="margin:0 0 12px">付费套餐用“套餐卡密”开通（在「卡密」里生成）。所有套餐均包含每日邮件简报；付费套餐每 12 小时刷新一次数据。到期后功能马上回到免费版，数据再保留 7 天。</p>
             <div class="tbl-wrap"><table class="tbl plan-form">
               <tr><th class="l"></th>{{range $d.Plans.List}}<th class="l">{{.Name}}</th>{{end}}</tr>
               <tr><td class="l">名称</td>{{range $d.Plans.List}}<td class="l"><input class="input" name="{{.ID}}_name" value="{{.Name}}" maxlength="20"></td>{{end}}</tr>
@@ -66,7 +66,7 @@
               <tr><td class="l">网站数</td>{{range $d.Plans.List}}<td class="l"><input class="input" name="{{.ID}}_sites" inputmode="numeric" value="{{.Sites}}"></td>{{end}}</tr>
               <tr><td class="l">明细保留（天）</td>{{range $d.Plans.List}}<td class="l"><input class="input" name="{{.ID}}_detail_days" inputmode="numeric" value="{{.DetailDays}}"></td>{{end}}</tr>
               <tr><td class="l">每日总数保留（天）</td>{{range $d.Plans.List}}<td class="l"><input class="input" name="{{.ID}}_total_days" inputmode="numeric" value="{{.TotalDays}}"></td>{{end}}</tr>
-              <tr><td class="l">每月送积分</td>{{range $d.Plans.List}}<td class="l">{{if .Paid}}<input class="input" name="{{.ID}}_monthly_credits" inputmode="numeric" value="{{.MonthlyCredits}}">{{else}}<span class="muted">0</span>{{end}}</td>{{end}}</tr>
+              <tr><td class="l">每月 AI 次数</td>{{range $d.Plans.List}}<td class="l"><input class="input" name="{{.ID}}_monthly_calls" inputmode="numeric" value="{{.MonthlyCalls}}"></td>{{end}}</tr>
               <tr><td class="l">购买链接</td>{{range $d.Plans.List}}<td class="l">{{if .Paid}}<input class="input mono" name="{{.ID}}_buy_url" value="{{.BuyURL}}" placeholder="https://…" style="min-width:160px">{{else}}<span class="muted">—</span>{{end}}</td>{{end}}</tr>
             </table></div>
             <div class="two" style="margin-top:12px">
@@ -78,10 +78,11 @@
           </div>
         </form>
       </section>
+      {{end}}
 
       <section class="spanel" id="p-models">
         <div class="sblk">
-          <div class="sec-h"><h2>AI 模型<small>价格按服务商原价（元 / 百万 tokens），1 元 = {{$d.PerYuan}} 积分</small></h2>
+          <div class="sec-h"><h2>AI 模型<small>价格仅用于后台估算人民币成本（元 / 百万 tokens）</small></h2>
             <div class="r"><button class="btn dark sm" hx-get="/admin/models/0" hx-target="#drawer-body" data-open="drawer">添加模型</button></div></div>
           {{if $d.Models}}<div class="tbl-wrap"><table class="tbl">
             <tr><th class="l">名称 / 模型 ID</th><th>输入</th><th>缓存命中</th><th>输出</th><th>倍率</th><th class="l">状态</th><th></th></tr>
@@ -90,20 +91,20 @@
               <td class="l">{{if .IsDefault}}<span class="pill">默认</span> {{end}}{{if .Enabled}}启用{{else}}<span class="muted">停用</span>{{end}}</td>
               <td><button class="btn sm" hx-get="/admin/models/{{.ID}}" hx-target="#drawer-body" data-open="drawer">编辑</button></td></tr>{{end}}
           </table></div>
-          <p class="note">用户在设置里从启用的模型中选一个；没选或选的被停用时用默认模型。洞察、问答、诊断、报告开始前先预扣一笔，结束后按实际用量多退少补（超出预扣的部分照样扣，余额可能为负）。</p>
+          <p class="note">用户在设置里从启用的模型中选一个；没选或选的被停用时用默认模型。</p>
           {{else}}<div class="empty">还没有模型。添加一个兼容 OpenAI 格式、支持工具调用的模型后，用户才能使用 AI 功能。</div>{{end}}
         </div>
       </section>
 
+      {{if not $d.SelfHosted}}
       <section class="spanel" id="p-codes">
         <div class="sblk">
-          <div class="sec-h"><h2>生成卡密</h2></div>
+          <div class="sec-h"><h2>生成套餐卡密</h2></div>
           <form class="two" method="post" action="/admin/codes">
-            <div class="field"><label for="ck">类型</label><select class="select" id="ck" name="kind"><option value="credits">积分</option>{{range $d.Plans.List}}{{if .Paid}}<option value="{{.ID}}">{{.Name}}</option>{{end}}{{end}}</select>
-              <span class="hint">套餐卡密：兑换后开通或续期套餐；已经有别的套餐时按价格折算剩余天数。</span></div>
+            <div class="field"><label for="ck">套餐</label><select class="select" id="ck" name="kind">{{range $d.Plans.List}}{{if .Paid}}<option value="{{.ID}}">{{.Name}}</option>{{end}}{{end}}</select>
+              <span class="hint">兑换后开通或续期套餐；已经有别的套餐时按价格折算剩余天数。</span></div>
             <div class="field"><label for="cc">数量</label><input class="input" id="cc" name="count" type="number" min="1" max="1000" value="10" required></div>
-            <div class="field"><label for="cr">面额（积分，积分卡密用）</label><input class="input" id="cr" name="credits" type="number" min="0" value="1000"></div>
-            <div class="field"><label for="cpd">套餐天数（套餐卡密用）</label><input class="input" id="cpd" name="plan_days" type="number" min="0" max="3660" value="30"><span class="hint">例如 30（月卡）、365（年卡）。</span></div>
+            <div class="field"><label for="cpd">套餐天数</label><input class="input" id="cpd" name="plan_days" type="number" min="1" max="3660" value="30" required><span class="hint">例如 30（月卡）、365（年卡）。</span></div>
             <div class="field"><label for="cb">批次名</label><input class="input" id="cb" name="batch" placeholder="例如 2026-11 首批" maxlength="40"></div>
             <div class="field"><label for="cd">兑换截止（天）</label><input class="input" id="cd" name="valid_days" type="number" min="0" value="0"><span class="hint">卡密多少天内要兑换，0 表示长期有效。</span></div>
             <div><button class="btn dark" type="submit">生成并下载 CSV</button></div>
@@ -115,12 +116,13 @@
           {{if $d.Batches}}<div class="tbl-wrap"><table class="tbl">
             <tr><th class="l">批次</th><th>内容</th><th>已用 / 总数</th><th class="l">兑换截止</th><th></th></tr>
             {{range $d.Batches}}<tr><td class="l"><span class="t1">{{.Batch}}</span><span class="t2">{{tsDateTime .CreatedAt}}</span></td>
-              <td class="tnum">{{if .Plan}}{{($d.Plans.Get .Plan).Name}} {{.Days}} 天{{else}}{{num .Credits}} 积分{{end}}</td><td class="tnum">{{.Used}} / {{.Total}}</td>
+              <td class="tnum">{{if .Plan}}{{($d.Plans.Get .Plan).Name}} {{.Days}} 天{{else}}旧卡密{{end}}</td><td class="tnum">{{.Used}} / {{.Total}}</td>
               <td class="l mono" style="font-size:12px">{{if .ExpiresAt}}{{tsDate (deref2 .ExpiresAt)}}{{else}}长期{{end}}</td>
               <td>{{if lt .Used .Total}}<button class="btn sm danger" hx-post="/admin/codes/delete" hx-vals='{"batch": "{{.Batch}}"}' hx-confirm="作废“{{.Batch}}”里所有还没用过的卡密？">作废未用</button>{{end}}</td></tr>{{end}}
           </table></div>{{else}}<p class="note" style="margin-top:0">还没有生成过卡密。</p>{{end}}
         </div>
       </section>
+      {{end}}
 
       <section class="spanel" id="p-settings">
         <form hx-post="/admin/settings" hx-swap="none">
@@ -156,11 +158,9 @@
           <div class="sblk">
             <div class="sec-h"><h2>全站设置</h2></div>
             <div class="two">
-              <div class="field"><label for="sb">新用户赠送积分</label><input class="input" id="sb" name="signup_bonus" inputmode="numeric" value="{{index $d.Settings "signup_bonus"}}" placeholder="0"><span class="hint">赠送的积分会招来用临时邮箱批量注册“薅羊毛”的人，建议只给够试一两次的量。</span></div>
               <div class="field"><label for="cap">全站每日 token 上限</label><input class="input" id="cap" name="ai_daily_token_cap" inputmode="numeric" value="{{index $d.Settings "ai_daily_token_cap"}}" placeholder="留空不限"><span class="hint">所有用户合计，到了之后当天暂停 AI，防止模型或接口出问题时一直花钱。</span></div>
-              <div class="field"><label for="cbu">积分卡密购买链接</label><input class="input mono" id="cbu" name="credits_buy_url" value="{{index $d.Settings "credits_buy_url"}}" placeholder="https://…"><span class="hint">发卡网站、店铺或支付页。设置页的兑换框旁边和积分明细页会显示“购买积分卡密”；留空就不显示。套餐卡密的购买链接在「套餐」里填。</span></div>
             </div>
-            <label class="toggle"><input type="checkbox" class="sw" name="signup_closed" {{if eq (index $d.Settings "signup_closed") "true"}}checked{{end}}><span class="tx"><b>暂停注册</b><span>打开后注册页不再接受新用户，已有用户不受影响。</span></span></label>
+            <label class="toggle"><input type="checkbox" class="sw" name="signup_closed" {{if $d.SignupClosed}}checked{{end}}><span class="tx"><b>暂停注册</b><span>打开后注册页不再接受新用户，已有用户不受影响。{{if $d.SelfHosted}}自部署模式默认开启此项以防外人注册；如需团队自注册可取消勾选并保存。{{end}}</span></span></label>
             <div class="foot-save"><span class="muted">修改立即生效。</span><button class="btn dark" type="submit">保存</button></div>
           </div>
         </form>

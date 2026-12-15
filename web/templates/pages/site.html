@@ -30,7 +30,7 @@
   </div>
   {{if $d.Range.Compare}}<p class="range-note">“去年同期”用在核心指标和趋势图上。内容、来源、搜索的表格仍然和上一期比：这些明细没有一年前的数据。{{if $d.NoHistory}}<b>这个网站在 {{ymdZh $d.Range.PrevStart}} – {{md $d.Range.PrevEnd}} 还没有数据</b>，所以下面的对比是空的；刚添加的网站要等回填完成。{{end}}</p>{{end}}
   {{if $d.Note}}<p class="range-note">{{$d.Note}}<a class="tlink" href="/help#plans">升级套餐</a>可以保留更久。</p>{{end}}
-  {{if not $d.DetailFrom.IsZero}}<p class="range-note">页面、来源这些明细是从 {{ymdZh $d.DetailFrom}} 开始同步的，更早的日期在下面的表格里会是 0；核心指标不受影响。</p>{{end}}
+  {{if not $d.DetailFrom.IsZero}}<p class="range-note">页面、来源这些明细是从 {{ymdZh $d.DetailFrom}} 开始同步的，更早的日期会留空不计入增长对比；核心指标不受影响。</p>{{end}}
 </div>
 
 <nav class="secnav" aria-label="章节">
@@ -57,7 +57,7 @@
       <button class="tile" type="button" data-tile aria-pressed="{{if eq .Key "v"}}true{{else}}false{{end}}"
         hx-get="/sites/{{$s.ID}}/part/chart?range={{$d.Range.Key}}&metric={{.Key}}{{if $d.Range.Compare}}&cmp={{$d.Range.Compare}}{{end}}" hx-target="#chart-box" hx-swap="innerHTML">
         <span class="k">{{.Label}}<span class="qm" title="{{.Tip}}">?</span></span>
-        {{if .HasVal}}<div class="n">{{fmtTile .Kind .Cur}}</div><div class="m">{{tileDelta .}}<span>{{$d.Range.PrevName}} {{fmtTile .Kind .Prev}}</span></div>
+        {{if .HasVal}}<div class="n">{{fmtTile .Kind .Cur}}</div>{{if .NoCompare}}<div class="m">{{tileDelta .}}<span title="{{gapText .GapNote}}">{{if eq $d.Range.PrevName "去年同期"}}去年同期 不完整{{else}}暂不对比{{end}}</span></div>{{else}}<div class="m">{{tileDelta .}}<span>{{$d.Range.PrevName}} {{fmtTile .Kind .Prev}}</span></div>{{end}}
         {{else}}<div class="n na">—</div><div class="m"><span>{{.Note}}</span></div>{{end}}
       </button>
       {{end}}

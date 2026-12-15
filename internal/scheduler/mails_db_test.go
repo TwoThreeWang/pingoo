@@ -74,8 +74,8 @@ func TestDigestAndReminders(t *testing.T) {
 	if n != 1 || !strings.Contains(m.Text(), "访客 120（比上周 +20）") || !strings.Contains(m.Text(), "流量下滑了") {
 		t.Fatalf("付费用户应该收到一封简报: n=%d\n%s", n, m.Text())
 	}
-	if n, _ := byKind("digest", "free@example.com"); n != 0 {
-		t.Error("免费用户不发简报")
+	if n, _ := byKind("digest", "free@example.com"); n != 1 {
+		t.Errorf("免费用户也应该收到每日纯统计简报: n=%d", n)
 	}
 	if n, m := byKind("plan_expiring", "paid@example.com"); n != 1 || !strings.Contains(m.Body, "快到期") && !strings.Contains(m.Subject, "快到期") {
 		t.Errorf("到期前应该提醒一次: n=%d %q", n, m.Subject)

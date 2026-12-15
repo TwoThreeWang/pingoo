@@ -24,13 +24,13 @@
     <div class="tbl-wrap"><table class="tbl">
       <tr><th class="l">网站</th><th>访客</th><th>变化</th><th>搜索点击</th><th>变化</th><th>每日访客</th><th class="l">状态</th></tr>
       {{range $v.Snap.Rows}}
-      <tr><td class="l"><a class="t1" href="/sites/{{.SiteID}}">{{.Name}}</a></td><td><b>{{num .Visitors}}</b></td><td>{{delta .Visitors .PrevVis 1}}</td>
-        <td>{{if .HasSearch}}{{num .Clicks}}{{else}}—{{end}}</td><td>{{if .HasSearch}}{{delta .Clicks .PrevClicks 1}}{{end}}</td>
-        <td><div class="chart spk" style="height:22px;width:84px" data-chart="{{json (spark .Spark .Name)}}"></div></td>
+      <tr><td class="l"><a class="t1" href="/sites/{{.SiteID}}">{{.Name}}</a></td>{{if hasRowGA .}}<td><b>{{num .Visitors}}</b></td><td>{{if .VisitorsNoCompare}}<span class="d flat">{{gapText .VisitorsGap}}</span>{{else}}{{delta .Visitors .PrevVis 1}}{{end}}</td>{{else}}<td style="color:var(--ink-3)">—</td><td></td>{{end}}
+        <td>{{if .HasSearch}}{{num .Clicks}}{{if .ClicksNote}}<small class="muted" style="display:block;font-weight:400">{{.ClicksNote}}</small>{{end}}{{else}}—{{if .ClicksNote}}<small class="muted" style="display:block;font-weight:400">{{.ClicksNote}}</small>{{end}}{{end}}</td><td>{{if or .HasSearch .ClicksNoCompare}}{{if .ClicksNoCompare}}<span class="d flat">{{gapText .ClicksGap}}</span>{{else}}{{delta .Clicks .PrevClicks 1}}{{end}}{{end}}</td>
+        <td>{{if hasRowGA .}}<div class="chart spk" style="height:22px;width:84px" data-chart="{{json (spark .Spark .Name)}}"></div>{{end}}</td>
         <td class="l">{{status .Status}}</td></tr>
       {{end}}
-      {{if gt (len $v.Snap.Rows) 1}}<tfoot><tr><td class="l">合计</td><td>{{num $v.Total.Visitors}}</td><td>{{delta $v.Total.Visitors $v.Total.PrevVis 1}}</td>
-        <td>{{if $v.Total.HasSearch}}{{num $v.Total.Clicks}}{{end}}</td><td>{{if $v.Total.HasSearch}}{{delta $v.Total.Clicks $v.Total.PrevClicks 1}}{{end}}</td><td></td><td></td></tr></tfoot>{{end}}
+      {{if gt (len $v.Snap.Rows) 1}}<tfoot><tr><td class="l">合计</td>{{if hasRowGA $v.Total}}<td>{{num $v.Total.Visitors}}</td><td>{{if $v.Total.VisitorsNoCompare}}<span class="d flat">{{gapText $v.Total.VisitorsGap}}</span>{{else}}{{delta $v.Total.Visitors $v.Total.PrevVis 1}}{{end}}</td>{{else}}<td style="color:var(--ink-3)">—</td><td></td>{{end}}
+        <td>{{if $v.Total.HasSearch}}{{num $v.Total.Clicks}}{{if $v.Total.ClicksNote}}<small class="muted" style="display:block;font-weight:400">{{$v.Total.ClicksNote}}</small>{{end}}{{end}}</td><td>{{if or $v.Total.HasSearch $v.Total.ClicksNoCompare}}{{if $v.Total.ClicksNoCompare}}<span class="d flat">{{gapText $v.Total.ClicksGap}}</span>{{else}}{{delta $v.Total.Clicks $v.Total.PrevClicks 1}}{{end}}{{end}}</td><td></td><td></td></tr></tfoot>{{end}}
     </table></div>
   </section>
 
@@ -100,7 +100,7 @@
 
   <div class="meta mono">
     {{if hasPrefix $v.R.Model "示例"}}演示示例：按演示数据里的数字和提醒写成，不是 AI 生成；真实账号里由 AI 分析你的数据后写出。<br>
-    {{else if eq $v.R.Model "本地统计"}}本地统计 · {{clock $v.R.CreatedAt}} · 本次未扣积分<br>
+    {{else if eq $v.R.Model "本地统计"}}本地统计 · {{clock $v.R.CreatedAt}} · 本次未计入次数<br>
     {{else}}由 {{$v.R.Model}} 于 {{clock $v.R.CreatedAt}} 生成 · 输入 {{num $v.R.TokensIn}} tokens，输出 {{num $v.R.TokensOut}} tokens<br>{{end}}
     报告中的数字来自 Google Analytics 和 Search Console。{{if $v.C.Stories}}原因分析是 AI 的推断，请结合实际改动核实。{{end}}
     {{if $v.R.Trace}}<details class="trace"><summary>AI 查询了 {{len (lines $v.R.Trace)}} 次数据</summary><pre>{{$v.R.Trace}}</pre></details>{{end}}

@@ -27,26 +27,25 @@ type googleView struct {
 	Error     string
 }
 
-// aiView 是设置页的“AI 与积分”：余额、选用的模型、自动生成开关、积分流水。
+// aiView 是设置页的“套餐与 AI”：当前套餐、本月 AI 次数、选用的模型、自动生成开关、调用记录。
 type aiView struct {
-	Credits int64
-	Models  []store.AIModel
-	ModelID int64 // 当前生效的模型
-	AutoAI  bool
-	Ledger  []store.LedgerRow
-	Holds   map[string]int64 // 用当前模型时各类任务的预扣积分（上限）
-	Usage   usageView
-	PerYuan int
-	BuyURL  string // 购买积分卡密的地址，空表示后台没填
+	Models     []store.AIModel
+	ModelID    int64 // 当前生效的模型
+	AutoAI     bool
+	Ledger     []store.LedgerRow
+	Usage      usageView
+	CallsUsed  int
+	CallsLimit int
+	Unlimited  bool // 自部署模式或管理员不限制 AI 次数
+	SelfHosted bool
 	// 套餐
-	Plan        store.Plan
-	Admin       bool       // 管理员按专业版算、不限网站数，没有到期时间
-	Expires     *time.Time // 付费套餐的到期时间
-	DaysLeft    int
-	Expired     *time.Time // 付费套餐已经到期（还在 7 天宽限期里）时的到期时间
-	GraceEnd    time.Time
-	SitesUsed   int
-	NextCredits *time.Time // 下次发每月积分的时间
+	Plan      store.Plan
+	Admin     bool       // 管理员按专业版算、不限网站和 AI 次数
+	Expires   *time.Time // 付费套餐的到期时间
+	DaysLeft  int
+	Expired   *time.Time // 付费套餐已经到期（还在 7 天宽限期里）时的到期时间
+	GraceEnd  time.Time
+	SitesUsed int
 }
 
 type siteRow struct {
@@ -60,7 +59,6 @@ type usageView struct {
 	Rows            []store.UsageRow
 	Calls           int
 	In, Out, Cached int64
-	Credits         int64
 	Max             int64
 }
 
@@ -95,8 +93,8 @@ type aiState struct {
 	Model store.AIModel
 }
 
-// aiStatus 检查当前用户能不能开始一类 AI 任务：平台要有可用的模型，余额要够这类任务的预扣额。
-func (s *Server) aiStatus(r *http.Request, kind string) aiState {
+// aiStatus 检查当前用户能不能开始一类 AI 任务：平台要有可用的模型，本月 AI 次数和全站每日上限都不能超。
+func (s *Server) aiStatus(r *http.Request, _ string) aiState {
 	ctx := r.Context()
 	u := currentUser(r)
 	m, err := s.Store.ModelFor(ctx, store.UserID(ctx))
@@ -107,10 +105,13 @@ func (s *Server) aiStatus(r *http.Request, kind string) aiState {
 		return aiState{Msg: "演示账号不能使用 AI 功能。注册后就可以用了"}
 	case err != nil:
 		return aiState{Msg: agent.ErrNoAI.Error()}
-	case u.Credits < 0:
-		return aiState{Model: m, Msg: fmt.Sprintf("积分不足：上次任务的实际用量超过了预扣，余额是 %d。到「设置 → AI 与积分」充值后会先抵扣，再继续使用", u.Credits)}
-	case u.Credits < m.Hold(kind):
-		return aiState{Model: m, Msg: fmt.Sprintf("积分不足：这一步开始前要先预扣 %d 积分（结束后按实际用量多退少补），你还有 %d。到「设置 → AI 与积分」里充值后就能用了", m.Hold(kind), u.Credits)}
+	}
+	if !s.Store.SelfHosted && !u.IsAdmin {
+		p := s.Store.PlanOf(ctx, u.ID)
+		used := s.Store.UserAIUsed(ctx, u.ID, s.Store.MonthStart(ctx))
+		if used >= p.MonthlyCalls {
+			return aiState{Model: m, Msg: fmt.Sprintf("本月 %d 次 AI 分析已用完，下月 1 日重置；到「设置 → 套餐与 AI」兑换套餐卡密可增加次数", p.MonthlyCalls)}
+		}
 	}
 	if _, _, over := s.Agent.Budget(ctx); over {
 		return aiState{Model: m, Msg: agent.ErrBudget.Error()}
@@ -142,30 +143,29 @@ func (s *Server) googleView(ctx context.Context) googleView {
 func (s *Server) aiView(r *http.Request) aiView {
 	ctx := r.Context()
 	u := currentUser(r)
-	v := aiView{Credits: u.Credits, AutoAI: u.AutoAI, Holds: map[string]int64{}, Usage: s.usageView(ctx), PerYuan: store.CreditsPerYuan,
-		BuyURL: s.Store.SettingOr(ctx, store.KeyCreditsBuy, "")}
+	monthStart := s.Store.MonthStart(ctx)
+	plan := s.Store.PlanOf(ctx, u.ID)
+	v := aiView{
+		AutoAI:     u.AutoAI,
+		Usage:      s.usageView(ctx),
+		CallsUsed:  s.Store.UserAIUsed(ctx, u.ID, monthStart),
+		CallsLimit: plan.MonthlyCalls,
+		Unlimited:  s.Store.SelfHosted || u.IsAdmin,
+		SelfHosted: s.Store.SelfHosted,
+		Plan:       plan,
+		SitesUsed:  s.Store.SiteCount(ctx),
+		Admin:      u.IsAdmin,
+	}
 	v.Models, _ = s.Store.Models(ctx, true)
 	if m, err := s.Store.ModelFor(ctx, u.ID); err == nil {
 		v.ModelID = m.ID
-		for _, k := range []string{"insight", "chat", "diagnose", "report"} {
-			v.Holds[k] = m.Hold(k)
-		}
 	}
-	v.Ledger, _ = s.Store.Ledger(ctx, 30)
+	v.Ledger, _, _ = s.Store.LedgerPage(ctx, 0, 30)
 	now := time.Now()
-	v.Plan = s.Store.PlanOf(ctx, u.ID)
-	v.SitesUsed = s.Store.SiteCount(ctx)
-	v.Admin = u.IsAdmin
-	if !u.IsAdmin && u.PlanExpiresAt != nil && u.Plan != store.PlanFree {
+	if !s.Store.SelfHosted && !u.IsAdmin && u.PlanExpiresAt != nil && u.Plan != store.PlanFree {
 		switch {
 		case u.PlanExpiresAt.After(now):
 			v.Expires, v.DaysLeft = u.PlanExpiresAt, int(u.PlanExpiresAt.Sub(now).Hours()/24)
-			if u.PlanCreditsAt != nil && v.Plan.MonthlyCredits > 0 {
-				next := u.PlanCreditsAt.AddDate(0, 0, store.PlanCycleDays)
-				if next.Before(*u.PlanExpiresAt) {
-					v.NextCredits = &next
-				}
-			}
 		case u.PlanExpiresAt.After(now.AddDate(0, 0, -store.GraceDays)):
 			v.Expired, v.GraceEnd = u.PlanExpiresAt, u.PlanExpiresAt.AddDate(0, 0, store.GraceDays)
 		}
@@ -196,21 +196,19 @@ func (s *Server) siteRows(ctx context.Context) []siteRow {
 
 // usageView 统计当前用户本月的 AI 用量。
 func (s *Server) usageView(ctx context.Context) usageView {
-	now := time.Now()
 	v := usageView{}
-	v.Rows, _ = s.Store.UsageSince(ctx, time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location()))
+	v.Rows, _ = s.Store.UsageSince(ctx, s.Store.MonthStart(ctx))
 	for _, r := range v.Rows {
 		v.Calls += r.Calls
 		v.In += r.In
 		v.Out += r.Out
 		v.Cached += r.Cached
-		v.Credits += r.Credits
 		v.Max = max(v.Max, r.In+r.Out)
 	}
 	return v
 }
 
-// maxSites 是当前用户的套餐最多能添加几个网站（管理员不限）。
+// maxSites 是当前用户的套餐最多能添加几个网站（管理员与自部署模式不限）。
 func (s *Server) maxSites(r *http.Request) int {
 	if u := currentUser(r); u != nil {
 		return s.Store.PlanOf(r.Context(), u.ID).Sites
@@ -236,36 +234,6 @@ func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request) {
 	d.Current, _ = ctx.Value(sessionKey).(string)
 	d.NextSync = fmt.Sprintf("每天 %02d:00（各网站当地时间）", 4)
 	s.page(w, r, "settings", "设置", "settings", d)
-}
-
-type creditsData struct {
-	Credits    int64
-	MonthUsed  int64
-	Rows       []store.LedgerRow
-	More       bool
-	NextBefore int64  // 下一页（更早）的游标
-	Paged      bool   // 是否已经翻到第一页以后（用来显示“回到最新”）
-	BuyURL     string // 购买积分卡密的地址，空表示后台没填
-}
-
-const creditsPageSize = 50
-
-// creditsPage 是用户自己的积分明细：余额、本月消耗，以及分页展示的全部流水。
-func (s *Server) creditsPage(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	u := currentUser(r)
-	before, _ := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
-	rows, more, err := s.Store.LedgerPage(ctx, before, creditsPageSize)
-	if err != nil {
-		s.fail(w, r, err)
-		return
-	}
-	d := creditsData{Credits: u.Credits, MonthUsed: s.usageView(ctx).Credits, Rows: rows, More: more, Paged: before > 0,
-		BuyURL: s.Store.SettingOr(ctx, store.KeyCreditsBuy, "")}
-	if more && len(rows) > 0 {
-		d.NextBefore = rows[len(rows)-1].ID
-	}
-	s.page(w, r, "credits", "积分明细", "credits", d)
 }
 
 // kvPassword 匹配 “host=… password=…” 这种写法里的密码（值可以带单引号）。
@@ -386,7 +354,7 @@ func (s *Server) testGoogle(w http.ResponseWriter, r *http.Request) {
 	s.part(w, "test-results", res)
 }
 
-// ========== AI 与积分 ==========
+// ========== 套餐与 AI ==========
 
 // saveAI 保存用户选的模型和“自动生成 AI 内容”开关。
 func (s *Server) saveAI(w http.ResponseWriter, r *http.Request) {
@@ -404,7 +372,7 @@ func (s *Server) saveAI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if auto {
-		toast(w, "已保存。每天同步后会自动生成洞察，并按报告设置生成周报月报（会消耗积分）")
+		toast(w, "已保存。每天同步后会自动生成洞察，并按报告设置生成周报月报（计入每月 AI 次数）")
 	} else {
 		toast(w, "已保存")
 	}
@@ -429,6 +397,10 @@ func (s *Server) recentRedeemFails(ctx context.Context) []string {
 }
 
 func (s *Server) redeem(w http.ResponseWriter, r *http.Request) {
+	if s.Store.SelfHosted {
+		s.notFound(w, r)
+		return
+	}
 	u := currentUser(r)
 	recent := s.recentRedeemFails(r.Context())
 	if len(recent) >= redeemFailsPerHour {
@@ -447,15 +419,9 @@ func (s *Server) redeem(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	if res.Plan != "" {
-		msg := fmt.Sprintf("已开通%s，到期时间 %s", s.Store.Plans(r.Context()).Get(res.Plan).Name, inAppLoc(res.Expires).Format("2006-01-02 15:04"))
-		if res.Granted > 0 {
-			msg += fmt.Sprintf("，本月 %d 积分已到账", res.Granted)
-		}
-		toast(w, msg)
-	} else {
-		toast(w, fmt.Sprintf("兑换成功，%d 积分已到账", res.Credits))
-	}
+	msg := fmt.Sprintf("已开通%s，到期时间 %s（每月 %d 次 AI 分析）",
+		s.Store.Plans(r.Context()).Get(res.Plan).Name, inAppLoc(res.Expires).Format("2006-01-02 15:04"), res.MonthlyCalls)
+	toast(w, msg)
 	redirect(w, r, "/settings#ai")
 }
 
@@ -531,12 +497,23 @@ func (s *Server) siteSave(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	oldGA, oldGSC := site.GAProperty, site.GSCSite
-	site.Name = strings.TrimSpace(r.FormValue("name"))
-	site.Domain = strings.TrimSpace(r.FormValue("domain"))
-	site.GAProperty = strings.TrimSpace(r.FormValue("ga_property"))
-	site.GSCSite = strings.TrimSpace(r.FormValue("gsc_site"))
-	site.Description = truncate(strings.TrimSpace(r.FormValue("description")), 1000) // 每次 AI 调用都会带上它
+	_ = r.ParseForm()
+	original := site
+	if id == 0 || r.Form.Has("name") {
+		site.Name = strings.TrimSpace(r.FormValue("name"))
+	}
+	if id == 0 || r.Form.Has("domain") {
+		site.Domain = strings.TrimSpace(r.FormValue("domain"))
+	}
+	if id == 0 || r.Form.Has("ga_property") {
+		site.GAProperty = strings.TrimSpace(r.FormValue("ga_property"))
+	}
+	if id == 0 || r.Form.Has("gsc_site") {
+		site.GSCSite = strings.TrimSpace(r.FormValue("gsc_site"))
+	}
+	if id == 0 || r.Form.Has("description") {
+		site.Description = truncate(strings.TrimSpace(r.FormValue("description")), 1000) // 每次 AI 调用都会带上它
+	}
 	if lv := r.FormValue("signal_level"); signals.ValidLevel(lv) {
 		site.SignalLevel = lv
 	}
@@ -551,13 +528,15 @@ func (s *Server) siteSave(w http.ResponseWriter, r *http.Request) {
 	if site.Timezone == "" {
 		site.Timezone = s.Store.DefaultTZ(ctx)
 	}
-	site.ExcludePaths = nil
-	for _, p := range strings.FieldsFunc(r.FormValue("exclude"), func(r rune) bool { return r == ',' || r == '，' || r == '\n' }) {
-		if p = strings.TrimSpace(p); p != "" {
-			if !strings.HasPrefix(p, "/") {
-				p = "/" + p
+	if id == 0 || r.Form.Has("exclude") {
+		site.ExcludePaths = nil
+		for _, p := range strings.FieldsFunc(r.FormValue("exclude"), func(r rune) bool { return r == ',' || r == '，' || r == '\n' }) {
+			if p = strings.TrimSpace(p); p != "" {
+				if !strings.HasPrefix(p, "/") {
+					p = "/" + p
+				}
+				site.ExcludePaths = append(site.ExcludePaths, p)
 			}
-			site.ExcludePaths = append(site.ExcludePaths, p)
 		}
 	}
 	if site.Name == "" {
@@ -568,20 +547,45 @@ func (s *Server) siteSave(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	gaChanged, gscChanged := id > 0 && oldGA != site.GAProperty, id > 0 && oldGSC != site.GSCSite
-	if (gaChanged || gscChanged) && s.Sync.Running(id) {
-		// 正在跑的同步用的还是旧数据源，这时候换的话，旧数据会在清理之后又被写回来
-		toast(w, "这个网站正在同步，等同步结束后再更换数据源")
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if id == 0 {
-		if s.Store.SiteCount(ctx) >= s.maxSites(r) {
-			toast(w, fmt.Sprintf("你的套餐最多 %d 个网站，升级套餐可以添加更多", s.maxSites(r)))
+	gaChanged, gscChanged := id > 0 && original.GAProperty != site.GAProperty, id > 0 && original.GSCSite != site.GSCSite
+	// 兼容只改名称等部分字段的请求。换源必须带上编辑页打开时的绑定。
+	if id > 0 && (gaChanged || gscChanged || r.PostForm.Has("original_ga") || r.PostForm.Has("original_gsc")) {
+		if !r.PostForm.Has("original_ga") || !r.PostForm.Has("original_gsc") ||
+			r.PostForm.Get("original_ga") != original.GAProperty || r.PostForm.Get("original_gsc") != original.GSCSite {
+			toast(w, store.ErrStaleSite.Error())
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		nid, err := s.Store.CreateSite(ctx, site)
+	}
+	var unlock func()
+	if s.Sync != nil && id > 0 && (gaChanged || gscChanged) {
+		var ok bool
+		unlock, ok = s.Sync.TryLockSite(id)
+		if !ok {
+			// 正在跑的同步用的还是旧数据源，这时候换的话，旧数据会在清理之后又被写回来
+			toast(w, "这个网站正在同步，等同步结束后再更换数据源")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		defer func() {
+			if unlock != nil {
+				unlock()
+			}
+		}()
+	}
+	if id == 0 {
+		limit := s.maxSites(r)
+		nid, err := s.Store.CreateSiteWithinLimit(ctx, site, limit)
+		if errors.Is(err, store.ErrDuplicateSite) {
+			toast(w, "这个 GA 媒体资源已经添加过了")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if errors.Is(err, store.ErrSiteLimit) {
+			toast(w, fmt.Sprintf("你的套餐最多 %d 个网站，升级套餐可以添加更多", limit))
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		if err != nil {
 			s.fail(w, r, err)
 			return
@@ -589,19 +593,33 @@ func (s *Server) siteSave(w http.ResponseWriter, r *http.Request) {
 		s.Sched.SyncNow(nid)
 		toast(w, "已添加，正在后台回填历史数据")
 	} else {
-		if err := s.Store.UpdateSite(ctx, site); err != nil {
+		changed, err := s.Store.UpdateSiteIfCurrent(ctx, site, original)
+		if errors.Is(err, store.ErrStaleSite) {
+			toast(w, err.Error())
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if err != nil {
+			if errors.Is(err, store.ErrDuplicateSite) {
+				toast(w, "这个 GA 媒体资源已经被其他网站使用了")
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
 			s.fail(w, r, err)
 			return
 		}
-		if gaChanged || gscChanged {
-			// 换了数据源：旧数据源的数据不能留着和新的混在一起
-			if err := s.Store.ResetSiteData(ctx, site.ID, gaChanged, gscChanged); err != nil {
-				s.fail(w, r, err)
-				return
+		if unlock != nil {
+			unlock()
+			unlock = nil
+		}
+		if changed {
+			s.M.ClearSiteCache(ctx, site.ID)
+			if s.planFor(r).Paused(site) {
+				toast(w, "数据源已更换，旧数据已清除。网站暂停期间不会同步")
+			} else {
+				s.Sched.SyncNow(site.ID)
+				toast(w, "已保存。数据源换了，旧数据已清除，正在后台重新同步")
 			}
-			_ = s.M.ClearCache(ctx)
-			s.Sched.SyncNow(site.ID)
-			toast(w, "已保存。数据源换了，旧数据已清除，正在后台重新同步")
 		} else {
 			toast(w, "网站设置已保存")
 		}
@@ -610,10 +628,21 @@ func (s *Server) siteSave(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) siteDelete(w http.ResponseWriter, r *http.Request) {
-	if err := s.Store.DeleteSite(r.Context(), pathID(r)); err != nil {
+	id := pathID(r)
+	if s.Sync != nil {
+		unlock, ok := s.Sync.TryLockSite(id)
+		if !ok {
+			toast(w, "这个网站正在同步，等同步结束后再删除")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		defer unlock()
+	}
+	if err := s.Store.DeleteSite(r.Context(), id); err != nil {
 		s.fail(w, r, err)
 		return
 	}
+	s.M.ClearSiteCache(r.Context(), id)
 	toast(w, "已删除")
 	redirect(w, r, "/settings#sites")
 }
@@ -681,16 +710,11 @@ func (s *Server) importSites(w http.ResponseWriter, r *http.Request) {
 	for _, x := range sites {
 		have[x.GAProperty] = true
 	}
-	n, limit := 0, s.maxSites(r)-len(sites)
+	n, limit := 0, s.maxSites(r)
 	for _, pid := range r.Form["ga"] {
 		p, ok := byID[pid]
 		if !ok || have[pid] {
 			continue
-		}
-		if n >= limit {
-			toast(w, fmt.Sprintf("已导入 %d 个网站。你的套餐最多 %d 个网站，其余的没有导入（升级套餐可以添加更多）", n, s.maxSites(r)))
-			redirect(w, r, "/settings#sites")
-			return
 		}
 		have[pid] = true
 		tz := p.TimeZone
@@ -701,7 +725,15 @@ func (s *Server) importSites(w http.ResponseWriter, r *http.Request) {
 		if gsc == "-" {
 			gsc = ""
 		}
-		id, err := s.Store.CreateSite(ctx, store.Site{Name: p.DisplayName, Domain: p.Domain, GAProperty: pid, GSCSite: gsc, Timezone: tz})
+		id, err := s.Store.CreateSiteWithinLimit(ctx, store.Site{Name: p.DisplayName, Domain: p.Domain, GAProperty: pid, GSCSite: gsc, Timezone: tz}, limit)
+		if errors.Is(err, store.ErrDuplicateSite) {
+			continue
+		}
+		if errors.Is(err, store.ErrSiteLimit) {
+			toast(w, fmt.Sprintf("已导入 %d 个网站。你的套餐最多 %d 个网站，其余的没有导入（升级套餐可以添加更多）", n, limit))
+			redirect(w, r, "/settings#sites")
+			return
+		}
 		if err == nil {
 			n++
 			s.Sched.SyncNow(id)

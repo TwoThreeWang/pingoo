@@ -65,7 +65,8 @@
     var fv = fmtKind(o.kind), labels = o.labels || { cur: [], prev: [] };
     var hasAnn = o.ann && o.ann.length;
     var padT = hasAnn ? (o.axes ? 40 : 22) : 6, padB = o.axes ? 26 : 6, padL = o.axes ? 48 : 2, padR = 8;
-    var all = cur.concat(prev), lo, hi, ticks = null;
+    var all = cur.concat(prev).filter(function (v) { return v != null; }), lo, hi, ticks = null;
+    if (!all.length) { return; }
     var mn = Math.min.apply(null, all), mx = Math.max.apply(null, all);
     if (o.axes) {
       var base = o.zero ? 0 : mn - (mx - mn) * 0.25;
@@ -75,7 +76,16 @@
     }
     var x = function (i) { return padL + (n === 1 ? (W - padL - padR) / 2 : i * (W - padL - padR) / (n - 1)); };
     var y = function (v) { var t = (v - lo) / Math.max(hi - lo, 1e-9); return padT + (o.invert ? t : 1 - t) * (H - padT - padB); };
-    var path = function (a) { return a.map(function (v, i) { return (i ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(v).toFixed(1); }).join(''); };
+    var path = function (a) {
+      var d = '', up = true;
+      for (var i = 0; i < a.length; i++) {
+        var v = a[i];
+        if (v == null) { up = true; continue; }
+        d += (up ? 'M' : 'L') + x(i).toFixed(1) + ' ' + y(v).toFixed(1);
+        up = false;
+      }
+      return d;
+    };
     var svg = el('svg', { width: W, height: H, viewBox: '0 0 ' + W + ' ' + H, 'aria-hidden': 'true' });
     svg.style.display = 'block'; svg.style.overflow = 'visible';
     if (ticks) {
@@ -93,13 +103,32 @@
     } else {
       svg.appendChild(el('line', { x1: 0, x2: W, y1: H - padB + 0.5, y2: H - padB + 0.5, stroke: 'var(--line)', 'stroke-width': 1 }));
     }
-    if (!o.invert) svg.appendChild(el('path', { d: path(cur) + 'L' + x(n - 1) + ' ' + y(lo) + 'L' + x(0) + ' ' + y(lo) + 'Z', fill: 'var(--accent-wash)' }));
-    if (hasPrev) svg.appendChild(el('path', { d: path(prev), fill: 'none', stroke: 'var(--prev)', 'stroke-width': 1.5, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
-    svg.appendChild(el('path', { d: path(cur), fill: 'none', stroke: 'var(--accent)', 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
-    if (o.anomaly && n > 1) svg.appendChild(el('path', { d: 'M' + x(n - 2) + ' ' + y(cur[n - 2]) + 'L' + x(n - 1) + ' ' + y(cur[n - 1]), stroke: 'var(--bad)', 'stroke-width': 2, 'stroke-linecap': 'round', fill: 'none' }));
+    if (!o.invert) {
+      var s = -1;
+      for (var i = 0; i <= n; i++) {
+        if (i < n && cur[i] != null) { if (s < 0) s = i; }
+        else if (s >= 0) {
+          var run = cur.slice(s, i).map(function (v, k) { return (k ? 'L' : 'M') + x(s + k).toFixed(1) + ' ' + y(v).toFixed(1); }).join('');
+          svg.appendChild(el('path', { d: run + 'L' + x(i - 1).toFixed(1) + ' ' + y(lo).toFixed(1) + 'L' + x(s).toFixed(1) + ' ' + y(lo).toFixed(1) + 'Z', fill: 'var(--accent-wash)' }));
+          s = -1;
+        }
+      }
+    }
+    if (hasPrev) {
+      var prevPath = path(prev);
+      if (prevPath) svg.appendChild(el('path', { d: prevPath, fill: 'none', stroke: 'var(--prev)', 'stroke-width': 1.5, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
+    }
+    var curPath = path(cur);
+    if (curPath) svg.appendChild(el('path', { d: curPath, fill: 'none', stroke: 'var(--accent)', 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
+    for (var i = 0; i < n; i++) {
+      if (cur[i] != null && (i === 0 || cur[i - 1] == null) && (i === n - 1 || cur[i + 1] == null)) {
+        svg.appendChild(el('circle', { cx: x(i), cy: y(cur[i]), r: 2.5, fill: 'var(--accent)' }));
+      }
+    }
+    if (o.anomaly && n > 1 && cur[n - 2] != null && cur[n - 1] != null) svg.appendChild(el('path', { d: 'M' + x(n - 2) + ' ' + y(cur[n - 2]) + 'L' + x(n - 1) + ' ' + y(cur[n - 1]), stroke: 'var(--bad)', 'stroke-width': 2, 'stroke-linecap': 'round', fill: 'none' }));
     if (hasAnn) {
       var rows = [[], []];
-      o.ann.filter(function (a) { return a.i >= 0 && a.i < n; }).sort(function (a, b) { return a.i - b.i; }).forEach(function (a) {
+      o.ann.filter(function (a) { return a.i >= 0 && a.i < n && cur[a.i] != null; }).sort(function (a, b) { return a.i - b.i; }).forEach(function (a) {
         var ax = x(a.i), w = textW(a.text), right = ax > W * 0.72, x0 = right ? ax - w : ax, x1 = right ? ax : ax + w;
         var r = rows[0].some(function (b) { return !(x1 + 8 < b[0] || x0 - 8 > b[1]); }) ? 1 : 0;
         if (r === 1 && rows[1].some(function (b) { return !(x1 + 8 < b[0] || x0 - 8 > b[1]); })) return;
@@ -109,13 +138,15 @@
         var t = el('text', { x: ax, y: ty, 'text-anchor': right ? 'end' : 'start', 'font-size': 11.5, fill: 'var(--ink-2)' }); t.textContent = a.text; svg.appendChild(t);
       });
     }
-    svg.appendChild(el('circle', { cx: x(n - 1), cy: y(cur[n - 1]), r: 4, fill: o.anomaly ? 'var(--bad)' : 'var(--accent)', stroke: 'var(--bg)', 'stroke-width': 2 }));
+    var lastIdx = n - 1;
+    while (lastIdx >= 0 && cur[lastIdx] == null) lastIdx--;
+    if (lastIdx >= 0) svg.appendChild(el('circle', { cx: x(lastIdx), cy: y(cur[lastIdx]), r: 4, fill: (o.anomaly && lastIdx === n - 1) ? 'var(--bad)' : 'var(--accent)', stroke: 'var(--bg)', 'stroke-width': 2 }));
     var cross = el('line', { y1: padT - 4, y2: H - padB, stroke: 'var(--ink-3)', 'stroke-width': 1, opacity: 0 });
     var dP = el('circle', { r: 4, fill: 'var(--prev)', stroke: 'var(--bg)', 'stroke-width': 2, opacity: 0 });
     var dC = el('circle', { r: 4, fill: 'var(--accent)', stroke: 'var(--bg)', 'stroke-width': 2, opacity: 0 });
     svg.append(cross, dP, dC);
     host.appendChild(svg);
-    (o.markers || []).filter(function (m) { return m.i >= 0 && m.i < n; }).forEach(function (m) {
+    (o.markers || []).filter(function (m) { return m.i >= 0 && m.i < n && cur[m.i] != null; }).forEach(function (m) {
       var b = document.createElement('button'); b.className = 'marker'; b.type = 'button'; b.textContent = '!';
       b.style.left = x(m.i) + 'px'; b.style.top = y(cur[m.i]) + 'px'; b.title = m.text; b.setAttribute('aria-label', m.text + '，点击让 AI 诊断');
       b.dataset.diagnose = m.url || '';
@@ -124,13 +155,20 @@
     function show(i, cx, cy) {
       i = Math.max(0, Math.min(n - 1, i)); host._i = i;
       cross.setAttribute('x1', x(i)); cross.setAttribute('x2', x(i)); cross.setAttribute('opacity', 0.6);
-      dC.setAttribute('cx', x(i)); dC.setAttribute('cy', y(cur[i])); dC.setAttribute('opacity', 1);
-      if (hasPrev) { dP.setAttribute('cx', x(i)); dP.setAttribute('cy', y(prev[i])); dP.setAttribute('opacity', 1); }
+      if (cur[i] != null) { dC.setAttribute('cx', x(i)); dC.setAttribute('cy', y(cur[i])); dC.setAttribute('opacity', 1); }
+      else { dC.setAttribute('opacity', 0); }
+      if (hasPrev && prev[i] != null) { dP.setAttribute('cx', x(i)); dP.setAttribute('cy', y(prev[i])); dP.setAttribute('opacity', 1); }
+      else { dP.setAttribute('opacity', 0); }
       var r = host.getBoundingClientRect();
-      tooltipAt(cx != null ? cx : r.left + x(i), cy != null ? cy : r.top + y(cur[i]), function (box) {
+      var anchorY = cur[i] != null ? y(cur[i]) : (padT + H - padB) / 2;
+      tooltipAt(cx != null ? cx : r.left + x(i), cy != null ? cy : r.top + anchorY, function (box) {
         var h = document.createElement('div'); h.className = 'h'; h.textContent = (o.title ? o.title : '') + (labels.cur[i] ? (o.title ? ' · ' : '') + labels.cur[i] : ''); box.appendChild(h);
-        row(box, fv(cur[i]), '本期 · ' + (o.name || '访客'), 'var(--accent)');
-        if (hasPrev) row(box, fv(prev[i]), (o.prevName || '上期') + ' · ' + (labels.prev[i] || ''), 'var(--prev)');
+        if (cur[i] != null) row(box, fv(cur[i]), '本期 · ' + (o.name || '访客'), 'var(--accent)');
+        else row(box, '缺数据', '本期 · ' + (o.name || '访客'), 'var(--ink-3)');
+        if (hasPrev) {
+          if (prev[i] != null) row(box, fv(prev[i]), (o.prevName || '上期') + ' · ' + (labels.prev[i] || ''), 'var(--prev)');
+          else row(box, '缺数据', (o.prevName || '上期') + ' · ' + (labels.prev[i] || ''), 'var(--ink-3)');
+        }
       });
     }
     function hide() { cross.setAttribute('opacity', 0); dC.setAttribute('opacity', 0); dP.setAttribute('opacity', 0); hideTip(); }

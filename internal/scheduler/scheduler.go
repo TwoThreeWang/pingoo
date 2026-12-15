@@ -3,10 +3,12 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,9 +57,9 @@ func (j reportJob) key() string {
 	return fmt.Sprintf("%d:%d:%s:%s", j.uid, id, j.kind, period.D(j.start))
 }
 
-// quiet 是自动任务里不用记日志的“失败”：没有模型、积分不够、全站到上限，都是预期内的，下次再试。
+// quiet 是自动任务里不用记日志的“失败”：没有模型、本月次数用完、全站到上限、或用户关闭自动 AI，都是预期内的。
 func quiet(err error) bool {
-	return err == nil || err == agent.ErrNoAI || err == agent.ErrBudget || err == agent.ErrNoCredits
+	return err == nil || errors.Is(err, agent.ErrNoAI) || errors.Is(err, agent.ErrBudget) || errors.Is(err, agent.ErrQuota) || errors.Is(err, store.ErrAutoAIDisabled)
 }
 
 // 自动报告失败后的重试：隔 reportRetryWait 再试，一共最多试 maxReportTries 次。
@@ -106,9 +108,6 @@ func (s *Scheduler) Run(ctx context.Context) {
 			s.refreshGoogleUpdates(ctx)
 			if n := s.Store.Cleanup(ctx) + s.Store.Prune(ctx); n > 0 {
 				s.Log.Info("已清理过期的会话、缓存和历史记录", "rows", n)
-			}
-			if n := s.Store.GrantMonthly(ctx); n > 0 {
-				s.Log.Info("已发放套餐每月积分", "users", n)
 			}
 		})
 	}
@@ -175,9 +174,7 @@ func (s *Scheduler) syncWorker(ctx context.Context) {
 			return
 		case id := <-s.syncQ:
 			s.guard("sync", func() {
-				if site, err := s.Store.SiteAny(ctx, id); err == nil {
-					s.process(ctx, site)
-				}
+				s.process(ctx, id)
 			})
 			s.finishSync(id)
 		}
@@ -202,6 +199,9 @@ func (s *Scheduler) syncOne(ctx context.Context, siteID int64) {
 	}
 	for _, site := range sites {
 		if siteID != 0 && site.ID != siteID {
+			continue
+		}
+		if site.Demo || primarySource(site) == "" || s.Store.PlanOf(ctx, site.UserID).Paused(site) {
 			continue
 		}
 		s.enqueueSync(site.ID)
@@ -277,21 +277,39 @@ func syncDue(st store.SyncState, now time.Time, loc *time.Location, everyHours i
 
 // process 同步一个网站，然后检测信号，再把洞察放进队列。
 // 洞察要等 AI，慢的模型要好几分钟，所以放到单独的队列里，不耽误下一个网站同步。
-func (s *Scheduler) process(ctx context.Context, site store.Site) {
+func (s *Scheduler) process(ctx context.Context, id int64) {
+	site, err := s.Store.SiteAny(ctx, id)
+	if err != nil {
+		return
+	}
 	ctx = store.WithUser(ctx, site.UserID) // 用网站主人的 Google 服务账号同步，写入他名下的记录
 	if !site.Demo {
-		source := primarySource(site)
-		if source == "" {
-			source = "ga"
+		if s.Store.PlanOf(ctx, site.UserID).Paused(site) {
+			return
 		}
-		before, _ := s.Store.SyncState(ctx, site.ID, source)
+		source := primarySource(site)
+		var before store.SyncState
+		if source != "" {
+			before, _ = s.Store.SyncState(ctx, site.ID, source)
+		}
 		if err := s.Sync.SyncSite(ctx, site); err != nil {
-			s.Log.Warn("同步失败", "site", site.Name, "err", err)
-			if err == syncer.ErrNoGoogle {
+			if !errors.Is(err, syncer.ErrStaleSync) {
+				s.Log.Warn("同步失败", "site", site.Name, "err", err)
+			}
+			if errors.Is(err, syncer.ErrNoGoogle) {
 				return
 			}
 		}
-		if before.LastSynced == nil {
+		// 同步期间配置可能已变更或被清空，重新读取最新站点后再计算提醒和洞察
+		site, err = s.Store.SiteAny(ctx, id)
+		if err != nil {
+			return
+		}
+		source = primarySource(site)
+		if source == "" {
+			return
+		}
+		if after, _ := s.Store.SyncState(ctx, site.ID, source); before.LastSynced == nil && after.LastSynced != nil {
 			// 第一次回填完：“全部网站”的简报是在缺这个网站数据时写的，删掉让它重新生成
 			s.Store.DropOverviewInsights(ctx)
 		}
@@ -338,7 +356,10 @@ func (s *Scheduler) insightWorker(ctx context.Context) {
 				}
 				ctx := store.WithUser(ctx, site.UserID)
 				r := period.Resolve(agent.DefaultInsightRange(&site), time.Now(), site.Location())
-				if _, err := s.Agent.GenerateInsight(ctx, &site, r); !quiet(err) {
+				if s.Detector != nil && s.Detector.M != nil {
+					r = s.Detector.M.SyncedRange(ctx, site, agent.DefaultInsightRange(&site))
+				}
+				if _, err := s.Agent.GenerateInsight(agent.WithAuto(ctx), &site, r); !quiet(err) {
 					s.Log.Warn("生成洞察失败", "site", site.Name, "err", err)
 				}
 			})
@@ -348,14 +369,19 @@ func (s *Scheduler) insightWorker(ctx context.Context) {
 
 // insightDue 判断同步完之后要不要给这个网站自动写洞察。
 func (s *Scheduler) insightDue(ctx context.Context, site store.Site) bool {
-	if site.Demo || s.Store.PlanOf(ctx, site.UserID).Paused(site) {
+	p := s.Store.PlanOf(ctx, site.UserID)
+	if site.Demo || p.Paused(site) {
 		return false
 	}
-	// 自动洞察会花积分：只给打开了“自动生成 AI 内容”的用户生成
-	if u, err := s.Store.User(ctx, site.UserID); err != nil || !u.AutoAI || u.Disabled || u.Credits <= 0 {
+	// 自动洞察会消耗每月次数：只给打开了“自动生成 AI 内容”的用户生成
+	u, err := s.Store.User(ctx, site.UserID)
+	if err != nil || !u.AutoAI || u.Disabled {
 		return false
 	}
-	// 最近几天没打开过 Pingoo 的用户不提前生成：没人看的洞察每天每个网站都在白花积分。
+	if !s.Store.SelfHosted && !u.IsAdmin && s.Store.UserAIUsed(ctx, u.ID, s.Store.MonthStart(ctx)) >= p.MonthlyCalls {
+		return false
+	}
+	// 最近几天没打开过 Pingoo 的用户不提前生成：没人看的洞察每天每个网站都在白白消耗次数。
 	// 他回来打开页面时，过期的洞察会当场重新生成（见 web 的 loadInsight），内容一样，只是第一次要等半分钟。
 	if seen := s.Store.LastSeen(ctx, site.UserID); time.Since(seen) > insightIdleDays*24*time.Hour {
 		return false
@@ -397,18 +423,40 @@ func (s *Scheduler) reportWorker(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case j := <-s.reportQ:
-			s.guard("report", func() {
-				defer s.reportsQ.Delete(j.key())
-				ctx := store.WithUser(ctx, j.uid)
-				have, failed, lastFail, err := s.Store.ReportAttempts(ctx, j.siteID, j.kind, j.start)
-				if err != nil || !reportDue(have, failed, lastFail, time.Now()) {
-					return
-				}
-				if _, err := s.Agent.GenerateReport(ctx, j.siteID, j.kind, j.start, j.end, j.detail); !quiet(err) {
-					s.Log.Warn("生成报告失败", "kind", j.kind, "err", err)
-				}
-			})
+			s.guard("report", func() { s.runReportJob(ctx, j) })
 		}
+	}
+}
+
+func (s *Scheduler) runReportJob(ctx context.Context, j reportJob) {
+	defer s.reportsQ.Delete(j.key())
+	ctx = store.WithUser(ctx, j.uid)
+	u, err := s.Store.User(ctx, j.uid)
+	if err != nil || !u.AutoAI || u.Disabled {
+		return
+	}
+	p := s.Store.PlanOf(ctx, j.uid)
+	sites, err := s.Store.Sites(ctx)
+	if err != nil {
+		return
+	}
+	rs := s.Store.ReportSettings(ctx)
+	if (j.kind == "weekly" && !rs.Weekly) || (j.kind == "monthly" && !rs.Monthly) || (j.siteID != nil && !rs.PerSite) {
+		return
+	}
+	eligible := reportSites(sites, p, j.end)
+	if j.siteID != nil {
+		eligible = slices.DeleteFunc(eligible, func(site store.Site) bool { return site.ID != *j.siteID })
+	}
+	if len(eligible) == 0 {
+		return
+	}
+	have, failed, lastFail, err := s.Store.ReportAttempts(ctx, j.siteID, j.kind, j.start)
+	if err != nil || !reportDue(have, failed, lastFail, time.Now()) {
+		return
+	}
+	if _, err := s.Agent.GenerateReport(agent.WithAutoReport(ctx, eligible), j.siteID, j.kind, j.start, j.end, rs.Detail); !quiet(err) {
+		s.Log.Warn("生成报告失败", "kind", j.kind, "err", err)
 	}
 }
 
@@ -472,7 +520,7 @@ func (s *Scheduler) reports(ctx context.Context) {
 	if _, _, over := s.Agent.Budget(ctx); over {
 		return // 今天全站的 AI 用量到上限了：明天再生成，不记成失败
 	}
-	// 自动报告会花积分：只给打开了“自动生成 AI 内容”、还有积分的用户生成
+	// 自动报告会消耗每月 AI 次数：只给打开了“自动生成 AI 内容”的用户生成
 	users, err := s.Store.AutoAIUsers(ctx)
 	if err != nil {
 		return
@@ -497,8 +545,9 @@ func (s *Scheduler) userReports(ctx context.Context, uid int64, states map[int64
 	if err != nil {
 		return
 	}
+	p := s.Store.PlanOf(ctx, uid)
 	gen := func(kind string, start, end time.Time) {
-		sites := reportSites(all, end)
+		sites := reportSites(all, p, end)
 		if len(sites) == 0 {
 			return
 		}
@@ -524,13 +573,13 @@ func (s *Scheduler) userReports(ctx context.Context, uid int64, states map[int64
 }
 
 // reportSites 返回某一期自动报告要覆盖的网站：
-//   - 不含演示网站：给模拟数据写周报是白花 token，全站报告里也不该把它们和真实数据加在一起；
+//   - 不含演示网站和超出套餐上限已暂停的网站；
 //   - 不含这一期结束之后才添加的网站：刚装好 Pingoo 时不会立刻补一份“上周”的报告，第一份从下一期开始
 //     （想马上看可以手动生成）。
-func reportSites(all []store.Site, end time.Time) []store.Site {
+func reportSites(all []store.Site, p store.Plan, end time.Time) []store.Site {
 	var out []store.Site
 	for _, site := range all {
-		if site.Demo || period.D(site.CreatedAt.In(end.Location())) > period.D(end) {
+		if site.Demo || p.Paused(site) || period.D(site.CreatedAt.In(end.Location())) > period.D(end) {
 			continue
 		}
 		out = append(out, site)

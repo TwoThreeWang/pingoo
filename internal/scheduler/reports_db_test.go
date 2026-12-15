@@ -51,16 +51,13 @@ func TestAutoReports(t *testing.T) {
 	defer ai.Close()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	st := store.New(pool, secret.New("0123456789abcdef0123456789abcdef"))
-	// 用户打开了自动生成、有积分；平台有一个指向假 AI 的默认模型
+	// 用户打开了自动生成；平台有一个指向假 AI 的默认模型
 	uid := testdb.User(t, pool, "owner@pingoo.test")
 	if _, err := pool.Exec(ctx, `UPDATE users SET auto_ai=true WHERE id=$1`, uid); err != nil {
 		t.Fatal(err)
 	}
 	ctx = store.WithUser(ctx, uid)
 	if _, err := st.SaveModel(ctx, store.AIModel{Name: "fake", Model: "fake", BaseURL: ai.URL, APIKey: "k", PriceIn: 1, PriceOut: 1, Multiplier: 1, Enabled: true, IsDefault: true}); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.AddCredits(ctx, uid, 100000, "admin", "测试"); err != nil {
 		t.Fatal(err)
 	}
 	sy := syncer.New(st, log)
@@ -150,5 +147,79 @@ func TestAutoReports(t *testing.T) {
 	rid, _ = ag.GenerateReport(ctx, nil, "weekly", ws, we, "standard")
 	if rp, _ := st.Report(ctx, rid); rp.Status != "done" {
 		t.Errorf("没有网站时手动生成应该可用: %s %s", rp.Status, rp.Error)
+	}
+
+	// P1/P2：关闭 auto_ai 后队列中的任务不能再执行；超出套餐上限被暂停的网站也不能排入自动报告
+	_, _ = pool.Exec(ctx, `DELETE FROM reports`)
+	s1, _ := st.CreateSite(ctx, store.Site{Name: "S1", GAProperty: "properties/11", Timezone: "UTC"})
+	s2, _ := st.CreateSite(ctx, store.Site{Name: "S2", GAProperty: "properties/12", Timezone: "UTC"})
+	s3, _ := st.CreateSite(ctx, store.Site{Name: "S3", GAProperty: "properties/13", Timezone: "UTC"})
+	s4, _ := st.CreateSite(ctx, store.Site{Name: "S4_Paused", GAProperty: "properties/14", Timezone: "UTC"})
+	_, _ = pool.Exec(ctx, `UPDATE sites SET created_at = now() - interval '75 days' WHERE id IN ($1,$2,$3,$4)`, s1, s2, s3, s4)
+	_ = s4
+	sitesAll, _ := st.Sites(ctx)
+	active := reportSites(sitesAll, st.PlanOf(ctx, uid), we)
+	if len(active) != 3 {
+		t.Fatalf("free plan limit 3 must skip 4th paused site in reportSites, got %d", len(active))
+	}
+	// 关闭 auto_ai 后即使队列里还留着旧 job，runReportJob 也不能调用 AI 或消耗配额
+	if _, err := pool.Exec(ctx, `UPDATE users SET auto_ai=false WHERE id=$1`, uid); err != nil {
+		t.Fatal(err)
+	}
+	usedBefore := st.UserAIUsed(ctx, uid, st.MonthStart(ctx))
+	s.runReportJob(ctx, reportJob{uid: uid, kind: "weekly", start: ws, end: we, detail: "standard"})
+	if st.UserAIUsed(ctx, uid, st.MonthStart(ctx)) != usedBefore {
+		t.Fatal("queued reportJob must not execute after user turns off auto_ai")
+	}
+	if have, _, _, _ := st.ReportAttempts(ctx, nil, "weekly", ws); have != 0 {
+		t.Fatalf("cancelled auto job must not create report row, got have=%d", have)
+	}
+	// Paused single-site job skipped even when auto_ai is enabled
+	_, _ = pool.Exec(ctx, `UPDATE users SET auto_ai=true WHERE id=$1`, uid)
+	pausedID := sitesAll[len(sitesAll)-1].ID
+	s.runReportJob(ctx, reportJob{uid: uid, siteID: &pausedID, kind: "weekly", start: ws, end: we, detail: "standard"})
+	if have, _, _, _ := st.ReportAttempts(ctx, &pausedID, "weekly", ws); have != 0 {
+		t.Fatalf("paused site job must be skipped by worker, got have=%d", have)
+	}
+	s.syncQ = make(chan int64, 1)
+	s.syncOne(ctx, pausedID)
+	if len(s.syncQ) != 0 {
+		t.Fatal("暂停网站不能进入同步队列")
+	}
+	for _, key := range []string{store.KeyReportWeekly, store.KeyReportMonthly, store.KeyReportPerSite} {
+		if err := st.SetSetting(ctx, key, "false"); err != nil {
+			t.Fatal(err)
+		}
+		j := reportJob{uid: uid, kind: "weekly", start: ws, end: we}
+		if key == store.KeyReportMonthly {
+			j.kind = "monthly"
+			j.start, j.end = agent.MonthlyPeriod(now)
+		}
+		if key == store.KeyReportPerSite {
+			j.siteID = &s1
+		}
+		s.runReportJob(ctx, j)
+		if have, failed, _, err := st.ReportAttempts(ctx, j.siteID, j.kind, j.start); err != nil || have+failed != 0 {
+			t.Fatalf("关闭 %s 后仍生成了报告，have=%d failed=%d err=%v", key, have, failed, err)
+		}
+		if err := st.SetSetting(ctx, key, "true"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 让第 3 个站在周期结束后创建。第 4 个站仍在套餐上限外。
+	if _, err := pool.Exec(ctx, "UPDATE sites SET created_at=now() WHERE id=$1", s3); err != nil {
+		t.Fatal(err)
+	}
+	s.runReportJob(ctx, reportJob{uid: uid, kind: "weekly", start: ws, end: we})
+	var raw []byte
+	if err := pool.QueryRow(ctx, "SELECT snapshot FROM reports WHERE site_id IS NULL AND kind='weekly' AND status='done'").Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var auto agent.ReportSnapshot
+	if err := json.Unmarshal(raw, &auto); err != nil {
+		t.Fatal(err)
+	}
+	if len(auto.Rows) != 2 || auto.Rows[0].SiteID != s1 || auto.Rows[1].SiteID != s2 {
+		t.Fatalf("自动报告包含了无资格的站点: %+v", auto.Rows)
 	}
 }

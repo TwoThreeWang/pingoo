@@ -1,0 +1,42 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DB_USER:-pingoo}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-pingoo}
+      POSTGRES_DB: ${DB_NAME:-pingoo}
+    volumes:
+      - pingoo_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-pingoo} -d $${POSTGRES_DB:-pingoo}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  pingoo:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${SERVER_PORT:-5004}:5004"
+    environment:
+      SELF_HOSTED: "true"
+      SERVER_PORT: "5004"
+      DB_HOST: db
+      DB_PORT: "5432"
+      DB_USER: ${DB_USER:-pingoo}
+      DB_PASSWORD: ${DB_PASSWORD:-pingoo}
+      DB_NAME: ${DB_NAME:-pingoo}
+      DB_SSLMODE: disable
+      ADMIN_EMAIL: ${ADMIN_EMAIL}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      APP_SECRET: ${APP_SECRET}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+      REAL_IP_HEADER: ${REAL_IP_HEADER:-}
+      MAIL_DRYRUN: ${MAIL_DRYRUN:-false}
+
+volumes:
+  pingoo_pgdata:

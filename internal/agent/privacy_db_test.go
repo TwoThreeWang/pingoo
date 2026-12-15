@@ -122,6 +122,7 @@ func TestPrivateModelRequests(t *testing.T) {
 	must(st.AddNote(ctx, store.Note{SiteID: &id, Source: "chat", SourceID: 1, Title: secretText + "note", Content: secretText + "body"}))
 	var mode atomic.Value
 	mode.Store("insight")
+	exec("INSERT INTO ga_daily_pages(site_id,date,path,title,page_views) SELECT $1,d,'/other','Other',2 FROM generate_series($2::date,$3::date,'1 day') d", id, r.PrevStart, r.End)
 	var calls atomic.Int32
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, h *http.Request) {
 		body, err := io.ReadAll(h.Body)
@@ -224,7 +225,6 @@ func TestPrivateModelRequests(t *testing.T) {
 	defer provider.Close()
 	_, err = st.SaveModel(ctx, store.AIModel{Name: "fixture", Model: "fixture", BaseURL: provider.URL, Enabled: true, IsDefault: true, PriceIn: 1, PriceOut: 2, Multiplier: 1})
 	must(err)
-	must(st.AddCredits(ctx, uid, 10000, "admin", "tests"))
 	_, err = a.GenerateInsight(ctx, &s, r)
 	must(err)
 	ins, err := st.LatestInsight(ctx, &id, r.Key)
@@ -251,7 +251,7 @@ func TestPrivateModelRequests(t *testing.T) {
 		t.Fatalf("local fallback: %+v", summary)
 	}
 	var refunded int
-	must(pool.QueryRow(ctx, `SELECT count(*) FROM ledger WHERE kind='insight' AND credits=0 AND prompt_tokens=120 AND NOT pending`).Scan(&refunded))
+	must(pool.QueryRow(ctx, `SELECT count(*) FROM ledger WHERE kind='insight' AND failed AND prompt_tokens=120 AND NOT pending`).Scan(&refunded))
 	if refunded != 1 {
 		t.Fatal("insight fallback did not refund reservation")
 	}
@@ -277,7 +277,7 @@ func TestPrivateModelRequests(t *testing.T) {
 	if !errors.Is(err, ErrInsightFallback) || calls.Load() != 2 || st.InsightFailStreak(ctx, &id, r.Key) != 2 {
 		t.Fatalf("invalid introduction: %v, attempts=%d", err, calls.Load())
 	}
-	must(pool.QueryRow(ctx, `SELECT count(*) FROM ledger WHERE kind='insight' AND credits=0 AND prompt_tokens=240 AND NOT pending`).Scan(&refunded))
+	must(pool.QueryRow(ctx, `SELECT count(*) FROM ledger WHERE kind='insight' AND failed AND prompt_tokens=240 AND NOT pending`).Scan(&refunded))
 	if refunded != 1 {
 		t.Fatal("failed introduction repair should be free")
 	}
@@ -318,7 +318,7 @@ func TestPrivateModelRequests(t *testing.T) {
 		t.Fatalf("diagnosis fallback: %+v", d)
 	}
 	var refunds int
-	must(pool.QueryRow(ctx, `SELECT count(*) FROM ledger WHERE kind IN ('diagnose','report') AND credits=0 AND prompt_tokens=120 AND NOT pending`).Scan(&refunds))
+	must(pool.QueryRow(ctx, `SELECT count(*) FROM ledger WHERE kind IN ('diagnose','report') AND failed AND prompt_tokens=120 AND NOT pending`).Scan(&refunds))
 	if refunds != 2 {
 		t.Fatal("filtered calls should record usage and refund both holds")
 	}
@@ -395,5 +395,144 @@ func TestDemoInsightSiteTimezones(t *testing.T) {
 	}
 	if !east.PeriodStart.Equal(west.PeriodStart.AddDate(0, 0, 1)) || !east.PeriodEnd.Equal(west.PeriodEnd.AddDate(0, 0, 1)) {
 		t.Fatalf("expected site-local example windows, got %v and %v", west.PeriodEnd, east.PeriodEnd)
+	}
+}
+
+func TestDetailCoverageGuardsEvidenceAndHighlights(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := store.WithUser(context.Background(), testdb.User(t, pool, "detail-cov@example.test"))
+	st := store.New(pool, secret.New("0123456789abcdef0123456789abcdef"))
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	m := metrics.New(st, syncer.New(st, log), log)
+	a := &Agent{Store: st, M: m, Log: log}
+	id, err := st.CreateSite(ctx, store.Site{Name: "明细裁剪站", Timezone: "UTC"})
+	must := func(err error) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(err)
+	end := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -1)
+	r := period.Custom(end.AddDate(0, 0, -27), end)
+	// ga_daily 有完整 56 天（本期 28 + 对比期 28），但 ga_daily_pages / ga_daily_landing 只有 32 天（本期 28 + 对比期 4）。
+	for i := 0; i < 56; i++ {
+		d := end.AddDate(0, 0, -i)
+		_, err = pool.Exec(ctx, `INSERT INTO ga_daily(site_id,date,active_users,new_users,returning_users,sessions,engaged_sessions,page_views,engagement_seconds)
+			VALUES($1,$2,20,10,10,20,15,12,100)`, id, d)
+		must(err)
+	}
+	for i := 0; i < 32; i++ {
+		d := end.AddDate(0, 0, -i)
+		_, err = pool.Exec(ctx, `INSERT INTO ga_daily_pages(site_id,date,path,title,page_views,users,engagement_seconds)
+			VALUES($1,$2,'/stable','文章',12,10,100)`, id, d)
+		must(err)
+		_, err = pool.Exec(ctx, `INSERT INTO ga_daily_landing(site_id,date,path,channel,source,sessions,engaged_sessions,page_views)
+			VALUES($1,$2,'/stable','Organic Search','google',8,6,80)`, id, d)
+		must(err)
+	}
+	env, err := a.scope(ctx, &id)
+	must(err)
+	site := env.sites[0]
+
+	facts := env.pageFacts(ctx, site, r, "/stable")
+	if strings.Contains(facts, "+600") || !strings.Contains(facts, "对比期覆盖 4/28 天") {
+		t.Fatalf("pageFacts should detect truncated detail baseline instead of fake growth: %s", facts)
+	}
+
+	bdOut, _, err := env.breakdown(ctx, []byte(fmt.Sprintf(`{"site_id":1,"dimension":"pages","start_date":%q,"end_date":%q}`, period.D(r.Start), period.D(r.End))))
+	must(err)
+	if strings.Contains(bdOut, "prev_page_views") || !strings.Contains(bdOut, "对比期明细 4/28 天") {
+		t.Fatalf("breakdown should hide prev_page_views on incomplete detail baseline: %s", bdOut)
+	}
+
+	var d briefing
+	cur, prev := m.Totals(ctx, site, r)
+	env.highlights(ctx, &d, siteStats{n: 1, r: r, cur: cur, prev: prev, c: 28, p: 28})
+	for _, ln := range d.lines {
+		if strings.Contains(ln.prompt, "336") || strings.Contains(ln.prompt, "+600") {
+			t.Fatalf("highlights should not compute fake page growth on incomplete detail baseline: %+v", ln)
+		}
+	}
+}
+
+func TestSearchEvidenceWindowAndNearTopCard(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := store.WithUser(context.Background(), testdb.User(t, pool, "gsc-evidence@example.test"))
+	st := store.New(pool, secret.New("0123456789abcdef0123456789abcdef"))
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	a := &Agent{Store: st, M: metrics.New(st, syncer.New(st, log), log), Log: log}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	id, err := st.CreateSite(ctx, store.Site{Name: "搜索测试", GSCSite: "sc-domain:example.test", Timezone: "UTC"})
+	must(err)
+	env, err := a.scope(ctx, &id)
+	must(err)
+	site := env.sites[0]
+	r := period.Resolve("d7", time.Now(), time.UTC)
+	last := r.End.AddDate(0, 0, -1)
+	const query = "private-keyword"
+	_, err = pool.Exec(ctx, `INSERT INTO gsc_daily(site_id,date,clicks,impressions,pos_x_impr)
+		SELECT $1,d,10,100,900 FROM generate_series($2::date,$3::date,'1 day') d`, id, r.PrevStart, last)
+	must(err)
+	_, err = pool.Exec(ctx, `INSERT INTO gsc_daily_pages(site_id,date,page,path,clicks,impressions,pos_x_impr)
+		SELECT site_id,date,'/p','/p',clicks,impressions,pos_x_impr FROM gsc_daily WHERE site_id=$1`, id)
+	must(err)
+	_, err = pool.Exec(ctx, `INSERT INTO gsc_daily_queries(site_id,date,query,page,path,clicks,impressions,pos_x_impr)
+		SELECT site_id,date,$2,page,path,clicks,impressions,pos_x_impr FROM gsc_daily_pages WHERE site_id=$1`, id, query)
+	must(err)
+	must(st.UpsertSignal(ctx, store.Signal{SiteID: id, Kind: "near_top", Severity: "chance", Title: "差一点上首页", EventDate: last, Evidence: map[string]any{"query": query, "path": "/p"}}, "near"))
+	fixed := period.Resolve(period.CustomKey(r.Start, r.End), time.Now(), time.UTC)
+	for name, facts := range map[string]string{
+		"overview": env.overview(ctx, 1, fixed, "search"),
+		"page":     env.pageFacts(ctx, site, fixed, "/p"),
+		"queries":  env.searchFacts(ctx, site, fixed, "top"),
+	} {
+		if !strings.Contains(facts, "6/7 天") || strings.Contains(facts, "上期 60") || strings.Contains(facts, query) {
+			t.Errorf("%s 错误比较或泄露原词 %s", name, facts)
+		}
+	}
+	for _, dim := range []string{"queries", "search_pages"} {
+		raw := []byte(fmt.Sprintf(`{"site_id":1,"dimension":%q,"start_date":%q,"end_date":%q}`, dim, period.D(r.Start), period.D(r.End)))
+		out, _, err := env.breakdown(ctx, raw)
+		must(err)
+		daily, _, err := env.dailyBreakdown(ctx, raw)
+		must(err)
+		if strings.Contains(out, "prev_clicks") || !strings.Contains(out, "本期明细 6/7 天") || !strings.Contains(daily, "本期明细 6/7 天") {
+			t.Errorf("%s 未按固定窗口标记覆盖缺口 %s %s", dim, out, daily)
+		}
+	}
+	d := env.briefFacts(ctx, fixed)
+	var foundCard, foundGap bool
+	for _, line := range d.lines {
+		if strings.Contains(line.prompt, query) {
+			t.Fatal("发送给模型的证据含原始搜索词")
+		}
+		if strings.Contains(line.prompt, "Google 搜索点击") && strings.Contains(line.prompt, "覆盖 6/7 天") {
+			foundGap = true
+		}
+		if line.card.SignalID != 0 && line.card.Path == "/p" && strings.Contains(line.card.Evidence, "搜索词「"+query+"」") {
+			foundCard = true
+		}
+	}
+	if !foundCard || !foundGap {
+		t.Fatalf("缺少搜索词卡片或同步缺口 %+v", d.lines)
+	}
+	if facts := env.searchFacts(ctx, site, r, "top"); !strings.Contains(facts, "上期 60") {
+		t.Fatalf("正常延迟下的预设范围应可比较 %s", facts)
+	}
+	// 网页可对小时范围回退到最近 7 天，AI 工具必须遵守对话选定的日期。
+	today := period.Resolve("today", time.Now(), time.UTC)
+	env.windows[id] = today
+	raw := []byte(fmt.Sprintf(`{"site_id":1,"dimension":"queries","start_date":%q,"end_date":%q}`, period.D(today.Start), period.D(today.End)))
+	out, _, err := env.breakdown(ctx, raw)
+	must(err)
+	daily, _, err := env.dailyBreakdown(ctx, raw)
+	must(err)
+	if !strings.Contains(out, "所选时段暂无搜索数据") || !strings.Contains(daily, "所选时段暂无搜索数据") {
+		t.Errorf("小时范围不应回退到过去一周 %s %s", out, daily)
 	}
 }

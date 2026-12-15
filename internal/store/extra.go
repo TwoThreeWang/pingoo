@@ -84,10 +84,11 @@ func (s *Store) NoteSaved(ctx context.Context, source string, sourceID int64) bo
 
 // PendingNotes 返回还没被报告用过的分析。siteID 为 nil 表示全站报告（取全部）；否则只取这个网站的
 // （不分网站的分析留给全站报告：被某个网站的报告用掉之后，全站报告就看不到它了）。
-func (s *Store) PendingNotes(ctx context.Context, siteID *int64) ([]Note, error) {
+func (s *Store) PendingNotes(ctx context.Context, siteID *int64, allowed []int64) ([]Note, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT n.id,n.site_id,coalesce(st.name,''),n.source,n.source_id,n.title,n.content,n.created_at
 		FROM notes n LEFT JOIN sites st ON st.id=n.site_id
-		WHERE n.user_id=$2 AND n.used_in_report_id IS NULL AND ($1::bigint IS NULL OR n.site_id=$1) ORDER BY n.id LIMIT 10`, siteID, UserID(ctx))
+		WHERE n.user_id=$2 AND n.used_in_report_id IS NULL AND ($1::bigint IS NULL OR n.site_id=$1)
+		AND ($3::bigint[] IS NULL OR n.site_id IS NULL OR n.site_id=ANY($3)) ORDER BY n.id LIMIT 10`, siteID, UserID(ctx), allowed)
 	if err != nil {
 		return nil, err
 	}
@@ -216,6 +217,10 @@ func (s *Store) Prune(ctx context.Context) (n int64) {
 	var vacuum []string
 	purge := func(tables, sources []string, days func(Plan) int) {
 		args := []any{days(cfg.Get(PlanFree)), days(cfg.Get(PlanBasic)), days(cfg.Get(PlanPro))}
+		if s.SelfHosted {
+			d := days(cfg.Get(PlanPro))
+			args = []any{d, d, d}
+		}
 		for _, t := range tables {
 			tag, err := s.Pool.Exec(ctx, `WITH keep AS (`+keepSQL+`)
 				DELETE FROM `+t+` x USING keep WHERE x.site_id = keep.site_id AND x.date < current_date - keep.days`, args...)

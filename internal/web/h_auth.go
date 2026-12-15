@@ -360,8 +360,20 @@ const (
 	codePerUserDay      = 5
 )
 
+// signupOpen 判断当前是否允许公开注册：自部署模式默认关闭，除非管理员显式在后台取消“暂停注册”（写为 false）。
+func (s *Server) signupOpen(ctx context.Context) bool {
+	v := ""
+	if s.Store != nil {
+		v = s.Store.SettingOr(ctx, store.KeySignupOff, "")
+	}
+	if s.Cfg != nil && s.Cfg.SelfHosted {
+		return v == "false"
+	}
+	return v != "true"
+}
+
 func (s *Server) registerPage(w http.ResponseWriter, r *http.Request) {
-	s.authPage(w, r, "register", "注册", 0, nil)
+	s.authPage(w, r, "register", "注册", 0, map[string]any{"SignupClosed": !s.signupOpen(r.Context())})
 }
 
 func (s *Server) registerPost(w http.ResponseWriter, r *http.Request) {
@@ -369,7 +381,11 @@ func (s *Server) registerPost(w http.ResponseWriter, r *http.Request) {
 	ip := rateKey(s.clientIP(r)) // IPv6 按 /64 计：一个 /64 里的地址随便换，不能借此绕过按 IP 的限额
 	email := store.NormEmail(r.FormValue("email"))
 	fail := func(code int, msg string) {
-		s.authPage(w, r, "register", "注册", code, map[string]any{"Email": email, "Error": msg})
+		s.authPage(w, r, "register", "注册", code, map[string]any{"Email": email, "Error": msg, "SignupClosed": !s.signupOpen(ctx)})
+	}
+	if !s.signupOpen(ctx) {
+		fail(http.StatusForbidden, "暂时不开放注册，请联系管理员。")
+		return
 	}
 	if !s.human(r, "register") {
 		fail(http.StatusBadRequest, errHuman)
@@ -382,10 +398,6 @@ func (s *Server) registerPost(w http.ResponseWriter, r *http.Request) {
 	// 当场提示收不了信的域名（放在发信计数之前：拼错的邮箱不该占用限额）
 	if !s.Mail.MX.CanReceive(ctx, email) {
 		fail(http.StatusBadRequest, mail.ErrUndeliverable.Error()+"。")
-		return
-	}
-	if s.Store.SettingOr(ctx, store.KeySignupOff, "") == "true" {
-		fail(http.StatusForbidden, "暂时不开放注册，请稍后再来。")
 		return
 	}
 	day := time.Now().Add(-24 * time.Hour)
@@ -408,8 +420,7 @@ func (s *Server) registerPost(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		pw := secret.RandomPassword()
-		bonus := s.Store.IntSetting(ctx, store.KeySignupBonus, 0)
-		id, err := s.Store.CreateUser(ctx, email, secret.HashPassword(pw), bonus)
+		id, err := s.Store.CreateUser(ctx, email, secret.HashPassword(pw))
 		if err != nil {
 			s.fail(w, r, err)
 			return

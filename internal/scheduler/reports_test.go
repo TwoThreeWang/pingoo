@@ -17,10 +17,16 @@ func TestReportSites(t *testing.T) {
 		{ID: 3, CreatedAt: at(9, 1)},                                      // 这一期结束之后才添加：不要（刚装好不补“上周”的报告）
 		{ID: 4, CreatedAt: at(1, 9), Demo: true},                          // 演示网站：不要
 		{ID: 5, CreatedAt: time.Date(2026, 11, 8, 20, 0, 0, 0, time.UTC)}, // UTC 11/8 20:00 在上海已经是 11/9：不要
+		{ID: 6, CreatedAt: at(1, 9), Rank: 3},                             // 超出免费版 3 个上限（Rank >= Sites）：已暂停，不要
 	}
-	got := reportSites(sites, end)
+	plan := store.Plan{Sites: 3}
+	got := reportSites(sites, plan, end)
 	if len(got) != 2 || got[0].ID != 1 || got[1].ID != 2 {
 		t.Errorf("got %+v", got)
+	}
+	// 当仅保留 1 个名额且第 2 个被 Paused（Rank >= Sites）：Paused 站点必须跳过
+	if paused := reportSites([]store.Site{{ID: 1, Rank: 0, CreatedAt: at(1, 9)}, {ID: 2, Rank: 1, CreatedAt: at(1, 9)}}, store.Plan{Sites: 1}, end); len(paused) != 1 || paused[0].ID != 1 {
+		t.Errorf("paused site should be skipped: %+v", paused)
 	}
 }
 

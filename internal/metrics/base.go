@@ -8,6 +8,7 @@ import (
 	"math"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,12 +20,15 @@ import (
 )
 
 type Svc struct {
-	Store *store.Store
-	Sync  *syncer.Syncer
-	Log   *slog.Logger
+	Store  *store.Store
+	Sync   *syncer.Syncer
+	Log    *slog.Logger
+	Google *google.Client // 可选：供测试注入 mock Google 客户端
 
-	mu  sync.Mutex
-	mem map[string]memItem
+	mu       sync.Mutex
+	mem      map[string]memItem
+	memGen   map[int64]uint64
+	memEpoch uint64
 }
 
 type memItem struct {
@@ -33,7 +37,7 @@ type memItem struct {
 }
 
 func New(st *store.Store, sy *syncer.Syncer, log *slog.Logger) *Svc {
-	return &Svc{Store: st, Sync: sy, Log: log, mem: map[string]memItem{}}
+	return &Svc{Store: st, Sync: sy, Log: log, mem: map[string]memItem{}, memGen: map[int64]uint64{}}
 }
 
 func (m *Svc) memGet(key string) (any, bool) {
@@ -49,22 +53,101 @@ func (m *Svc) memGet(key string) (any, bool) {
 func (m *Svc) memSet(key string, v any, ttl time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.mem == nil {
+		m.mem = map[string]memItem{}
+	}
 	if len(m.mem) > 2000 {
 		m.mem = map[string]memItem{}
 	}
 	m.mem[key] = memItem{v: v, exp: time.Now().Add(ttl)}
 }
 
+func (m *Svc) memToken(siteID int64) (uint64, uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.memGen[siteID], m.memEpoch
+}
+
+func (m *Svc) clearSiteMem(siteID int64) {
+	id := strconv.FormatInt(siteID, 10)
+	totPref, rtExact, rtPref := "totals:"+id+":", "rt:"+id, "rt:"+id+":"
+	thExact, thPref := "today-hours:"+id, "today-hours:"+id+":"
+	m.mu.Lock()
+	if m.memGen == nil {
+		m.memGen = map[int64]uint64{}
+	}
+	m.memGen[siteID]++
+	for k := range m.mem {
+		if strings.HasPrefix(k, totPref) || k == rtExact || strings.HasPrefix(k, rtPref) || k == thExact || strings.HasPrefix(k, thPref) {
+			delete(m.mem, k)
+		}
+	}
+	m.mu.Unlock()
+}
+
+// ClearSiteCache 清空单个站点在内存与数据库里的实时查询缓存，并递增版本阻止在途旧请求回填。
+func (m *Svc) ClearSiteCache(ctx context.Context, siteID int64) {
+	if m == nil {
+		return
+	}
+	m.clearSiteMem(siteID)
+	if m.Store != nil && m.Store.Pool != nil {
+		id := strconv.FormatInt(siteID, 10)
+		m.Store.CacheDeletePrefix(ctx, "totals:"+id+":")
+		_, _ = m.Store.Pool.Exec(ctx, `DELETE FROM api_cache WHERE key=$1`, "adsense:"+id)
+	}
+}
+
+func (m *Svc) siteGAPropertyValid(ctx context.Context, site store.Site) bool {
+	if site.Demo || site.GAProperty == "" {
+		return false
+	}
+	if m.Store == nil || m.Store.Pool == nil {
+		return true
+	}
+	var cur string
+	if err := m.Store.Pool.QueryRow(ctx, `SELECT ga_property FROM sites WHERE id=$1`, site.ID).Scan(&cur); err != nil {
+		return false
+	}
+	return cur == site.GAProperty
+}
+
+func (m *Svc) memSetIfSiteGA(ctx context.Context, key string, v any, ttl time.Duration, site store.Site, gen, epoch uint64) bool {
+	if !m.siteGAPropertyValid(ctx, site) {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.memEpoch != epoch || m.memGen[site.ID] != gen {
+		return false
+	}
+	if m.mem == nil {
+		m.mem = map[string]memItem{}
+	}
+	if len(m.mem) > 2000 {
+		m.mem = map[string]memItem{}
+	}
+	m.mem[key] = memItem{v: v, exp: time.Now().Add(ttl)}
+	return true
+}
+
 // ClearCache 清空内存和数据库里的实时查询缓存。
 func (m *Svc) ClearCache(ctx context.Context) error {
 	m.mu.Lock()
 	m.mem = map[string]memItem{}
+	m.memEpoch++
 	m.mu.Unlock()
 	return m.Store.CacheClear(ctx)
 }
 
 // google 返回 GA 客户端；没有配置时返回 nil。
 func (m *Svc) google(ctx context.Context) *google.Client {
+	if m.Google != nil {
+		return m.Google
+	}
+	if m.Sync == nil {
+		return nil
+	}
 	gc, err := m.Sync.Client(ctx)
 	if err != nil {
 		return nil
@@ -78,6 +161,93 @@ var AIRegex = `(^|\.)(chatgpt\.com|chat\.openai\.com|openai\.com|perplexity\.ai|
 var aiRe = regexp.MustCompile(AIRegex)
 
 func IsAISource(source string) bool { return aiRe.MatchString(strings.ToLower(source)) }
+
+var coverageTables = map[string]bool{
+	"ga_daily": true, "ga_hourly": true, "ga_daily_sources": true,
+	"ga_daily_landing": true, "ga_daily_geo": true, "ga_daily_tech": true,
+	"ga_daily_pages": true, "ga_daily_ads": true,
+	"gsc_daily": true, "gsc_daily_queries": true, "gsc_daily_pages": true,
+}
+
+// Coverage 返回指定统计表在本期与对比期内分别有记录的天数。
+func (m *Svc) Coverage(ctx context.Context, siteID int64, table string, r period.Range) (cur, prev int) {
+	if !coverageTables[table] || m == nil || m.Store == nil || m.Store.Pool == nil {
+		return 0, 0
+	}
+	err := m.Store.Pool.QueryRow(ctx, `SELECT count(DISTINCT date) FILTER (WHERE date BETWEEN $2 AND $3),
+		count(DISTINCT date) FILTER (WHERE date BETWEEN $4 AND $5) FROM `+table+`
+		WHERE site_id=$1 AND ((date BETWEEN $2 AND $3) OR (date BETWEEN $4 AND $5))`,
+		siteID, r.Start, r.End, r.PrevStart, r.PrevEnd).Scan(&cur, &prev)
+	if err != nil {
+		return 0, 0
+	}
+	return cur, prev
+}
+
+// CoverageGap 根据本期和对比期各自覆盖天数给出精确缺失说明；完整可比返回空字符串。
+func CoverageGap(c, curDays, p, prevDays int) string {
+	curMiss := curDays <= 0 || c < curDays
+	prevMiss := prevDays <= 0 || p < prevDays
+	switch {
+	case curMiss && prevMiss:
+		return "本期与对比期数据不完整"
+	case curMiss:
+		return "本期数据不完整"
+	case prevMiss:
+		return "对比期数据不完整"
+	default:
+		return ""
+	}
+}
+
+// TableGap 返回指定统计表在本期与对比期的覆盖缺失说明；完整可比返回空字符串。
+func (m *Svc) TableGap(ctx context.Context, siteID int64, table string, r period.Range) string {
+	if r.Hourly || r.Days <= 0 {
+		return "数据覆盖不完整"
+	}
+	c, p := m.Coverage(ctx, siteID, table, r)
+	pd := period.DaysBetween(r.PrevStart, r.PrevEnd) + 1
+	return CoverageGap(c, r.Days, p, pd)
+}
+
+// Comparable 判断指定统计表在本期与对比期是否均具备完整按天覆盖（避免把截断的历史明细当成零或低基数）。
+func (m *Svc) Comparable(ctx context.Context, siteID int64, table string, r period.Range) bool {
+	return m.TableGap(ctx, siteID, table, r) == ""
+}
+
+// TotalsGap 返回 Totals 汇总在本期与对比期的覆盖缺失说明（GA 实时接口完整返回时不依赖本地历史）。
+func (m *Svc) TotalsGap(ctx context.Context, siteID int64, r period.Range, cur, prev Totals) string {
+	if !cur.Approx && !prev.Approx {
+		return ""
+	}
+	if r.Live {
+		if cur.Approx {
+			return "本期数据不完整"
+		}
+		_, p := m.Coverage(ctx, siteID, "ga_hourly", r)
+		if p < 1 {
+			return "对比期数据不完整"
+		}
+		return ""
+	}
+	if r.Days <= 0 {
+		return "本期与对比期数据不完整"
+	}
+	c, p := m.Coverage(ctx, siteID, "ga_daily", r)
+	pd := period.DaysBetween(r.PrevStart, r.PrevEnd) + 1
+	if !cur.Approx {
+		c = r.Days
+	}
+	if !prev.Approx {
+		p = pd
+	}
+	return CoverageGap(c, r.Days, p, pd)
+}
+
+// TotalsComparable 判断 Totals 返回的本期和对比期汇总是否完整可比（GA 实时接口完整返回时不依赖本地历史）。
+func (m *Svc) TotalsComparable(ctx context.Context, siteID int64, r period.Range, cur, prev Totals) bool {
+	return m.TotalsGap(ctx, siteID, r, cur, prev) == ""
+}
 
 // ========== 汇总数字 ==========
 
@@ -132,6 +302,9 @@ func (m *Svc) localHourTotals(ctx context.Context, siteID int64, day time.Time, 
 var totalMetrics = []string{"activeUsers", "newUsers", "sessions", "engagedSessions", "screenPageViews", "userEngagementDuration"}
 
 func totalsFromRow(ms []float64) Totals {
+	if len(ms) < len(totalMetrics) {
+		return Totals{}
+	}
 	return Totals{Users: int(ms[0]), NewUsers: int(ms[1]), Sessions: int(ms[2]), Engaged: int(ms[3]), PV: int(ms[4]), EngSec: ms[5]}
 }
 
@@ -142,6 +315,7 @@ const totalsTTL = 24 * time.Hour
 // RefreshTotals 在每次同步之后调用：丢掉这个网站缓存的汇总数字，再把默认范围（近 7 天、近 28 天）提前算好。
 // 汇总数字要实时查 GA，每个网站可能要等几秒；不提前算的话，每天第一次打开概览页要等所有网站都查完。
 func (m *Svc) RefreshTotals(ctx context.Context, site store.Site) {
+	m.clearSiteMem(site.ID)
 	m.Store.CacheDeletePrefix(ctx, fmt.Sprintf("totals:%d:", site.ID))
 	if site.Demo || site.GAProperty == "" || m.google(ctx) == nil {
 		return
@@ -151,10 +325,17 @@ func (m *Svc) RefreshTotals(ctx context.Context, site store.Site) {
 	}
 }
 
+func totalsCacheKey(site store.Site, r period.Range) string {
+	if site.GAProperty == "" {
+		return fmt.Sprintf("totals:%d:%s:%s:%s:%s", site.ID, r.Key, period.D(r.Start), period.D(r.End), period.D(r.PrevStart))
+	}
+	return fmt.Sprintf("totals:%d:%s:%s:%s:%s:%s", site.ID, site.GAProperty, r.Key, period.D(r.Start), period.D(r.End), period.D(r.PrevStart))
+}
+
 // Totals 返回本期和对比期的汇总。访客数用 GA 实时查询得到真正的去重人数（缓存到下一次同步，最长 totalsTTL）；
 // 查不到时退回到本地按天相加的近似值。
 func (m *Svc) Totals(ctx context.Context, site store.Site, r period.Range) (cur, prev Totals) {
-	key := fmt.Sprintf("totals:%d:%s:%s:%s:%s", site.ID, r.Key, period.D(r.Start), period.D(r.End), period.D(r.PrevStart))
+	key := totalsCacheKey(site, r)
 	type pair struct{ Cur, Prev Totals }
 	if r.Live {
 		if v, ok := m.memGet(key); ok {
@@ -169,6 +350,7 @@ func (m *Svc) Totals(ctx context.Context, site store.Site, r period.Range) (cur,
 	}
 	gc := m.google(ctx)
 	if gc != nil && !site.Demo && site.GAProperty != "" {
+		gen, epoch := m.memToken(site.ID)
 		ranges := []google.DateRange{{StartDate: period.D(r.Start), EndDate: period.D(r.End), Name: "cur"}}
 		if !r.Live {
 			ranges = append(ranges, google.DateRange{StartDate: period.D(r.PrevStart), EndDate: period.D(r.PrevEnd), Name: "prev"})
@@ -177,7 +359,12 @@ func (m *Svc) Totals(ctx context.Context, site store.Site, r period.Range) (cur,
 		rep, err := gc.RunReport(qctx, site.GAProperty, google.ReportRequest{Ranges: ranges, Metrics: totalMetrics})
 		cancel()
 		if err == nil {
+			validRows := true
 			for _, row := range rep.Rows {
+				if len(row.Metrics) < len(totalMetrics) {
+					validRows = false
+					break
+				}
 				name := "cur"
 				if len(row.Dims) > 0 {
 					name = row.Dims[0]
@@ -188,15 +375,23 @@ func (m *Svc) Totals(ctx context.Context, site store.Site, r period.Range) (cur,
 					cur = totalsFromRow(row.Metrics)
 				}
 			}
-			if r.Live {
-				prev = m.localHourTotals(ctx, site.ID, r.PrevEnd, r.NowHour)
-				m.memSet(key, pair{cur, prev}, 5*time.Minute)
+			if validRows {
+				if r.Live {
+					prev = m.localHourTotals(ctx, site.ID, r.PrevEnd, r.NowHour)
+					if m.memSetIfSiteGA(ctx, key, pair{cur, prev}, 5*time.Minute, site, gen, epoch) {
+						return cur, prev
+					}
+				} else if m.Store.CacheSetIfSiteGA(ctx, key, pair{cur, prev}, totalsTTL, site.ID, site.GAProperty) {
+					return cur, prev
+				}
 			} else {
-				m.Store.CacheSet(ctx, key, pair{cur, prev}, totalsTTL)
+				m.Log.Warn("GA 汇总返回指标数不足，退回本地统计", "site", site.Name)
 			}
-			return cur, prev
+			// 在途请求返回时站点数据源已变更或指标不完整：放弃该实时结果，回退到本地当前状态
+			cur, prev = Totals{}, Totals{}
+		} else {
+			m.Log.Warn("实时查询 GA 失败，使用本地近似值", "site", site.Name, "err", err)
 		}
-		m.Log.Warn("实时查询 GA 失败，使用本地近似值", "site", site.Name, "err", err)
 	}
 	if r.Live {
 		return Totals{Approx: true}, m.localHourTotals(ctx, site.ID, r.PrevEnd, r.NowHour)
@@ -209,22 +404,25 @@ func (m *Svc) Realtime(ctx context.Context, site store.Site) int {
 	if site.Demo {
 		return demoLive(site.ID)
 	}
-	key := fmt.Sprintf("rt:%d", site.ID)
-	if v, ok := m.memGet(key); ok {
-		return v.(int)
-	}
 	gc := m.google(ctx)
 	if gc == nil || site.GAProperty == "" {
 		return -1
 	}
+	key := fmt.Sprintf("rt:%d:%s", site.ID, site.GAProperty)
+	if v, ok := m.memGet(key); ok {
+		return v.(int)
+	}
+	gen, epoch := m.memToken(site.ID)
 	qctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	n, err := gc.Realtime(qctx, site.GAProperty)
 	if err != nil {
-		m.memSet(key, -1, 30*time.Second)
+		m.memSetIfSiteGA(ctx, key, -1, 30*time.Second, site, gen, epoch)
 		return -1
 	}
-	m.memSet(key, n, time.Minute)
+	if !m.memSetIfSiteGA(ctx, key, n, time.Minute, site, gen, epoch) {
+		return -1
+	}
 	return n
 }
 
@@ -234,16 +432,16 @@ func demoLive(id int64) int {
 
 // ========== 时间序列 ==========
 
-// Series 是图表需要的一条线（本期 + 对比期）。
+// Series 是图表需要的一条线（本期 + 对比期；nil 表示对应日期未同步或超出保留期，前端按断线展示）。
 type Series struct {
-	Cur, Prev          []float64
+	Cur, Prev          []*float64
 	Labels, PrevLabels []string
-	Dates              []time.Time
+	Dates, PrevDates   []time.Time
 }
 
-// dailySeries 从某张每日表里按日期取一个表达式的值，缺失的日期补 0。
-func (m *Svc) dailySeries(ctx context.Context, table, expr string, siteID int64, dates []time.Time) []float64 {
-	out := make([]float64, len(dates))
+// dailySeries 从某张每日表里按日期取一个表达式的值；缺失记录的日期保持为 nil（不画成 0）。
+func (m *Svc) dailySeries(ctx context.Context, table, expr string, siteID int64, dates []time.Time) []*float64 {
+	out := make([]*float64, len(dates))
 	if len(dates) == 0 {
 		return out
 	}
@@ -263,46 +461,70 @@ func (m *Svc) dailySeries(ctx context.Context, table, expr string, siteID int64,
 		var v *float64
 		if rows.Scan(&d, &v) == nil && v != nil {
 			if i, ok := idx[period.D(d)]; ok {
-				out[i] = *v
+				val := *v
+				out[i] = &val
 			}
 		}
 	}
 	return out
 }
 
-func (m *Svc) hourlySeries(ctx context.Context, siteID int64, day time.Time, hours int) []float64 {
-	out := make([]float64, hours)
+func (m *Svc) hourlySeries(ctx context.Context, siteID int64, day time.Time, hours int) []*float64 {
+	out := make([]*float64, hours)
 	rows, err := m.Store.Pool.Query(ctx, `SELECT hour, users FROM ga_hourly WHERE site_id=$1 AND date=$2 AND hour < $3`, siteID, day, hours)
 	if err != nil {
 		return out
 	}
 	defer rows.Close()
+	hasAny := false
 	for rows.Next() {
 		var h int16
 		var v int
-		if rows.Scan(&h, &v) == nil && int(h) < hours {
-			out[h] = float64(v)
+		if rows.Scan(&h, &v) == nil && int(h) >= 0 && int(h) < hours {
+			val := float64(v)
+			out[h] = &val
+			hasAny = true
+		}
+	}
+	if hasAny {
+		for i := range out {
+			if out[i] == nil {
+				z := 0.0
+				out[i] = &z
+			}
 		}
 	}
 	return out
 }
 
-// liveTodayHours 实时查 GA 今天每小时的访客（缓存 5 分钟）。
-func (m *Svc) liveTodayHours(ctx context.Context, site store.Site, hours int) []float64 {
-	out := make([]float64, hours)
+// liveTodayHours 实时查 GA 今天每小时的访客（缓存 5 分钟）。查不到时返回 nil 元素而非 0。
+func (m *Svc) liveTodayHours(ctx context.Context, site store.Site, hours int) []*float64 {
+	out := make([]*float64, hours)
 	if site.Demo {
+		for i := range out {
+			z := 0.0
+			out[i] = &z
+		}
 		return out
 	}
-	key := fmt.Sprintf("today-hours:%d", site.ID)
-	if v, ok := m.memGet(key); ok {
-		cached := v.([]float64)
-		copy(out, cached)
+	fill := func(src []float64) []*float64 {
+		for i := range out {
+			if i < len(src) {
+				val := src[i]
+				out[i] = &val
+			}
+		}
 		return out
 	}
 	gc := m.google(ctx)
 	if gc == nil || site.GAProperty == "" {
 		return out
 	}
+	key := fmt.Sprintf("today-hours:%d:%s", site.ID, site.GAProperty)
+	if v, ok := m.memGet(key); ok {
+		return fill(v.([]float64))
+	}
+	gen, epoch := m.memToken(site.ID)
 	qctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	rep, err := gc.RunReport(qctx, site.GAProperty, google.ReportRequest{
@@ -312,15 +534,19 @@ func (m *Svc) liveTodayHours(ctx context.Context, site store.Site, hours int) []
 	}
 	full := make([]float64, 24)
 	for _, r := range rep.Rows {
+		if len(r.Dims) < 1 || len(r.Metrics) < 1 {
+			continue
+		}
 		var h int
 		fmt.Sscanf(r.Dims[0], "%d", &h)
 		if h >= 0 && h < 24 {
 			full[h] = r.Metrics[0]
 		}
 	}
-	m.memSet(key, full, 5*time.Minute)
-	copy(out, full)
-	return out
+	if !m.memSetIfSiteGA(ctx, key, full, 5*time.Minute, site, gen, epoch) {
+		return out
+	}
+	return fill(full)
 }
 
 // VisitorSeries 返回访客趋势（今天/昨天按小时，其他按天）。
@@ -340,7 +566,9 @@ func (m *Svc) VisitorSeries(ctx context.Context, site store.Site, r period.Range
 		} else {
 			s.Cur = m.hourlySeries(ctx, site.ID, r.Start, n)
 		}
-		s.Prev = m.hourlySeries(ctx, site.ID, r.PrevStart, n)
+		if _, p := m.Coverage(ctx, site.ID, "ga_hourly", r); p >= 1 {
+			s.Prev = m.hourlySeries(ctx, site.ID, r.PrevStart, n)
+		}
 		return s
 	}
 	return m.DailySeries(ctx, site.ID, r, "ga_daily", "sum(active_users)::float8")
@@ -348,9 +576,12 @@ func (m *Svc) VisitorSeries(ctx context.Context, site store.Site, r period.Range
 
 func (m *Svc) DailySeries(ctx context.Context, siteID int64, r period.Range, table, expr string) Series {
 	dates, prevDates := r.Dates(), r.PrevDates()
-	s := Series{Dates: dates}
+	s := Series{Dates: dates, PrevDates: prevDates}
 	s.Cur = m.dailySeries(ctx, table, expr, siteID, dates)
-	s.Prev = m.dailySeries(ctx, table, expr, siteID, prevDates)
+	pd := period.DaysBetween(r.PrevStart, r.PrevEnd) + 1
+	if _, p := m.Coverage(ctx, siteID, table, r); pd > 0 && p >= pd {
+		s.Prev = m.dailySeries(ctx, table, expr, siteID, prevDates)
+	}
 	for _, d := range dates {
 		s.Labels = append(s.Labels, period.MD(d))
 	}
@@ -371,10 +602,10 @@ func (m *Svc) HasDaily(ctx context.Context, siteID int64, from, to time.Time) bo
 	return ok
 }
 
-// GSCLatest 返回 Search Console 数据最新的日期（零值表示没有数据）。
+// GSCLatest 返回 Search Console 最新记录日期，明确的零曝光行也是有效数据（零值表示没有数据）。
 func (m *Svc) GSCLatest(ctx context.Context, siteID int64) time.Time {
 	var t *time.Time
-	_ = m.Store.Pool.QueryRow(ctx, `SELECT max(date) FROM gsc_daily WHERE ($1=0 OR site_id=$1) AND impressions>0`, siteID).Scan(&t)
+	_ = m.Store.Pool.QueryRow(ctx, `SELECT max(date) FROM gsc_daily WHERE ($1=0 OR site_id=$1)`, siteID).Scan(&t)
 	if t == nil {
 		return time.Time{}
 	}

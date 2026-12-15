@@ -98,12 +98,12 @@ func (m *Svc) channels(ctx context.Context, site store.Site, r period.Range) ([]
 		x.Dwell = ratio(sec, float64(x.Sessions))
 		out = append(out, x)
 	}
-	annotateChannels(out)
+	annotateChannels(out, m.Comparable(ctx, site.ID, "ga_daily_sources", r))
 	return out, rows.Err()
 }
 
 // annotateChannels 给每个渠道写一句话：谁来得多、谁质量高、谁来了就走。
-func annotateChannels(rows []SourceRow) {
+func annotateChannels(rows []SourceRow, comparable bool) {
 	if len(rows) == 0 {
 		return
 	}
@@ -116,7 +116,7 @@ func annotateChannels(rows []SourceRow) {
 	for i := range rows {
 		x := &rows[i]
 		low := x.Sessions >= 30 && x.EngRate < 0.42
-		fast := x.Prev > 0 && float64(x.Sessions) > float64(x.Prev)*1.5 && x.Sessions >= 30
+		fast := comparable && x.Prev > 0 && float64(x.Sessions) > float64(x.Prev)*1.5 && x.Sessions >= 30
 		switch {
 		case i == best:
 			x.Note = "读者质量最高"
@@ -130,10 +130,20 @@ func annotateChannels(rows []SourceRow) {
 			x.Note = "大多看完就走"
 		case fast:
 			x.Note = "增长很快"
-		case x.Prev >= 30 && float64(x.Sessions) < float64(x.Prev)*0.7:
+		case comparable && x.Prev >= 30 && float64(x.Sessions) < float64(x.Prev)*0.7:
 			x.Note = "明显减少"
 		}
 	}
+}
+
+// AISourceTotals 统计全部 AI 助手来源在本期与上期的总访问次数（含上期有、本期归零的来源）。
+func (m *Svc) AISourceTotals(ctx context.Context, siteID int64, r period.Range) (cur, prev int) {
+	_ = m.Store.Pool.QueryRow(ctx, `SELECT
+		coalesce(sum(sessions) FILTER (WHERE date BETWEEN $2 AND $3),0),
+		coalesce(sum(sessions) FILTER (WHERE date BETWEEN $4 AND $5),0)
+		FROM ga_daily_sources WHERE site_id=$1 AND date BETWEEN $4 AND $3 AND source ~* $6`,
+		siteID, r.Start, r.End, r.PrevStart, r.PrevEnd, AIRegex).Scan(&cur, &prev)
+	return cur, prev
 }
 
 func (m *Svc) sourceList(ctx context.Context, site store.Site, r period.Range, where, arg string, limit int) ([]SourceRow, error) {
@@ -176,11 +186,7 @@ func (m *Svc) fillLanding(ctx context.Context, siteID int64, r period.Range, row
 		if path != "" {
 			var title string
 			_ = m.Store.Pool.QueryRow(ctx, `SELECT title FROM ga_daily_pages WHERE site_id=$1 AND path=$2 AND title<>'' ORDER BY date DESC LIMIT 1`, siteID, path).Scan(&title)
-			if title != "" {
-				rows[i].Landing = BookTitle(title, rows[i].Landing)
-			} else {
-				rows[i].Landing = path
-			}
+			rows[i].Landing = BookTitle(title, path)
 		}
 	}
 }

@@ -234,11 +234,11 @@ func (e *toolEnv) breakdown(ctx context.Context, raw json.RawMessage) (string, s
 		return "", "", err
 	}
 	if strings.HasPrefix(sp.table, "gsc") {
-		latest := e.a.M.GSCLatest(ctx, site.ID)
-		r = r.ClampEnd(latest)
-		if latest.IsZero() || r.Days == 0 {
+		cr, _, ok := e.a.M.SearchRange(ctx, site, r)
+		if r.Hourly || !ok {
 			return "所选时段暂无搜索数据，搜索统计通常延迟 2～3 天。", "搜索数据覆盖", nil
 		}
+		r = cr
 	}
 	args := []any{site.ID, r.Start, r.End, r.PrevStart, r.PrevEnd}
 	if where != "" {
@@ -256,26 +256,32 @@ func (e *toolEnv) breakdown(ctx context.Context, raw json.RawMessage) (string, s
 	q := fmt.Sprintf(`SELECT %s, coalesce(%s FILTER (WHERE date BETWEEN $2 AND $3),0), coalesce(%s FILTER (WHERE date BETWEEN $4 AND $5),0), %s, %s
 		FROM %s WHERE site_id=$1 AND (date BETWEEN $2 AND $3 OR date BETWEEN $4 AND $5) %s GROUP BY 1 ORDER BY 2 DESC,1 LIMIT %d`,
 		sp.key, sp.val, sp.val, extraSel, posSel, sp.table, where, b.Limit)
-	table := "ga_daily"
-	if strings.HasPrefix(sp.table, "gsc") {
-		table = "gsc_daily"
-	}
-	covered, baseline := e.coverage(ctx, site.ID, table, r)
+	covered, baseline := e.coverage(ctx, site.ID, sp.table, r)
 	rows, err := e.a.Store.Pool.Query(ctx, q, args...)
 	if err != nil {
 		return "", "", err
 	}
 	defer rows.Close()
+	pd := period.DaysBetween(r.PrevStart, r.PrevEnd) + 1
+	comparable := covered >= r.Days && baseline >= pd
 	head := map[string]string{
 		"pages": "page,page_views,prev_page_views", "queries": "query,clicks,prev_clicks,impressions,position",
 		"search_pages": "path,clicks,prev_clicks,impressions,position",
 	}[b.Dimension]
-	if head == "" {
+	if !comparable {
+		head = map[string]string{
+			"pages": "page,page_views", "queries": "query,clicks,impressions,position",
+			"search_pages": "path,clicks,impressions,position",
+		}[b.Dimension]
+		if head == "" {
+			head = b.Dimension + ",sessions,engaged_sessions"
+		}
+	} else if head == "" {
 		head = b.Dimension + ",sessions,prev_sessions,engaged_sessions"
 	}
 	var sb strings.Builder
-	if covered != r.Days || baseline != period.DaysBetween(r.PrevStart, r.PrevEnd)+1 {
-		fmt.Fprintf(&sb, "同步覆盖：本期 %d 天，对比期 %d 天。以下为已记录行的合计，缺数不可判为零或用来归因。\n", covered, baseline)
+	if !comparable {
+		fmt.Fprintf(&sb, "同步覆盖：本期明细 %d/%d 天，对比期明细 %d/%d 天（明细覆盖不完整，已隐藏对比期数值，禁止据此计算增长率或归因）。\n", covered, r.Days, baseline, pd)
 	}
 	fmt.Fprintf(&sb, "本期 %s~%s，上期 %s~%s\n%s\n", period.D(r.Start), period.D(r.End), period.D(r.PrevStart), period.D(r.PrevEnd), head)
 	hasRows := false
@@ -289,11 +295,23 @@ func (e *toolEnv) breakdown(ctx context.Context, raw json.RawMessage) (string, s
 		k = e.member(site.ID, b.Dimension, k)
 		switch b.Dimension {
 		case "pages":
-			fmt.Fprintf(&sb, "%s,%v,%v\n", k, v1, v2)
+			if comparable {
+				fmt.Fprintf(&sb, "%s,%v,%v\n", k, v1, v2)
+			} else {
+				fmt.Fprintf(&sb, "%s,%v\n", k, v1)
+			}
 		case "queries", "search_pages":
-			fmt.Fprintf(&sb, "%s,%v,%v,%v,%.1f\n", k, v1, v2, x, pos)
+			if comparable {
+				fmt.Fprintf(&sb, "%s,%v,%v,%v,%.1f\n", k, v1, v2, x, pos)
+			} else {
+				fmt.Fprintf(&sb, "%s,%v,%v,%.1f\n", k, v1, x, pos)
+			}
 		default:
-			fmt.Fprintf(&sb, "%s,%v,%v,%v\n", k, v1, v2, x)
+			if comparable {
+				fmt.Fprintf(&sb, "%s,%v,%v,%v\n", k, v1, v2, x)
+			} else {
+				fmt.Fprintf(&sb, "%s,%v,%v\n", k, v1, x)
+			}
 		}
 	}
 	if !hasRows {
@@ -359,11 +377,11 @@ func (e *toolEnv) dailyBreakdown(ctx context.Context, raw json.RawMessage) (stri
 		return "", "", err
 	}
 	if strings.HasPrefix(sp.table, "gsc") {
-		latest := e.a.M.GSCLatest(ctx, site.ID)
-		r = r.ClampEnd(latest)
-		if latest.IsZero() || r.Days == 0 {
+		cr, _, ok := e.a.M.SearchRange(ctx, site, r)
+		if r.Hourly || !ok {
 			return "所选时段暂无搜索数据，搜索统计通常延迟 2～3 天。", "搜索数据覆盖", nil
 		}
+		r = cr
 	}
 	if r.Days > 92 {
 		return "", "", errors.New("时间跨度太长，daily_breakdown 最多 92 天；更长的范围请缩短，或者用 daily_metric 看整体")
@@ -413,6 +431,9 @@ func (e *toolEnv) dailyBreakdown(ctx context.Context, raw json.RawMessage) (stri
 		return "", "", err
 	}
 	var sb strings.Builder
+	if covered, _ := e.coverage(ctx, site.ID, sp.table, r); covered < r.Days {
+		fmt.Fprintf(&sb, "同步覆盖：本期明细 %d/%d 天（空白天可能未同步，不可直接当零）。\n", covered, r.Days)
+	}
 	fmt.Fprintf(&sb, "每天的%s，按%s分列（按这段时间的合计从多到少，空白表示无记录）\ndate", sp.unit, sp.label)
 	for _, k := range keys {
 		sb.WriteString("," + e.member(site.ID, b.Dimension, k))
@@ -577,7 +598,7 @@ func (e *toolEnv) gscQuery(ctx context.Context, raw json.RawMessage) (string, st
 			}
 			keys = append(keys, e.member(site.ID, b.Dimensions[i], v))
 		}
-		fmt.Fprintf(&sb, "%s,%v,%v,%.3f,%.1f\n", strings.Join(keys, ","), x.Clicks, x.Impressions, x.CTR, x.Position)
+		fmt.Fprintf(&sb, "%s,%v,%v,%.1f%%,%.1f\n", strings.Join(keys, ","), x.Clicks, x.Impressions, x.CTR*100, x.Position)
 	}
 	if len(rows) == 0 {
 		sb.WriteString("（没有数据）\n")

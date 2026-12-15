@@ -69,17 +69,48 @@ func (s *Server) retentionNote(r *http.Request, rg period.Range, loc *time.Locat
 // ========== 全部网站概览 ==========
 
 type overviewData struct {
-	Ranges   []struct{ Key, Label string }
-	Range    period.Range
-	O        metrics.Overview
-	NoSites  bool
-	NoGoogle bool
-	Sort     string
-	AIReady  bool
-	MaxAlert int
-	Today    string // 自选日期最晚能选到哪天
-	CanYoY   bool   // 套餐能不能和去年同期比
-	Note     string // 所选范围超出套餐保留期时的说明
+	Ranges        []struct{ Key, Label string }
+	Range         period.Range
+	O             metrics.Overview
+	Opportunities []store.Signal
+	Alerts        []store.Signal
+	NoSites       bool
+	NoGoogle      bool
+	Sort          string
+	AIReady       bool
+	MaxAlert      int
+	Today         string // 自选日期最晚能选到哪天
+	CanYoY        bool   // 套餐能不能和去年同期比
+	Note          string // 所选范围超出套餐保留期时的说明
+}
+
+// splitOverviewSignals 把“涨流量/赚钱机会”和“异常止损提醒”分开，机会按可直接优化优先级排在最前。
+func splitOverviewSignals(sigs []store.Signal) (opps, alerts []store.Signal) {
+	oppRank := map[string]int{
+		"near_top": 0, "low_ctr": 1, "ad_low_page": 2, "page_decline": 3,
+		"page_surge": 4, "ai_referrer": 5, "new_referrer": 6, "page_new": 7,
+	}
+	type ranked struct {
+		sig  store.Signal
+		rank int
+	}
+	var ro []ranked
+	for _, x := range sigs {
+		if r, ok := oppRank[x.Kind]; ok {
+			ro = append(ro, ranked{x, r})
+		} else {
+			alerts = append(alerts, x)
+		}
+	}
+	for i := 1; i < len(ro); i++ {
+		for j := i; j > 0 && ro[j].rank < ro[j-1].rank; j-- {
+			ro[j], ro[j-1] = ro[j-1], ro[j]
+		}
+	}
+	for _, x := range ro {
+		opps = append(opps, x.sig)
+	}
+	return opps, alerts
 }
 
 func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
@@ -105,6 +136,7 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	d.AIReady = s.aiStatus(r, "diagnose").Ready
 	if !d.NoSites {
 		d.O = s.M.Overview(ctx, sites, rg, loc)
+		d.Opportunities, d.Alerts = splitOverviewSignals(d.O.Signals)
 		sortCards(d.O.Cards, d.Sort)
 		// 页头的日期说明跟着已同步的数据走
 		d.Range = rg.EndAt(d.O.GALatest)
@@ -159,7 +191,7 @@ type insightView struct {
 	Content     agent.InsightContent
 	Running     bool
 	NoAI        bool
-	AIMsg       string // AI 用不了的原因（没有模型、积分不足）
+	AIMsg       string // AI 用不了的原因（没有模型、本月次数用完等）
 	Error       string
 	Todos       []store.Todo
 	PollURL     string
@@ -182,9 +214,15 @@ func (s *Server) loadInsight(r *http.Request, site *store.Site, rg period.Range)
 		v.PollURL = "/part/overview-insight?range=" + rg.Key
 	}
 	v.RegenURL = v.PollURL
-	st := s.aiStatus(r, "insight")
-	v.NoAI, v.AIMsg = !st.Ready, st.Msg
-	ins, err := s.Store.LatestInsight(ctx, sid, rg.Key)
+	v.Running = s.Agent.Busy(key)
+	if !v.Running {
+		st := s.aiStatus(r, "insight")
+		v.NoAI, v.AIMsg = !st.Ready, st.Msg
+	}
+	ins, err := s.Store.LatestInsightForPeriod(ctx, sid, rg.Key, rg.Start, rg.End)
+	if err != nil {
+		ins, err = s.Store.LatestInsight(ctx, sid, rg.Key)
+	}
 	if err == nil {
 		v.Insight = &ins
 		if ins.HasSummary() {
@@ -206,23 +244,22 @@ func (s *Server) loadInsight(r *http.Request, site *store.Site, rg period.Range)
 			}
 		}
 	}
-	v.Running = s.Agent.Busy(key)
 
-	if v.Insight != nil && v.Insight.Status == "running" && !v.Running {
+	periodMismatch := v.Insight != nil && (period.D(v.Insight.PeriodStart) != period.D(rg.Start) || period.D(v.Insight.PeriodEnd) != period.D(rg.End))
+	if v.Insight != nil && v.Insight.Status == "running" && !v.Running && !periodMismatch {
 		v.Error = "上次生成没有完成（可能是服务重启了），可以重新生成"
 	}
-	// 只有打开了“自动生成 AI 内容”的用户，默认时间范围（近 7 天）才会在没有洞察或洞察超过 20 小时时自动生成；
-	// 其他情况等用户点“生成洞察”：生成要花积分，不能在用户不知情的时候花
+	// 只有打开了“自动生成 AI 内容”的用户，默认时间范围（近 7 天）才会在没有洞察、洞察超过 20 小时或统计起止日期已变化时自动生成；
+	// 其他情况等用户点“生成洞察”，避免在用户不知情时消耗每月 AI 次数
 	u := currentUser(r)
-	auto := rg.Key == agent.DefaultInsightRange(site) && u != nil && u.AutoAI
-	if (!auto || v.RetryPaused) && v.Insight != nil && v.Insight.HasSummary() &&
-		(period.D(v.Insight.PeriodStart) != period.D(rg.Start) || period.D(v.Insight.PeriodEnd) != period.D(rg.End)) {
+	auto := rg.Key == agent.DefaultInsightRange(site) && u != nil && u.AutoAI && (site == nil || !s.planFor(r).Paused(*site))
+	if v.Insight != nil && v.Insight.HasSummary() && periodMismatch {
 		v.Outdated = true
 	}
-	stale := v.Insight == nil || (v.Insight.Status != "running" && time.Since(v.Insight.CreatedAt) > agent.InsightTTL)
+	stale := v.Insight == nil || periodMismatch || (v.Insight.Status != "running" && time.Since(v.Insight.CreatedAt) > agent.InsightTTL)
 	if !v.NoAI && !v.Running && !v.RetryPaused && stale && v.Error == "" {
 		if auto {
-			if err := s.startInsight(ctx, site, rg); err != nil {
+			if err := s.startInsight(ctx, site, rg, true); err != nil {
 				v.Error = err.Error()
 			} else {
 				v.Running = true
@@ -234,10 +271,10 @@ func (s *Server) loadInsight(r *http.Request, site *store.Site, rg period.Range)
 	return v
 }
 
-// startInsight 在后台生成洞察，并等到它真正开始（占上任务、建好新记录）或者马上失败（积分不够、全站用量到上限等），
+// startInsight 在后台生成洞察，并等到它真正开始（占上任务、建好新记录）或者马上失败（次数用完、全站用量到上限等），
 // 返回失败的原因。这样页面拿到的一定是“正在生成”或者“为什么没开始”，不会点了之后看起来没反应。
 // ctx 只用来取当前用户：请求结束后后台任务还要继续，所以不沿用它的取消。
-func (s *Server) startInsight(ctx context.Context, site *store.Site, rg period.Range) error {
+func (s *Server) startInsight(ctx context.Context, site *store.Site, rg period.Range, auto bool) error {
 	uid := store.UserID(ctx)
 	var sid *int64
 	if site != nil {
@@ -257,8 +294,11 @@ func (s *Server) startInsight(ctx context.Context, site *store.Site, rg period.R
 		}()
 		gctx, cancel := context.WithTimeout(store.WithUser(context.Background(), uid), 6*time.Minute)
 		defer cancel()
+		if auto {
+			gctx = agent.WithAuto(gctx)
+		}
 		_, err := s.Agent.GenerateInsight(gctx, site, rg)
-		if err != nil && err != agent.ErrNoAI && err != agent.ErrBudget && err != agent.ErrNoCredits {
+		if err != nil && err != agent.ErrNoAI && err != agent.ErrBudget && err != agent.ErrQuota {
 			s.Log.Warn("生成洞察失败", "err", err)
 		}
 		if errors.Is(err, agent.ErrInsightFallback) {
@@ -287,21 +327,26 @@ func (s *Server) startInsight(ctx context.Context, site *store.Site, rg period.R
 	}
 }
 
-func (s *Server) overviewInsight(w http.ResponseWriter, r *http.Request) {
+func (s *Server) overviewInsightRange(r *http.Request) period.Range {
+	ctx := r.Context()
 	key := rangeKey(r)
 	if key == "" {
 		key = "d7"
 	}
 	rg := period.Resolve(key, time.Now(), s.loc())
+	if sites, err := s.Store.Sites(ctx); err == nil && len(sites) > 0 {
+		rg, _ = s.M.OverviewRange(ctx, sites, rg)
+	}
+	return rg
+}
+
+func (s *Server) overviewInsight(w http.ResponseWriter, r *http.Request) {
+	rg := s.overviewInsightRange(r)
 	s.part(w, "overview-insight", s.loadInsight(r, nil, rg))
 }
 
 func (s *Server) overviewInsightRegen(w http.ResponseWriter, r *http.Request) {
-	key := rangeKey(r)
-	if key == "" {
-		key = "d7"
-	}
-	rg := period.Resolve(key, time.Now(), s.loc())
+	rg := s.overviewInsightRange(r)
 	s.regenInsight(w, r, nil, rg)
 	s.part(w, "overview-insight", s.loadInsight(r, nil, rg))
 }
@@ -312,7 +357,7 @@ func (s *Server) regenInsight(w http.ResponseWriter, r *http.Request, site *stor
 		toast(w, st.Msg)
 		return
 	}
-	if err := s.startInsight(r.Context(), site, rg); err != nil {
+	if err := s.startInsight(r.Context(), site, rg, false); err != nil {
 		toast(w, "没能开始生成："+err.Error())
 	}
 }
@@ -433,18 +478,36 @@ func (s *Server) sitePage(w http.ResponseWriter, r *http.Request) {
 			d.Statuses[x.SiteID] = x.Severity
 		}
 	}
-	d.Status = "flat"
-	if len(d.Tiles) > 0 && d.Tiles[0].Prev >= 30 {
-		switch delta := d.Tiles[0].Cur/d.Tiles[0].Prev - 1; {
-		case d.Statuses[site.ID] == "critical":
-			d.Status = "anomaly"
-		case delta > 0.1:
-			d.Status = "up"
-		case delta < -0.1:
-			d.Status = "down"
+	d.Status = siteStatus(d.Tiles, d.Statuses[site.ID])
+	s.page(w, r, "site", site.Name, "overview", d)
+}
+
+func siteStatus(tiles []metrics.Tile, severity string) string {
+	if severity == "critical" {
+		return "anomaly"
+	}
+	if len(tiles) > 0 && tiles[0].HasVal {
+		if !tiles[0].NoCompare && tiles[0].Prev >= 30 {
+			switch delta := tiles[0].Cur/tiles[0].Prev - 1; {
+			case delta > 0.1:
+				return "up"
+			case delta < -0.1:
+				return "down"
+			}
+		}
+		return "flat"
+	}
+	for _, t := range tiles {
+		if t.Key == "sc" && t.HasVal && !t.NoCompare && t.Prev >= 30 {
+			switch delta := t.Cur/t.Prev - 1; {
+			case delta > 0.1:
+				return "up"
+			case delta < -0.1:
+				return "down"
+			}
 		}
 	}
-	s.page(w, r, "site", site.Name, "overview", d)
+	return "flat"
 }
 
 func (s *Server) siteInsight(w http.ResponseWriter, r *http.Request) {
@@ -498,17 +561,27 @@ func (s *Server) siteChart(w http.ResponseWriter, r *http.Request) {
 }
 
 type tabView struct {
-	SiteID int64
-	Range  period.Range
-	Tab    string
-	Tabs   []struct{ Key, Label string }
-	Rows   any
-	Max    float64
-	Extra  any
-	Error  string
+	SiteID     int64
+	Range      period.Range
+	Tab        string
+	Tabs       []struct{ Key, Label string }
+	Rows       any
+	Max        float64
+	Extra      any
+	Incomplete bool
+	GapNote    string
+	Error      string
+}
+
+func detailRange(rg period.Range, site store.Site) period.Range {
+	if rg.Hourly {
+		return period.Resolve("d7", time.Now(), site.Location())
+	}
+	return rg
 }
 
 func (s *Server) siteContent(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	site, rg, err := s.siteAndRange(r)
 	if err != nil {
 		s.fail(w, r, err)
@@ -518,8 +591,17 @@ func (s *Server) siteContent(w http.ResponseWriter, r *http.Request) {
 	if tab == "" {
 		tab = "rising"
 	}
-	rows, err := s.M.Content(r.Context(), site, rg, tab)
-	v := tabView{SiteID: site.ID, Range: rg, Tab: tab, Tabs: metrics.ContentTabs, Rows: rows}
+	v := tabView{SiteID: site.ID, Range: rg, Tab: tab, Tabs: metrics.ContentTabs}
+	eff := detailRange(rg, site)
+	if tab == "rising" || tab == "declining" || tab == "fresh" {
+		if gap := s.M.TableGap(ctx, site.ID, "ga_daily_pages", eff); gap != "" {
+			v.Incomplete, v.GapNote = true, gap
+			s.part(w, "site-content", v)
+			return
+		}
+	}
+	rows, err := s.M.Content(ctx, site, rg, tab)
+	v.Rows = rows
 	if err != nil {
 		v.Error = err.Error()
 	}
@@ -547,6 +629,7 @@ func (s *Server) sitePageDetail(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) siteSources(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	site, rg, err := s.siteAndRange(r)
 	if err != nil {
 		s.fail(w, r, err)
@@ -556,8 +639,20 @@ func (s *Server) siteSources(w http.ResponseWriter, r *http.Request) {
 	if tab == "" {
 		tab = "channels"
 	}
-	rows, err := s.M.Sources(r.Context(), site, rg, tab)
-	v := tabView{SiteID: site.ID, Range: rg, Tab: tab, Tabs: metrics.SourceTabs, Rows: rows}
+	eff := detailRange(rg, site)
+	gap := s.M.TableGap(ctx, site.ID, "ga_daily_sources", eff)
+	v := tabView{SiteID: site.ID, Range: rg, Tab: tab, Tabs: metrics.SourceTabs, Incomplete: gap != "", GapNote: gap}
+	if v.Incomplete && tab == "referrers" {
+		s.part(w, "site-sources", v)
+		return
+	}
+	rows, err := s.M.Sources(ctx, site, rg, tab)
+	if v.Incomplete {
+		for i := range rows {
+			rows[i].IsNew = false
+		}
+	}
+	v.Rows = rows
 	if err != nil {
 		v.Error = err.Error()
 	}
@@ -596,9 +691,15 @@ func (s *Server) siteSearch(w http.ResponseWriter, r *http.Request) {
 		c.Invert = sm.Kind == "pos"
 		v.Charts = append(v.Charts, c)
 	}
+	cr, _, ok := s.M.SearchRange(ctx, site, rg)
+	if ok {
+		if gap := s.M.TableGap(ctx, site.ID, "gsc_daily_queries", cr); gap != "" {
+			v.Incomplete, v.GapNote = true, gap
+		}
+	}
 	if tab == "pages" {
 		v.Pages, err = s.M.PagesWithQueries(ctx, site, rg)
-	} else {
+	} else if !v.Incomplete || (tab != "rising" && tab != "drops") {
 		var rows []metrics.QueryRow
 		rows, err = s.M.Search(ctx, site, rg, tab)
 		v.Rows = rows
@@ -628,6 +729,7 @@ func (s *Server) siteAudience(w http.ResponseWriter, r *http.Request) {
 
 // siteAds 是“广告收益”一节：合计、每日收入图、收入最高的页面 / 流量大收入低的页面。
 func (s *Server) siteAds(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	site, rg, err := s.siteAndRange(r)
 	if err != nil {
 		s.fail(w, r, err)
@@ -637,9 +739,17 @@ func (s *Server) siteAds(w http.ResponseWriter, r *http.Request) {
 	if tab != "low" {
 		tab = "top"
 	}
-	a := s.M.Ads(r.Context(), site, rg, tab)
+	a := s.M.Ads(ctx, site, rg, tab)
+	sr := rg.Sequential()
+	tiles := metrics.AdTiles(a.Cur, a.Prev)
+	if adTotalGap := s.M.TableGap(ctx, site.ID, "ga_daily", sr); adTotalGap != "" {
+		for i := range tiles {
+			tiles[i].NoCompare, tiles[i].GapNote = true, adTotalGap
+		}
+	}
+	adsGap := s.M.TableGap(ctx, site.ID, "ga_daily_ads", sr)
 	s.part(w, "site-ads", map[string]any{"SiteID": site.ID, "Range": rg, "Tab": tab, "Tabs": metrics.AdTabs, "Ads": a,
-		"Tiles": metrics.AdTiles(a.Cur, a.Prev)})
+		"Tiles": tiles, "Incomplete": adsGap != "", "GapNote": adsGap})
 }
 
 func (s *Server) siteHealth(w http.ResponseWriter, r *http.Request) {
@@ -741,7 +851,7 @@ func (s *Server) diagnosePoll(w http.ResponseWriter, r *http.Request) {
 	s.part(w, "diagnosis", v)
 }
 
-// diagnoseStop 停掉还在跑的诊断。诊断窗口关掉之后结果没有地方再看，继续跑只是白花 token、白扣积分，
+// diagnoseStop 停掉还在跑的诊断。诊断窗口关掉之后结果没有地方再看，继续跑只会浪费 token 和配额，
 // 所以页面在关窗口、离开页面时会调它。已经结束的诊断不受影响。
 func (s *Server) diagnoseStop(w http.ResponseWriter, r *http.Request) {
 	d, err := s.Store.Diagnosis(r.Context(), pathID(r)) // 只能停自己的诊断
@@ -817,13 +927,14 @@ func (s *Server) diagnoseSave(w http.ResponseWriter, r *http.Request) {
 }
 
 type pageAnalysisView struct {
-	Site     store.Site
-	Ranges   []struct{ Key, Label string }
-	Range    period.Range
-	P        metrics.PageAnalysis
-	Tiles    []metrics.Tile
-	Chart    chartOpts
-	Diagnose string
+	Site              store.Site
+	Ranges            []struct{ Key, Label string }
+	Range             period.Range
+	P                 metrics.PageAnalysis
+	Tiles             []metrics.Tile
+	Chart             chartOpts
+	Diagnose          string
+	QueriesComparable bool
 }
 
 // sitePageAnalysis 是“单页分析”：一个页面的流量、来源和搜索词。
@@ -843,16 +954,23 @@ func (s *Server) sitePageAnalysis(w http.ResponseWriter, r *http.Request) {
 	if rg.Hourly {
 		rg = s.M.SyncedRange(ctx, site, "d7")
 	}
-	v := pageAnalysisView{Site: site, Ranges: period.Keys[2:], Range: rg, P: p}
+	pagesGap := s.M.TableGap(ctx, site.ID, "ga_daily_pages", rg)
+	landingGap := s.M.TableGap(ctx, site.ID, "ga_daily_landing", rg)
+	var searchPagesGap, queriesGap string
+	if p.HasSearch {
+		searchPagesGap = s.M.TableGap(ctx, site.ID, "gsc_daily_pages", p.SearchRange)
+		queriesGap = s.M.TableGap(ctx, site.ID, "gsc_daily_queries", p.SearchRange)
+	}
+	v := pageAnalysisView{Site: site, Ranges: period.Keys[2:], Range: rg, P: p, QueriesComparable: p.HasSearch && queriesGap == ""}
 	v.Tiles = []metrics.Tile{
-		{Label: "浏览", Tip: "这个页面被浏览的次数", Kind: "count", Better: 1, Cur: p.Views, Prev: p.PrevViews, HasVal: true},
-		{Label: "平均停留", Tip: "每次浏览平均真正在看页面的时间", Kind: "dur", Better: 1, Cur: p.Dwell, Prev: p.PrevDwell, HasVal: p.Views > 0},
-		{Label: "作为入口", Tip: "有多少次访问是从这个页面进入网站的", Kind: "count", Better: 1, Cur: p.Entries, Prev: p.PrevEntries, HasVal: true},
-		{Label: "认真阅读比例", Tip: "从这个页面进来的访问里，停留超过 10 秒或看了 2 页以上的占比", Kind: "pct", Better: 1, Cur: p.EngRate, Prev: p.PrevEngRate, HasVal: p.Entries > 0},
-		{Label: "搜索点击", Tip: "在 Google 搜索结果里点到这个页面的次数", Kind: "count", Better: 1, Cur: p.Clicks, Prev: p.PrevClicks, HasVal: p.HasSearch, Note: "没有搜索数据"},
-		{Label: "搜索曝光", Tip: "这个页面出现在 Google 搜索结果里的次数", Kind: "count", Better: 1, Cur: p.Impr, Prev: p.PrevImpr, HasVal: p.HasSearch, Note: "没有搜索数据"},
-		{Label: "点击率", Tip: "搜索点击 ÷ 搜索曝光", Kind: "pct", Better: 1, Cur: ratio0(p.Clicks, p.Impr), Prev: ratio0(p.PrevClicks, p.PrevImpr), HasVal: p.Impr > 0, Note: "没有搜索数据"},
-		{Label: "平均排名", Tip: "在 Google 搜索结果中的平均位置，数字越小越靠前", Kind: "pos", Better: -1, Cur: p.Pos, Prev: p.PrevPos, HasVal: p.Impr > 0, Note: "没有搜索数据"},
+		{Label: "浏览", Tip: "这个页面被浏览的次数", Kind: "count", Better: 1, Cur: p.Views, Prev: p.PrevViews, HasVal: true, NoCompare: pagesGap != "", GapNote: pagesGap},
+		{Label: "平均停留", Tip: "每次浏览平均真正在看页面的时间", Kind: "dur", Better: 1, Cur: p.Dwell, Prev: p.PrevDwell, HasVal: p.Views > 0, NoCompare: pagesGap != "", GapNote: pagesGap},
+		{Label: "作为入口", Tip: "有多少次访问是从这个页面进入网站的", Kind: "count", Better: 1, Cur: p.Entries, Prev: p.PrevEntries, HasVal: true, NoCompare: landingGap != "", GapNote: landingGap},
+		{Label: "认真阅读比例", Tip: "从这个页面进来的访问里，停留超过 10 秒或看了 2 页以上的占比", Kind: "pct", Better: 1, Cur: p.EngRate, Prev: p.PrevEngRate, HasVal: p.Entries > 0, NoCompare: landingGap != "", GapNote: landingGap},
+		{Label: "搜索点击", Tip: "在 Google 搜索结果里点到这个页面的次数", Kind: "count", Better: 1, Cur: p.Clicks, Prev: p.PrevClicks, HasVal: p.HasSearch, NoCompare: p.HasSearch && searchPagesGap != "", GapNote: searchPagesGap, Note: "没有搜索数据"},
+		{Label: "搜索曝光", Tip: "这个页面出现在 Google 搜索结果里的次数", Kind: "count", Better: 1, Cur: p.Impr, Prev: p.PrevImpr, HasVal: p.HasSearch, NoCompare: p.HasSearch && searchPagesGap != "", GapNote: searchPagesGap, Note: "没有搜索数据"},
+		{Label: "点击率", Tip: "搜索点击 ÷ 搜索曝光", Kind: "pct", Better: 1, Cur: ratio0(p.Clicks, p.Impr), Prev: ratio0(p.PrevClicks, p.PrevImpr), HasVal: p.Impr > 0, NoCompare: p.HasSearch && searchPagesGap != "", GapNote: searchPagesGap, Note: "没有搜索数据"},
+		{Label: "平均排名", Tip: "在 Google 搜索结果中的平均位置，数字越小越靠前", Kind: "pos", Better: -1, Cur: p.Pos, Prev: p.PrevPos, HasVal: p.Impr > 0, NoCompare: p.HasSearch && searchPagesGap != "", GapNote: searchPagesGap, Note: "没有搜索数据"},
 	}
 	v.Chart = chartJSON(p.Series, "", "浏览", "count")
 	v.Chart.Axes, v.Chart.Zero = true, true

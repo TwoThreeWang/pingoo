@@ -137,4 +137,7 @@ func TestMailTemplate(t *testing.T) {
 	if !strings.Contains(h, ">直接回复这封邮件就能回复用户。</p>") || strings.Contains(h, "请勿直接回复") || !strings.HasSuffix(fb.Text(), "直接回复这封邮件就能回复用户。") {
 		t.Errorf("反馈邮件的落款不对：%s", h)
 	}
+	if !isBatchKind("digest") || !isBatchKind("plan_expiring") || isBatchKind("register") || isBatchKind("reset") {
+		t.Error("isBatchKind classification mismatch")
+	}
 }

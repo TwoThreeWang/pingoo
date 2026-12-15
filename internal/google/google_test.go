@@ -73,8 +73,11 @@ func TestRunReportPaginates(t *testing.T) {
 		_, _ = w.Write([]byte(sb.String()))
 	})
 	rep, err := c.RunReport(context.Background(), "properties/1", ReportRequest{Dimensions: []string{"pagePath"}, Metrics: []string{"screenPageViews"}})
-	if err != nil || len(rep.Rows) != 30000 || calls.Load() != 2 {
-		t.Fatalf("应该分两页拿全 30000 行: rows=%d calls=%d err=%v", len(rep.Rows), calls.Load(), err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Rows) != 30000 || calls.Load() != 2 {
+		t.Fatalf("应该分两页拿全 30000 行: rows=%d calls=%d", len(rep.Rows), calls.Load())
 	}
 }
 
@@ -159,5 +162,29 @@ func TestAdSenseLinks(t *testing.T) {
 	}
 	if _, err := NewWithHTTP(http.DefaultClient, Endpoints{}).AdSenseLinks(context.Background(), "properties/1"); !errors.Is(err, ErrNoEndpoint) {
 		t.Fatalf("没配地址时应返回 ErrNoEndpoint：%v", err)
+	}
+}
+
+func TestReportRejectsIncompleteData(t *testing.T) {
+	for name, payload := range map[string]string{
+		"missing metric":    `{"rows":[{"dimensionValues":[{"value":"20261207"}]}]}`,
+		"missing dimension": `{"rows":[{"metricValues":[{"value":"42"}]}]}`,
+		"bad number":        `{"rows":[{"dimensionValues":[{"value":"20261207"}],"metricValues":[{"value":"NaN"}]}]}`,
+		"truncated page":    `{"rowCount":2,"rows":[{"dimensionValues":[{"value":"20261207"}],"metricValues":[{"value":"42"}]}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := client(t, func(w http.ResponseWriter, r *http.Request) {
+				var req struct{ Offset int }
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				if req.Offset > 0 {
+					_, _ = w.Write([]byte(`{"rowCount":2,"rows":[]}`))
+					return
+				}
+				_, _ = w.Write([]byte(payload))
+			})
+			if _, err := c.RunReport(context.Background(), "properties/1", ReportRequest{Dimensions: []string{"date"}, Metrics: []string{"totalAdRevenue"}}); err == nil {
+				t.Fatal("残缺的响应不能作为完整数据返回")
+			}
+		})
 	}
 }

@@ -27,7 +27,7 @@
 {{end}}
 {{end}}
 
-{{define "sev-counts"}}{{$c := 0}}{{$w := 0}}{{range .}}{{if eq .Severity "critical"}}{{$c = add $c 1}}{{end}}{{if eq .Severity "warn"}}{{$w = add $w 1}}{{end}}{{end}}{{if $c}}紧急 {{$c}}{{end}}{{if and $c $w}} · {{end}}{{if $w}}注意 {{$w}}{{end}}{{if and (not $c) (not $w)}}没有紧急事项{{end}}{{end}}
+{{define "sev-counts"}}{{$c := 0}}{{$w := 0}}{{$ch := 0}}{{range .}}{{if eq .Severity "critical"}}{{$c = add $c 1}}{{end}}{{if eq .Severity "warn"}}{{$w = add $w 1}}{{end}}{{if eq .Severity "chance"}}{{$ch = add $ch 1}}{{end}}{{end}}{{if $c}}紧急 {{$c}}{{end}}{{if and $c (or $w $ch)}} · {{end}}{{if $w}}注意 {{$w}}{{end}}{{if and $w $ch}} · {{end}}{{if $ch}}机会 {{$ch}}{{end}}{{if and (not $c) (not $w) (not $ch)}}没有紧急事项{{end}}{{end}}
 
 {{define "insight-wait"}}<div class="loading-block"><div class="skel" style="width:80%;height:26px"></div><div class="skel" style="width:55%;height:26px"></div><div class="skel" style="width:90%"></div><div class="skel" style="width:70%"></div></div>{{end}}
 
@@ -49,7 +49,7 @@
   </details>
   {{end}}
   {{if eq .Insight.Model "本地统计"}}
-  <div class="ins-local"><span>AI 分析未完成，已展示本地统计，本次未扣积分。{{if .RetryPaused}}连续失败，已暂停自动重试。{{end}}</span>
+  <div class="ins-local"><span>AI 分析未完成，已展示本地统计，本次未计入次数。{{if .RetryPaused}}连续失败，已暂停自动重试。{{end}}</span>
     {{if and (not .Running) (not .NoAI)}}{{template "insight-retry" .}}{{end}}
   </div>
   {{end}}
@@ -57,11 +57,14 @@
 
 {{define "overview-insight"}}
 <div {{if .Running}}hx-get="{{.PollURL}}" hx-trigger="every 3s" hx-swap="outerHTML"{{end}}>
-  {{if and .NoAI (not .Content.Headline)}}
+  {{if .Running}}
+    <div class="kicker mono"><span class="dia"></span>{{.Range.Kicker}}摘要 · AI 正在查数据、写简报，大约 30 秒</div>
+    {{template "insight-wait"}}
+  {{else if and .NoAI (not .Content.Headline)}}
     <div class="kicker mono"><span class="dia"></span>{{.Range.Kicker}}摘要</div>
     <h1 class="headline">AI 简报会告诉你这段时间最该先做什么。</h1>
     <p class="lede">{{.AIMsg}} 下面的数字和“需要关注”不依赖 AI，已经可以用了。</p>
-    {{if not (contains .AIMsg "演示")}}<div class="lead-acts"><a class="act main" href="/settings#ai">AI 与积分 <span class="arr">→</span></a></div>{{end}}
+    {{if not (contains .AIMsg "演示")}}<div class="lead-acts"><a class="act main" href="/settings#ai">套餐与 AI <span class="arr">→</span></a></div>{{end}}
   {{else if .Content.Headline}}
     {{template "insight-meta" .}}
     <h1 class="headline">{{.Content.Headline}}</h1>
@@ -71,9 +74,6 @@
       <a class="act" href="/chat">追问 AI <span class="arr">→</span></a>
     </div>
     {{template "insight-details" .}}
-  {{else if .Running}}
-    <div class="kicker mono"><span class="dia"></span>{{.Range.Kicker}}摘要 · AI 正在查数据、写简报，大约 30 秒</div>
-    {{template "insight-wait"}}
   {{else if .Manual}}
     <div class="kicker mono"><span class="dia"></span>{{.Range.Kicker}}摘要</div>
     <h1 class="headline">这段时间还没有 AI 简报。</h1>

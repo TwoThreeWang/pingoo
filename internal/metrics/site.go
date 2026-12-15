@@ -10,15 +10,17 @@ import (
 
 // Tile 是详情页的一个核心指标。
 type Tile struct {
-	Key    string
-	Label  string
-	Tip    string
-	Kind   string // count / pct / dur / dec / pos
-	Better int    // 1 越大越好，-1 越小越好，0 无好坏
-	Cur    float64
-	Prev   float64
-	HasVal bool
-	Note   string // 无数据时的说明
+	Key       string
+	Label     string
+	Tip       string
+	Kind      string // count / pct / dur / dec / pos
+	Better    int    // 1 越大越好，-1 越小越好，0 无好坏
+	Cur       float64
+	Prev      float64
+	HasVal    bool
+	NoCompare bool   // true 表示本期或对比期明细/汇总不完整，不展示变化幅度
+	GapNote   string // 精确缺失说明（如「本期数据不完整」「对比期数据不完整」）
+	Note      string // 无数据时的说明
 }
 
 var tileDefs = []Tile{
@@ -63,26 +65,46 @@ func TileDef(key string) (Tile, bool) {
 
 // Tiles 计算核心指标的本期和对比期。
 func (m *Svc) Tiles(ctx context.Context, site store.Site, r period.Range) []Tile {
-	cur, prev := m.Totals(ctx, site, r)
+	hasGA := site.Demo || site.GAProperty != "" || !m.GALatest(ctx, site.ID).IsZero()
+	var cur, prev Totals
+	var gaGap string
+	var gaNoCmp bool
+	if hasGA {
+		cur, prev = m.Totals(ctx, site, r)
+		gaGap = m.TotalsGap(ctx, site.ID, r, cur, prev)
+		gaNoCmp = gaGap != ""
+	}
 	out := make([]Tile, 0, len(tileDefs))
 	for _, d := range tileDefs {
 		t := d
 		t.HasVal = true
+		if d.Key != "sc" && d.Key != "pos" && !hasGA {
+			t.HasVal = false
+			t.Note = "未连接 Google Analytics"
+			if r.Live && d.Key != "v" && d.Key != "sc" && d.Key != "pos" {
+				// 分时表仅保存访客数与会话，其余指标在“今天”模式下没有对比基线
+				t.Prev = 0
+				t.NoCompare = true
+				t.GapNote = "对比期无分时明细"
+			}
+			out = append(out, t)
+			continue
+		}
 		switch d.Key {
 		case "v":
-			t.Cur, t.Prev = float64(cur.Users), float64(prev.Users)
+			t.Cur, t.Prev, t.NoCompare, t.GapNote = float64(cur.Users), float64(prev.Users), gaNoCmp, gaGap
 		case "pv":
-			t.Cur, t.Prev = float64(cur.PV), float64(prev.PV)
+			t.Cur, t.Prev, t.NoCompare, t.GapNote = float64(cur.PV), float64(prev.PV), gaNoCmp, gaGap
 		case "newShare":
-			t.Cur, t.Prev = cur.NewShare(), prev.NewShare()
+			t.Cur, t.Prev, t.NoCompare, t.GapNote = cur.NewShare(), prev.NewShare(), gaNoCmp, gaGap
 		case "ret":
-			t.Cur, t.Prev = float64(cur.Returning()), float64(prev.Returning())
+			t.Cur, t.Prev, t.NoCompare, t.GapNote = float64(cur.Returning()), float64(prev.Returning()), gaNoCmp, gaGap
 		case "ppv":
-			t.Cur, t.Prev = cur.PPV(), prev.PPV()
+			t.Cur, t.Prev, t.NoCompare, t.GapNote = cur.PPV(), prev.PPV(), gaNoCmp, gaGap
 		case "dur":
-			t.Cur, t.Prev = cur.AvgDur(), prev.AvgDur()
+			t.Cur, t.Prev, t.NoCompare, t.GapNote = cur.AvgDur(), prev.AvgDur(), gaNoCmp, gaGap
 		case "eng":
-			t.Cur, t.Prev = cur.EngRate(), prev.EngRate()
+			t.Cur, t.Prev, t.NoCompare, t.GapNote = cur.EngRate(), prev.EngRate(), gaNoCmp, gaGap
 		case "sc", "pos":
 			latest := m.GSCLatest(ctx, site.ID)
 			if r.Hourly || latest.IsZero() || site.GSCSite == "" && !site.Demo {
@@ -94,14 +116,27 @@ func (m *Svc) Tiles(ctx context.Context, site store.Site, r period.Range) []Tile
 				break
 			}
 			cr := r.ClampEnd(latest)
+			if cr.Days <= 0 {
+				t.HasVal, t.Note = false, "本期暂无搜索数据"
+				break
+			}
+			cr = SearchWindow(r, cr)
+			gscGap := m.TableGap(ctx, site.ID, "gsc_daily", cr)
+			t.NoCompare, t.GapNote = gscGap != "", gscGap
 			var c1, i1, p1, c2, i2, p2 float64
-			_ = m.Store.Pool.QueryRow(ctx, `SELECT
+			var hasCurrent bool
+			err := m.Store.Pool.QueryRow(ctx, `SELECT
+				count(*) FILTER (WHERE date BETWEEN $2 AND $3) > 0,
 				coalesce(sum(clicks) FILTER (WHERE date BETWEEN $2 AND $3),0), coalesce(sum(impressions) FILTER (WHERE date BETWEEN $2 AND $3),0),
 				coalesce(sum(pos_x_impr) FILTER (WHERE date BETWEEN $2 AND $3),0),
 				coalesce(sum(clicks) FILTER (WHERE date BETWEEN $4 AND $5),0), coalesce(sum(impressions) FILTER (WHERE date BETWEEN $4 AND $5),0),
 				coalesce(sum(pos_x_impr) FILTER (WHERE date BETWEEN $4 AND $5),0)
 				FROM gsc_daily WHERE site_id=$1 AND date BETWEEN $4 AND $3`, site.ID, cr.Start, cr.End, cr.PrevStart, cr.PrevEnd).
-				Scan(&c1, &i1, &p1, &c2, &i2, &p2)
+				Scan(&hasCurrent, &c1, &i1, &p1, &c2, &i2, &p2)
+			if err != nil || !hasCurrent {
+				t.HasVal, t.Note = false, "本期暂无搜索数据"
+				break
+			}
 			if d.Key == "sc" {
 				t.Cur, t.Prev = c1, c2
 			} else {
@@ -111,6 +146,12 @@ func (m *Svc) Tiles(ctx context.Context, site store.Site, r period.Range) []Tile
 					t.Note = "暂无搜索曝光"
 				}
 			}
+		}
+		if r.Live && d.Key != "v" && d.Key != "sc" && d.Key != "pos" {
+			// 分时表仅保存访客数与会话，其余指标在“今天”模式下没有对比基线
+			t.Prev = 0
+			t.NoCompare = true
+			t.GapNote = "对比期无分时明细"
 		}
 		out = append(out, t)
 	}
@@ -147,7 +188,7 @@ func (m *Svc) MetricSeries(ctx context.Context, site store.Site, r period.Range,
 	}
 	if e[0] == "gsc_daily" {
 		if latest := m.GSCLatest(ctx, site.ID); !latest.IsZero() {
-			r = r.ClampEnd(latest)
+			r = SearchWindow(r, r.ClampEnd(latest))
 		}
 	}
 	return m.DailySeries(ctx, site.ID, r, e[0], e[1])

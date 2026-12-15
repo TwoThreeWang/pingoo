@@ -10,7 +10,7 @@
       {{if $d.HasDemo}}<form method="post" action="/demo"><button class="btn" type="submit">先看看演示</button></form>{{end}}
       <a class="act" href="/login">已有账号？登录 <span class="arr">→</span></a>{{end}}
     </div>
-    {{if gt $d.Bonus 0}}<p class="note">新注册送 {{num $d.Bonus}} 积分，够先体验几次 AI 洞察和问答。</p>{{end}}
+    {{if not $d.SelfHosted}}<p class="note">免费版即可接入 {{($d.Plans.Get "free").Sites}} 个网站，包含每日邮件简报和每月 {{($d.Plans.Get "free").MonthlyCalls}} 次 AI 分析。</p>{{end}}
   </section>
 
   <section class="wrap pub-sec" id="features">
@@ -32,6 +32,7 @@
     </ol>
   </section>
 
+  {{if not $d.SelfHosted}}
   <section class="wrap pub-sec" id="pricing">
     <div class="sec-h"><h2>价格</h2></div>
     {{$cfg := $d.Plans}}{{$u := .User}}
@@ -39,13 +40,13 @@
       {{range $cfg.List}}<article class="price-card{{if eq .ID "basic"}} featured{{end}}">
         {{if eq .ID "basic"}}<span class="price-badge">推荐</span>{{end}}
         <div class="price-name">{{.Name}}</div>
-        <p class="price-tag">{{if eq .ID "free"}}先连一个网站，看看 Pingoo 能帮你什么{{else if eq .ID "basic"}}个人站长：几个网站一起看，每天早上收简报{{else}}认真做流量：数据留得更久，能和去年同期比{{end}}</p>
+        <p class="price-tag">{{if eq .ID "free"}}接入最多 {{.Sites}} 个网站，含每日邮件简报与 {{num .MonthlyCalls}} 次/月 AI{{else if eq .ID "basic"}}个人站长与小站群：{{.Sites}} 个网站、{{keepText .DetailDays}}明细与 {{num .MonthlyCalls}} 次/月 AI{{else}}深度增长：{{.Sites}} 个网站、{{keepText .TotalDays}}趋势{{if .CanYoY 7}}（可同比）{{end}}与 {{num .MonthlyCalls}} 次/月 AI{{end}}</p>
         <div class="price-amount">
           {{if not .Paid}}<span class="num">免费</span>
           {{else if gt .Price 0.0}}<span class="cur">{{$cfg.Currency}}</span><span class="num">{{trimFloat .Price}}</span><span class="per">/ 月</span>
           {{else}}<span class="num sm">付费套餐</span>{{end}}
         </div>
-        {{if not .Paid}}{{if and $u (not $u.Demo)}}<a class="btn" href="/overview">进入 Pingoo</a>{{else}}<a class="btn" href="/register">免费注册</a>{{end}}
+        {{if not .Paid}}{{if and $u (not $u.Demo)}}<a class="btn" href="/overview">进入 Pingoo</a>{{else if $d.SignupOpen}}<a class="btn" href="/register">免费注册</a>{{else}}<a class="btn" href="/login">登录</a>{{end}}
         {{else if .BuyURL}}<a class="btn {{if eq .ID "basic"}}dark{{end}}" href="{{.BuyURL}}" target="_blank" rel="noopener">购买{{.Name}}</a>
         {{else}}<a class="btn {{if eq .ID "basic"}}dark{{end}}" href="{{if and $u (not $u.Demo)}}/settings#ai{{else}}/register{{end}}">{{if and $u (not $u.Demo)}}在设置里升级{{else}}注册后升级{{end}}</a>{{end}}
         <ul class="price-feats">
@@ -55,13 +56,18 @@
           <li class="{{if not (.CanYoY 7)}}off{{end}}">和去年同期对比</li>
           <li class="{{if not .Digest}}off{{end}}">每天早上的邮件简报</li>
           <li class="{{if not (gt .SyncHours 0)}}off{{end}}">每 {{if gt .SyncHours 0}}{{.SyncHours}}{{else}}12{{end}} 小时刷新数据</li>
-          <li>{{if gt .MonthlyCredits 0}}每月送 {{num .MonthlyCredits}} AI 积分{{else}}AI 按积分使用，随时充值{{end}}</li>
+          <li>每月 {{num .MonthlyCalls}} 次 AI 分析（洞察 / 诊断 / 问答 / 报告）</li>
         </ul>
       </article>{{end}}
     </div>
-    <p class="note" style="margin-top:16px">每个套餐都有：每天自动同步 GA 和 Search Console、全部网站概览、网站详情和单页分析、“需要关注”提醒、健康检查。AI 洞察、诊断、问答、周报月报在所有套餐里都按实际用量扣积分（同样的价格），任务失败全额退回；积分不过期，不够了随时用卡密充值。</p>
-    <p class="note" style="margin-top:12px">每个模型的价格、一次洞察大概用多少积分，见<a class="tlink" href="/help#credits">帮助 → 积分怎么算</a>。</p>
+    <p class="note" style="margin-top:16px">每个套餐都包含：每天自动同步 GA 和 Search Console、涨流量与收入机会清单、异常提醒、健康检查与每日邮件简报。AI 次数按自然月重置，任务未成功不会扣减次数。</p>
   </section>
+  {{else}}
+  <section class="wrap pub-sec">
+    <div class="sec-h"><h2>自部署完整版</h2></div>
+    <p class="say" style="margin-top:14px">当前实例运行在自部署模式下，不限接入网站数量，也不限制 AI 分析次数；数据与密钥完全保存在你自己的服务器中。</p>
+  </section>
+  {{end}}
 
   <section class="wrap pub-sec">
     <div class="sec-h"><h2>你的数据</h2></div>

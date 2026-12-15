@@ -2,8 +2,10 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
+	"sync"
 	"testing"
 	"time"
 
@@ -80,8 +82,8 @@ func TestSiteRoundTripAndReset(t *testing.T) {
 		t.Fatalf("site=%+v err=%v", site, err)
 	}
 	site.SignalLevel = "low"
-	if err := s.UpdateSite(ctx, site); err != nil {
-		t.Fatal(err)
+	if changed, err := s.UpdateSite(ctx, site); err != nil || changed {
+		t.Fatalf("changed=%v err=%v", changed, err)
 	}
 	if got, _ := s.Site(ctx, id); got.SignalLevel != "low" {
 		t.Fatalf("灵敏度没存上: %q", got.SignalLevel)
@@ -149,7 +151,7 @@ func TestReportAttemptsCleanupPrune(t *testing.T) {
 	siteID, _ := s.CreateSite(ctx, Site{Name: "A", Timezone: "UTC"})
 	exec(t, s, `INSERT INTO sync_runs(site_id,source,started_at) VALUES($1,'ga',now()-interval '100 days'),($1,'ga',now()-interval '10 days')`, siteID)
 	exec(t, s, `INSERT INTO ledger(user_id,kind,model,prompt_tokens,completion_tokens,created_at) VALUES(1,'chat','m',1,1,now()-interval '500 days'),(1,'chat','m',300,200,now()),
-		(1,'redeem','',0,0,now()-interval '500 days')`)
+		(1,'plan','',0,0,now()-interval '500 days')`)
 	exec(t, s, `INSERT INTO insights(user_id,site_id,range_key,period_start,period_end,status,created_at) VALUES
 		(1,$1,'d28',current_date,current_date,'done',now()-interval '60 days'),
 		(1,$1,'d28',current_date,current_date,'done',now()-interval '40 days'),
@@ -216,8 +218,8 @@ func TestMutedSignals(t *testing.T) {
 	}
 }
 
-// 套餐卡密：开通送当月积分；同档续期只延长；有效期内升级按价格折算剩余天数；每 30 天发一次积分，不重复发。
-func TestPlanCodesAndMonthlyCredits(t *testing.T) {
+// 套餐卡密与每月 AI 次数配额：开通切换套餐、同档续期延长、升级按价格折算剩余天数；自部署模式不限制站点与次数。
+func TestPlanCodesAndMonthlyQuota(t *testing.T) {
 	s := newStore(t)
 	ctx := userCtx()
 	cfg := DefaultPlans()
@@ -229,7 +231,7 @@ func TestPlanCodesAndMonthlyCredits(t *testing.T) {
 	}
 	redeem := func(plan string, days int) RedeemResult {
 		t.Helper()
-		codes, err := s.CreateCodes(ctx, 1, 0, plan, days, "t", nil)
+		codes, err := s.CreateCodes(ctx, 1, plan, days, "t", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -240,20 +242,20 @@ func TestPlanCodesAndMonthlyCredits(t *testing.T) {
 		return res
 	}
 	daysLeft := func(e time.Time) float64 { return time.Until(e).Hours() / 24 }
-	if s.PlanOf(ctx, 1).ID != PlanFree {
-		t.Fatal("新用户是免费版")
+	if s.PlanOf(ctx, 1).ID != PlanFree || s.PlanOf(ctx, 1).Sites != 3 || !s.PlanOf(ctx, 1).Digest {
+		t.Fatalf("新用户是免费版(3站+每日简报): %+v", s.PlanOf(ctx, 1))
 	}
 	res := redeem(PlanBasic, 30)
-	if res.Plan != PlanBasic || res.Granted != 500 || math.Abs(daysLeft(res.Expires)-30) > 0.01 || count(t, s, `SELECT credits FROM users WHERE id=1`) != 500 {
+	if res.Plan != PlanBasic || res.MonthlyCalls != 150 || math.Abs(daysLeft(res.Expires)-30) > 0.01 {
 		t.Fatalf("开通基础版：%+v", res)
 	}
 	res = redeem(PlanBasic, 30)
-	if res.Granted != 0 || math.Abs(daysLeft(res.Expires)-60) > 0.01 {
-		t.Fatalf("续期只延长、不再送积分：%+v", res)
+	if math.Abs(daysLeft(res.Expires)-60) > 0.01 {
+		t.Fatalf("续期延长天数不对：%+v", res)
 	}
 	// 基础版剩 60 天（价值 60×10），加 30 天专业版（30×30）→ 按专业版价格折成 (600+900)/30 = 50 天
 	res = redeem(PlanPro, 30)
-	if res.Plan != PlanPro || res.Granted != 2000 || math.Abs(daysLeft(res.Expires)-50) > 0.01 {
+	if res.Plan != PlanPro || res.MonthlyCalls != 600 || math.Abs(daysLeft(res.Expires)-50) > 0.01 {
 		t.Fatalf("升级专业版：%+v（剩 %.2f 天）", res, daysLeft(res.Expires))
 	}
 	// 专业版有效期内用基础版卡密：30 天基础版折成 10 天专业版
@@ -261,33 +263,33 @@ func TestPlanCodesAndMonthlyCredits(t *testing.T) {
 	if res.Plan != PlanPro || math.Abs(daysLeft(res.Expires)-60) > 0.01 {
 		t.Fatalf("低档卡密折算进高档：%+v", res)
 	}
-	if s.PlanOf(ctx, 1).Sites != 20 {
-		t.Error("专业版 20 个网站")
-	}
-	// 每月积分：还没满 30 天不发；满了发一次，同时调两次也只发一次
-	if n := s.GrantMonthly(ctx); n != 0 {
-		t.Errorf("刚发过，不应该再发: %d", n)
-	}
-	exec(t, s, `UPDATE users SET plan_credits_at = now() - interval '31 days' WHERE id=1`)
-	before := count(t, s, `SELECT credits FROM users WHERE id=1`)
-	if n := s.GrantMonthly(ctx) + s.GrantMonthly(ctx); n != 1 || count(t, s, `SELECT credits FROM users WHERE id=1`) != before+2000 {
-		t.Errorf("满 30 天应该只发一次 2000 积分: n=%d", n)
+	if s.PlanOf(ctx, 1).Sites != 30 {
+		t.Error("专业版 30 个网站")
 	}
 	// 到期：功能回到免费版，数据保留按原套餐再算 7 天
 	exec(t, s, `UPDATE users SET plan_expires_at = now() - interval '1 day' WHERE id=1`)
 	u, _ := s.User(ctx, 1)
-	if u.PlanID(time.Now()) != PlanFree || u.RetentionPlanID(time.Now()) != PlanPro || s.GrantMonthly(ctx) != 0 {
-		t.Error("到期后功能按免费版、数据宽限期内按专业版，也不再发积分")
+	if u.PlanID(time.Now()) != PlanFree || u.RetentionPlanID(time.Now()) != PlanPro {
+		t.Error("到期后功能按免费版、数据宽限期内按专业版")
 	}
-	// 超出网站数的按列表顺序暂停
+	// 超出网站数的按列表顺序暂停（免费版 3 站）
 	free := s.PlanOf(ctx, 1)
-	a, _ := s.CreateSite(ctx, Site{Name: "A", Timezone: "UTC"})
-	b2, _ := s.CreateSite(ctx, Site{Name: "B", Timezone: "UTC"})
-	sa, _ := s.Site(ctx, a)
-	sb, _ := s.Site(ctx, b2)
-	if free.Paused(sa) || !free.Paused(sb) {
-		t.Errorf("免费版只保留排在前面的 1 个网站: rank a=%d b=%d", sa.Rank, sb.Rank)
+	var ids []int64
+	for i := 0; i < 4; i++ {
+		id, _ := s.CreateSite(ctx, Site{Name: fmt.Sprintf("S%d", i), Timezone: "UTC"})
+		ids = append(ids, id)
 	}
+	s3, _ := s.Site(ctx, ids[2])
+	s4, _ := s.Site(ctx, ids[3])
+	if free.Paused(s3) || !free.Paused(s4) {
+		t.Errorf("免费版保留前 3 个网站: rank3=%d rank4=%d", s3.Rank, s4.Rank)
+	}
+	// 自部署模式：不限制站点数和 AI 次数
+	s.SelfHosted = true
+	if sh := s.PlanOf(ctx, 1); sh.ID != PlanPro || sh.Sites < 100000 || sh.Paused(s4) {
+		t.Errorf("自部署模式应放开全部网站和专业版能力: %+v", sh)
+	}
+	s.SelfHosted = false
 	if err := s.SavePlans(ctx, PlanConfig{Currency: "$", Plans: map[string]Plan{PlanFree: {Name: "免费版", Sites: 1, DetailDays: 30, TotalDays: 20}}}); err == nil {
 		t.Error("缺档或者每日总数比明细短的设置应该拒绝")
 	}
@@ -337,7 +339,7 @@ func TestLedgerPage(t *testing.T) {
 			if i > 0 && r.ID >= rows[i-1].ID {
 				t.Fatalf("同一页必须按 id 倒序：%d 在 %d 之后", r.ID, rows[i-1].ID)
 			}
-			if r.Credits == 999 {
+			if r.Cost == -999 {
 				t.Fatal("串到了别的用户的流水")
 			}
 			seen = append(seen, r.ID)
@@ -374,9 +376,15 @@ func TestUsersListAndDigestUsers(t *testing.T) {
 	admin := testdb.User(t, s.Pool, "admin@pingoo.test")
 	exec(t, s, `UPDATE users SET is_admin=true WHERE id=$1`, admin)
 	free := testdb.User(t, s.Pool, "free@pingoo.test")
+	noSite := testdb.User(t, s.Pool, "nosite@pingoo.test")
+	for _, uid := range []int64{1, admin, free} {
+		if _, err := s.CreateSite(WithUser(ctx, uid), Site{Name: "S", Timezone: "UTC"}); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	list, err := s.Users(ctx, "", 100)
-	if err != nil || len(list) != 3 {
+	if err != nil || len(list) != 4 {
 		t.Fatalf("用户列表: %d 个, err=%v", len(list), err)
 	}
 	for _, u := range list {
@@ -386,14 +394,199 @@ func TestUsersListAndDigestUsers(t *testing.T) {
 	}
 
 	got := map[int64]bool{}
-	users, err := s.DigestUsers(ctx)
+	targets, err := s.DigestUsers(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, u := range users {
-		got[u.ID] = true
+	for _, x := range targets {
+		got[x.User.ID] = true
 	}
-	if !got[1] || !got[admin] || got[free] {
-		t.Errorf("简报名单应该有付费用户和管理员、没有免费用户: %v", got)
+	if !got[1] || !got[admin] || !got[free] || got[noSite] {
+		t.Errorf("简报名单应包含有网站的活跃非演示用户、跳过无网站用户: %v", got)
+	}
+}
+
+func TestCreateSiteWithinLimitConcurrent(t *testing.T) {
+	s := newStore(t)
+	ctx := userCtx()
+	for i := 0; i < 2; i++ {
+		if _, err := s.CreateSiteWithinLimit(ctx, Site{Name: fmt.Sprintf("S%d", i), Timezone: "UTC"}, 3); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var wg sync.WaitGroup
+	var ok, limited int
+	var mu sync.Mutex
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, err := s.CreateSiteWithinLimit(ctx, Site{Name: fmt.Sprintf("C%d", i), Timezone: "UTC"}, 3)
+			mu.Lock()
+			if err == nil {
+				ok++
+			} else if errors.Is(err, ErrSiteLimit) {
+				limited++
+			}
+			mu.Unlock()
+		}(i)
+	}
+	wg.Wait()
+	if ok != 1 || limited != 3 || s.SiteCount(ctx) != 3 {
+		t.Fatalf("并发创建应严格卡在上限 3: ok=%d limited=%d count=%d", ok, limited, s.SiteCount(ctx))
+	}
+}
+
+func TestCreateSiteWithinLimitDuplicateGAProperty(t *testing.T) {
+	s := newStore(t)
+	ctx := userCtx()
+	var wg sync.WaitGroup
+	var ok, dup int
+	var mu sync.Mutex
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, err := s.CreateSiteWithinLimit(ctx, Site{Name: fmt.Sprintf("Dup%d", i), GAProperty: "properties/12345", Timezone: "UTC"}, 10)
+			mu.Lock()
+			if err == nil {
+				ok++
+			} else if errors.Is(err, ErrDuplicateSite) {
+				dup++
+			}
+			mu.Unlock()
+		}(i)
+	}
+	wg.Wait()
+	if ok != 1 || dup != 3 || s.SiteCount(ctx) != 1 {
+		t.Fatalf("并发导入相同 GA 媒体资源只能建站 1 次: ok=%d dup=%d count=%d", ok, dup, s.SiteCount(ctx))
+	}
+}
+
+func TestUpdateSiteDuplicateGAPropertyAndResetData(t *testing.T) {
+	s := newStore(t)
+	ctx := userCtx()
+	if _, err := s.CreateSiteWithinLimit(ctx, Site{Name: "A", GAProperty: "properties/1", Timezone: "UTC"}, 10); err != nil {
+		t.Fatal(err)
+	}
+	id2, err := s.CreateSiteWithinLimit(ctx, Site{Name: "B", GAProperty: "properties/2", GSCSite: "sc-domain:b.com", Timezone: "UTC"}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(t, s, `INSERT INTO ga_daily(site_id,date,active_users,new_users,returning_users,sessions,engaged_sessions,page_views,engagement_seconds) VALUES($1,current_date-1,10,5,5,10,8,20,100)`, id2)
+	exec(t, s, `INSERT INTO ga_daily_ads(site_id,date,path,revenue) VALUES($1,current_date-1,'/p',1.5)`, id2)
+	exec(t, s, `INSERT INTO sync_state(site_id,source,status) VALUES($1,'gsc_hist','ok')`, id2)
+
+	_, err = s.UpdateSite(ctx, Site{ID: id2, Name: "B", GAProperty: "properties/1", GSCSite: "sc-domain:b.com", Timezone: "UTC"})
+	if !errors.Is(err, ErrDuplicateSite) {
+		t.Fatalf("编辑为重复 GA 媒体资源应返回 ErrDuplicateSite，实际: %v", err)
+	}
+	got, _ := s.Site(ctx, id2)
+	if got.GAProperty != "properties/2" {
+		t.Fatalf("被拒绝的更新不应改写 ga_property: %q", got.GAProperty)
+	}
+
+	// 模拟清理旧数据时发生数据库错误：UpdateSite 必须整体回滚，不能只改了站点配置却留下旧数据
+	exec(t, s, `CREATE OR REPLACE FUNCTION fail_ads_del() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'sim cleanup failure'; END; $$ LANGUAGE plpgsql`)
+	exec(t, s, `CREATE TRIGGER trg_fail_ads_del BEFORE DELETE ON ga_daily_ads FOR EACH ROW EXECUTE FUNCTION fail_ads_del()`)
+	if _, err := s.UpdateSite(ctx, Site{ID: id2, Name: "B", GAProperty: "properties/3", GSCSite: "sc-domain:b.com", Timezone: "UTC"}); err == nil {
+		t.Fatal("清理失败时 UpdateSite 必须返回错误")
+	}
+	got, _ = s.Site(ctx, id2)
+	if got.GAProperty != "properties/2" || count(t, s, `SELECT count(*) FROM ga_daily WHERE site_id=$1`, id2) != 1 {
+		t.Fatalf("清理失败应回滚网站配置与已删数据: prop=%q", got.GAProperty)
+	}
+	exec(t, s, `DROP TRIGGER trg_fail_ads_del ON ga_daily_ads; DROP FUNCTION fail_ads_del()`)
+
+	changed, err := s.UpdateSite(ctx, Site{ID: id2, Name: "B", GAProperty: "properties/3", GSCSite: "sc-domain:b2.com", Timezone: "UTC"})
+	if err != nil || !changed {
+		t.Fatalf("切换数据源应成功并返回 changed=true: changed=%v err=%v", changed, err)
+	}
+	if n := count(t, s, `SELECT count(*) FROM ga_daily_ads WHERE site_id=$1`, id2); n != 0 {
+		t.Errorf("切换数据源应原子清理 ga_daily_ads，剩余 %d", n)
+	}
+	if n := count(t, s, `SELECT count(*) FROM sync_state WHERE site_id=$1 AND source='gsc_hist'`, id2); n != 0 {
+		t.Errorf("切换数据源应原子清理 gsc_hist，剩余 %d", n)
+	}
+	if n := count(t, s, `SELECT count(*) FROM ga_daily WHERE site_id=$1`, id2); n != 0 {
+		t.Errorf("切换数据源应原子清理 ga_daily，剩余 %d", n)
+	}
+}
+
+func TestDeleteSiteClearsConversationsAndOverviewInsights(t *testing.T) {
+	s := newStore(t)
+	ctx := userCtx()
+	sid, err := s.CreateSiteWithinLimit(ctx, Site{Name: "S1", GAProperty: "properties/1", Timezone: "UTC"}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	convSite, err := s.CreateConversation(ctx, &sid, "单站问答")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddMessage(ctx, Message{ConversationID: convSite, Role: "user", Content: "hi", Status: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	convAll, err := s.CreateConversation(ctx, nil, "全站问答")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ovID, err := s.CreateInsight(ctx, nil, "d7", time.Now().AddDate(0, 0, -7), time.Now().AddDate(0, 0, -1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FinishInsight(ctx, ovID, map[string]any{"headline": "S1"}, "", "fake", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.DeleteSite(ctx, sid); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, s, `SELECT count(*) FROM conversations WHERE id=$1`, convSite); n != 0 {
+		t.Fatalf("删除网站后专属会话必须一并清理，剩余 %d 条", n)
+	}
+	if n := count(t, s, `SELECT count(*) FROM messages WHERE conversation_id=$1`, convSite); n != 0 {
+		t.Fatalf("删除网站后专属会话消息必须级联删除，剩余 %d 条", n)
+	}
+	if n := count(t, s, `SELECT count(*) FROM conversations WHERE id=$1`, convAll); n != 1 {
+		t.Fatalf("全站会话不应受影响，实际 %d 条", n)
+	}
+	if n := count(t, s, `SELECT count(*) FROM insights WHERE site_id IS NULL AND user_id=$1`, UserID(ctx)); n != 0 {
+		t.Fatalf("删除网站后全站概览洞察缓存必须失效清除，剩余 %d 条", n)
+	}
+}
+
+func TestReserveMailConcurrentCap(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	since := time.Now().Add(-24 * time.Hour)
+	const limit = 6
+	const workers = 12
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var allowed int
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, ok, err := s.ReserveMail(ctx, "digest", fmt.Sprintf("u%d@example.com", i), "127.0.0.1", 0, since, limit)
+			if err != nil {
+				t.Errorf("ReserveMail err: %v", err)
+				return
+			}
+			if ok {
+				mu.Lock()
+				allowed++
+				mu.Unlock()
+			}
+		}(i)
+	}
+	wg.Wait()
+	if allowed != limit {
+		t.Fatalf("并发发信预留上限为 %d，实际放行 %d", limit, allowed)
+	}
+	if n := count(t, s, `SELECT count(*) FROM mail_log`); n != limit {
+		t.Fatalf("并发发信写入行数必须为 %d，实际 %d", limit, n)
 	}
 }

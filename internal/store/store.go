@@ -18,8 +18,9 @@ import (
 var ErrNotFound = errors.New("not found")
 
 type Store struct {
-	Pool *pgxpool.Pool
-	Box  *secret.Box
+	Pool       *pgxpool.Pool
+	Box        *secret.Box
+	SelfHosted bool // 自部署模式：不限制网站数与 AI 调用次数，也不显示 SaaS 套餐与卡密
 }
 
 func New(pool *pgxpool.Pool, box *secret.Box) *Store {
@@ -51,10 +52,8 @@ const (
 
 	// 全站设置（管理员在后台改）
 	KeyAIDailyCap  = "ai_daily_token_cap" // 全站每天最多用多少 token（输入 + 输出），空或 0 表示不限
-	KeySignupBonus = "signup_bonus"       // 新用户赠送的积分
 	KeySignupOff   = "signup_closed"      // "true" 表示暂停注册
 	KeyPlans       = "plans"              // 套餐设置（JSON，见 PlanConfig）
-	KeyCreditsBuy  = "credits_buy_url"    // 购买积分卡密的地址（发卡网站、店铺或支付页）；空表示不显示购买链接
 	KeyNightlyDone = "nightly_done"       // 半夜维护最近一次做的日期（重启后不重复做）
 
 	KeySiteURL      = "site_url"         // 对外访问的地址，邮件里的链接用它；https 开头时登录 cookie 加上 Secure
@@ -77,6 +76,16 @@ func (s *Store) DefaultTZ(ctx context.Context) string {
 		return "Asia/Shanghai"
 	}
 	return tz
+}
+
+// MonthStart 返回按全站默认时区计算的本月 1 日 0 点。
+func (s *Store) MonthStart(ctx context.Context) time.Time {
+	loc, err := time.LoadLocation(s.DefaultTZ(ctx))
+	if err != nil {
+		loc = time.UTC
+	}
+	now := time.Now().In(loc)
+	return time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, loc)
 }
 
 // MailLimit 返回发信服务 24 小时的上限（后台设置，没设时是 200，Amazon SES 沙箱的额度）。
@@ -343,54 +352,148 @@ func (s *Store) SiteCount(ctx context.Context) (n int) {
 	return n
 }
 
-func (s *Store) CreateSite(ctx context.Context, x Site) (int64, error) {
+var (
+	ErrSiteLimit     = errors.New("已达到当前套餐网站上限")
+	ErrDuplicateSite = errors.New("该 GA 媒体资源已添加")
+)
+
+func (s *Store) insertSite(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, uid int64, x Site) (int64, error) {
 	if x.ExcludePaths == nil {
 		x.ExcludePaths = []string{}
 	}
-	var id int64
 	if x.SignalLevel == "" {
 		x.SignalLevel = "normal"
 	}
-	uid := UserID(ctx)
-	if uid == 0 {
-		return 0, errors.New("没有登录用户")
-	}
-	err := s.Pool.QueryRow(ctx, `INSERT INTO sites(user_id,name,domain,ga_property,gsc_site,timezone,description,exclude_paths,demo,signal_level,sort_order)
+	var id int64
+	err := q.QueryRow(ctx, `INSERT INTO sites(user_id,name,domain,ga_property,gsc_site,timezone,description,exclude_paths,demo,signal_level,sort_order)
 		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,(SELECT coalesce(max(sort_order),0)+1 FROM sites WHERE user_id=$1)) RETURNING id`,
 		uid, x.Name, x.Domain, x.GAProperty, x.GSCSite, x.Timezone, x.Description, x.ExcludePaths, x.Demo, x.SignalLevel).Scan(&id)
 	return id, err
 }
 
-func (s *Store) UpdateSite(ctx context.Context, x Site) error {
+func (s *Store) CreateSite(ctx context.Context, x Site) (int64, error) {
+	uid := UserID(ctx)
+	if uid == 0 {
+		return 0, errors.New("没有登录用户")
+	}
+	return s.insertSite(ctx, s.Pool, uid, x)
+}
+
+func hasDuplicateGAProperty(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, uid int64, prop string, excludeSiteID int64) (bool, error) {
+	if prop == "" {
+		return false, nil
+	}
+	var dup bool
+	err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM sites WHERE user_id=$1 AND ga_property=$2 AND id<>$3)`, uid, prop, excludeSiteID).Scan(&dup)
+	return dup, err
+}
+
+// CreateSiteWithinLimit 在同一事务内锁定用户并校验网站数上限后新增网站，防止并发请求突破套餐名额。
+func (s *Store) CreateSiteWithinLimit(ctx context.Context, x Site, limit int) (int64, error) {
+	uid := UserID(ctx)
+	if uid == 0 {
+		return 0, errors.New("没有登录用户")
+	}
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	var lockID int64
+	if err := tx.QueryRow(ctx, `SELECT id FROM users WHERE id=$1 FOR UPDATE`, uid).Scan(&lockID); err != nil {
+		return 0, notFound(err)
+	}
+	dup, err := hasDuplicateGAProperty(ctx, tx, uid, x.GAProperty, 0)
+	if err != nil {
+		return 0, err
+	}
+	if dup {
+		return 0, ErrDuplicateSite
+	}
+	var count int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM sites WHERE user_id=$1`, uid).Scan(&count); err != nil {
+		return 0, err
+	}
+	if limit > 0 && count >= limit {
+		return 0, ErrSiteLimit
+	}
+	id, err := s.insertSite(ctx, tx, uid, x)
+	if err != nil {
+		return 0, err
+	}
+	return id, tx.Commit(ctx)
+}
+
+// UpdateSite 更新网站配置；若更换了 GA 或 Search Console 数据源，会在同一事务内检查重复并清理旧数据与同步状态，保证配置与数据原子切换。
+func (s *Store) UpdateSite(ctx context.Context, x Site) (bool, error) {
+	return s.updateSite(ctx, x, nil)
+}
+
+var ErrStaleSite = errors.New("网站的数据源已变化，请重新打开编辑页")
+
+// UpdateSiteIfCurrent 在事务内再次检查编辑时的绑定，防止并发的普通改名触发换源。
+func (s *Store) UpdateSiteIfCurrent(ctx context.Context, x, original Site) (bool, error) {
+	return s.updateSite(ctx, x, &original)
+}
+
+func (s *Store) updateSite(ctx context.Context, x Site, original *Site) (bool, error) {
+	uid := UserID(ctx)
+	if uid == 0 {
+		return false, errors.New("没有登录用户")
+	}
 	if x.ExcludePaths == nil {
 		x.ExcludePaths = []string{}
 	}
 	if x.SignalLevel == "" {
 		x.SignalLevel = "normal"
 	}
-	_, err := s.Pool.Exec(ctx, `UPDATE sites SET name=$2,domain=$3,ga_property=$4,gsc_site=$5,timezone=$6,description=$7,exclude_paths=$8,signal_level=$9,updated_at=now()
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+	var lockID int64
+	if err := tx.QueryRow(ctx, `SELECT id FROM users WHERE id=$1 FOR UPDATE`, uid).Scan(&lockID); err != nil {
+		return false, notFound(err)
+	}
+	var oldGA, oldGSC string
+	if err := tx.QueryRow(ctx, `SELECT ga_property, gsc_site FROM sites WHERE id=$1 AND user_id=$2 FOR UPDATE`, x.ID, uid).Scan(&oldGA, &oldGSC); err != nil {
+		return false, notFound(err)
+	}
+	if original != nil && (original.ID != x.ID || oldGA != original.GAProperty || oldGSC != original.GSCSite) {
+		return false, ErrStaleSite
+	}
+	dup, err := hasDuplicateGAProperty(ctx, tx, uid, x.GAProperty, x.ID)
+	if err != nil {
+		return false, err
+	}
+	if dup {
+		return false, ErrDuplicateSite
+	}
+	if _, err := tx.Exec(ctx, `UPDATE sites SET name=$2,domain=$3,ga_property=$4,gsc_site=$5,timezone=$6,description=$7,exclude_paths=$8,signal_level=$9,updated_at=now()
 		WHERE id=$1 AND user_id=$10`,
-		x.ID, x.Name, x.Domain, x.GAProperty, x.GSCSite, x.Timezone, x.Description, x.ExcludePaths, x.SignalLevel, UserID(ctx))
-	return err
+		x.ID, x.Name, x.Domain, x.GAProperty, x.GSCSite, x.Timezone, x.Description, x.ExcludePaths, x.SignalLevel, uid); err != nil {
+		return false, err
+	}
+	gaChanged, gscChanged := oldGA != x.GAProperty, oldGSC != x.GSCSite
+	if gaChanged || gscChanged {
+		if err := resetSiteDataTx(ctx, tx, x.ID, gaChanged, gscChanged); err != nil {
+			return false, err
+		}
+	}
+	return gaChanged || gscChanged, tx.Commit(ctx)
 }
 
 var (
-	gaTables  = []string{"ga_daily", "ga_daily_pages", "ga_daily_landing", "ga_daily_sources", "ga_daily_geo", "ga_daily_tech", "ga_hourly", "ga_daily_lang"}
+	gaTables  = []string{"ga_daily", "ga_daily_pages", "ga_daily_landing", "ga_daily_sources", "ga_daily_geo", "ga_daily_tech", "ga_hourly", "ga_daily_lang", "ga_daily_ads"}
 	gscTables = []string{"gsc_daily", "gsc_daily_pages", "gsc_daily_queries"}
 )
 
-// ResetSiteData 在网站换了 GA 媒体资源或 Search Console 网站之后调用：删掉旧数据源同步下来的数据和同步状态，
-// 以及从这些数据算出来的信号和洞察。不删的话，新数据源只会覆盖回填范围内的日期，更早的旧数据会和新数据混在一起；
-// 把数据源清空时，旧数据更是会一直留着。诊断、报告、待办和对话是历史记录，保留不动。
-func (s *Store) ResetSiteData(ctx context.Context, siteID int64, ga, gsc bool) error {
-	if !ga && !gsc {
-		return nil
-	}
-	tx, err := s.Pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
+func resetSiteDataTx(ctx context.Context, tx pgx.Tx, siteID int64, ga, gsc bool) error {
 	clear := func(sources []string, tables []string) error {
 		for _, t := range tables {
 			if _, err := tx.Exec(ctx, `DELETE FROM `+t+` WHERE site_id=$1`, siteID); err != nil {
@@ -404,9 +507,13 @@ func (s *Store) ResetSiteData(ctx context.Context, siteID int64, ga, gsc bool) e
 		if err := clear([]string{"ga", "ga_hist"}, gaTables); err != nil { // ga_hist：历史每日数据的回填进度
 			return err
 		}
+		if _, err := tx.Exec(ctx, `DELETE FROM api_cache WHERE starts_with(key, $1) OR key=$2`,
+			"totals:"+strconv.FormatInt(siteID, 10)+":", adSenseKey(siteID)); err != nil {
+			return err
+		}
 	}
 	if gsc {
-		if err := clear([]string{"gsc"}, gscTables); err != nil {
+		if err := clear([]string{"gsc", "gsc_hist"}, gscTables); err != nil {
 			return err
 		}
 	}
@@ -416,12 +523,56 @@ func (s *Store) ResetSiteData(ctx context.Context, siteID int64, ga, gsc bool) e
 	if _, err := tx.Exec(ctx, `DELETE FROM insights WHERE site_id=$1 OR (site_id IS NULL AND user_id=(SELECT user_id FROM sites WHERE id=$1))`, siteID); err != nil {
 		return err
 	}
+	return nil
+}
+
+// ResetSiteData 在网站换了 GA 媒体资源或 Search Console 网站之后调用：删掉旧数据源同步下来的数据和同步状态，
+// 以及从这些数据算出来的信号和洞察。不删的话，新数据源只会覆盖回填范围内的日期，更早的旧数据会和新数据混在一起；
+// 把数据源清空时，旧数据更是会一直留着。诊断、报告、待办和对话是历史记录，保留不动。
+func (s *Store) ResetSiteData(ctx context.Context, siteID int64, ga, gsc bool) error {
+	if !ga && !gsc {
+		return nil
+	}
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err := resetSiteDataTx(ctx, tx, siteID, ga, gsc); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }
 
 func (s *Store) DeleteSite(ctx context.Context, id int64) error {
-	_, err := s.Pool.Exec(ctx, `DELETE FROM sites WHERE id=$1 AND user_id=$2`, id, UserID(ctx))
-	return err
+	uid := UserID(ctx)
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var found int64
+	if err := tx.QueryRow(ctx, `SELECT id FROM sites WHERE id=$1 AND user_id=$2 FOR UPDATE`, id, uid).Scan(&found); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	// 先删除该网站专属会话及全部网站概览洞察缓存（包括正在生成但尚未落库的任务），避免残留无范围对话或旧概览摘要。
+	if _, err := tx.Exec(ctx, `DELETE FROM conversations WHERE site_id=$1 AND user_id=$2`, id, uid); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM insights WHERE site_id IS NULL AND user_id=$1`, uid); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM sites WHERE id=$1 AND user_id=$2`, id, uid); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM api_cache WHERE starts_with(key, $1) OR key=$2`,
+		"totals:"+strconv.FormatInt(id, 10)+":", adSenseKey(id)); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // ========== 同步状态 ==========
@@ -529,6 +680,32 @@ func (s *Store) CacheSet(ctx context.Context, key string, v any, ttl time.Durati
 		ON CONFLICT (key) DO UPDATE SET payload=EXCLUDED.payload, expires_at=EXCLUDED.expires_at`, key, raw, ttl.Seconds())
 }
 
+// CacheSetIfSiteGA 仅当站点当前的 ga_property 仍与请求发起时一致（且非空）时才写入缓存；
+// 配合 sites 行锁与 UpdateSite 事务内清理，避免换源或断开后在途实时请求把旧数据写回缓存。
+func (s *Store) CacheSetIfSiteGA(ctx context.Context, key string, v any, ttl time.Duration, siteID int64, gaProp string) bool {
+	if s == nil || s.Pool == nil || gaProp == "" {
+		return false
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return false
+	}
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return false
+	}
+	defer tx.Rollback(ctx)
+	var curGA string
+	if err := tx.QueryRow(ctx, `SELECT ga_property FROM sites WHERE id=$1 FOR SHARE`, siteID).Scan(&curGA); err != nil || curGA != gaProp {
+		return false
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO api_cache(key,payload,expires_at) VALUES($1,$2,now()+make_interval(secs=>$3))
+		ON CONFLICT (key) DO UPDATE SET payload=EXCLUDED.payload, expires_at=EXCLUDED.expires_at`, key, raw, ttl.Seconds()); err != nil {
+		return false
+	}
+	return tx.Commit(ctx) == nil
+}
+
 // AdSense 关联状态：同步时用 GA Admin API 查一次存进缓存，网站页在还没有广告数据时据此提示“已关联、在等数据”还是“没关联”。
 const (
 	AdSenseLinked = "linked"
@@ -552,10 +729,10 @@ func (s *Store) AdSenseStatus(ctx context.Context, siteID int64) string {
 	return v
 }
 
-// HasAdData 表示网站在保留期内有过广告展示。
+// HasAdData 表示网站在保留期内有过广告收入、展示或点击。
 func (s *Store) HasAdData(ctx context.Context, siteID int64) bool {
 	var ok bool
-	_ = s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ga_daily WHERE site_id=$1 AND ad_impressions > 0)`, siteID).Scan(&ok)
+	_ = s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ga_daily WHERE site_id=$1 AND (ad_revenue > 0 OR ad_impressions > 0 OR ad_clicks > 0))`, siteID).Scan(&ok)
 	return ok
 }
 

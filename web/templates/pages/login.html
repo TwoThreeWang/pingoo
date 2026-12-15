@@ -6,7 +6,7 @@
       <input type="hidden" name="next" value="{{$d.Next}}">
       {{template "pow-fields" $d}}
       <h2>登录</h2>
-      <p>还没有账号？<a class="tlink" href="/register">免费注册</a>，只需要一个邮箱。</p>
+      {{if .SignupOpen}}<p>还没有账号？<a class="tlink" href="/register">免费注册</a>，只需要一个邮箱。</p>{{end}}
       {{if $d.Notice}}<div class="ok-msg" role="status">{{$d.Notice}}</div>{{end}}
       <div class="field"><label for="em">邮箱</label>
         <input class="input" id="em" name="email" type="email" autocomplete="username" value="{{$d.Email}}" {{if not $d.Email}}autofocus{{end}} required></div>

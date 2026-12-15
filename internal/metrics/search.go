@@ -63,7 +63,16 @@ func (m *Svc) queryRows(ctx context.Context, siteID int64, r period.Range, extra
 	return out, rows.Err()
 }
 
-// SearchRange 返回截到 GSC 最新日期之后的范围；ok=false 表示没有搜索数据。
+// SearchWindow 选择汇总和校验覆盖共用的窗口。只有预设范围在常规延迟内
+// 才能缩短两期；固定日期、长时间滞后或本期尚未同步时保留完整对比期。
+func SearchWindow(r, clipped period.Range) period.Range {
+	if clipped.Days <= 0 || r.IsCustom || r.Key == "custom" || period.DaysBetween(clipped.End, r.End) > period.MaxShiftDays {
+		return r
+	}
+	return clipped
+}
+
+// SearchRange 返回统计窗口和实际同步日期；ok=false 表示尚未同步到本期。
 func (m *Svc) SearchRange(ctx context.Context, site store.Site, r period.Range) (period.Range, time.Time, bool) {
 	latest := m.GSCLatest(ctx, site.ID)
 	if latest.IsZero() {
@@ -73,12 +82,15 @@ func (m *Svc) SearchRange(ctx context.Context, site store.Site, r period.Range) 
 		r = period.Resolve("d7", time.Now(), site.Location())
 	}
 	cr := r.ClampEnd(latest)
-	return cr, latest, cr.Days > 0
+	return SearchWindow(r, cr), latest, cr.Days > 0
 }
 
 func (m *Svc) Search(ctx context.Context, site store.Site, r period.Range, tab string) ([]QueryRow, error) {
 	cr, _, ok := m.SearchRange(ctx, site, r)
 	if !ok {
+		return nil, nil
+	}
+	if (tab == "rising" || tab == "drops") && !m.Comparable(ctx, site.ID, "gsc_daily_queries", cr) {
 		return nil, nil
 	}
 	switch tab {
@@ -99,28 +111,13 @@ func (m *Svc) Search(ctx context.Context, site store.Site, r period.Range, tab s
 		if err != nil {
 			return nil, err
 		}
-		var out []QueryRow
-		for _, x := range rows {
-			if x.Pos >= 8 && x.Pos <= 20 && x.Impr >= max(50, cr.Days*5) {
-				x.Gain = int(math.Max(0, float64(x.Impr)*(ExpectedCTR(3)-x.CTR)))
-				out = append(out, x)
-			}
-		}
-		sortBy(out, func(a, b QueryRow) bool { return a.Gain > b.Gain })
-		return topN(out, 12), nil
+		return nearQueries(rows, cr.Days), nil
 	case "ctr":
 		rows, err := m.queryRows(ctx, site.ID, cr, "", nil, "coalesce(i1,0) DESC", 400)
 		if err != nil {
 			return nil, err
 		}
-		var out []QueryRow
-		for _, x := range rows {
-			if x.Pos <= 10 && x.Impr >= max(100, cr.Days*10) && x.CTR < x.Expected*0.5 {
-				x.Note = fmt.Sprintf("在第 %.1f 位，点击率只有同排名平均的 %.0f%%，标题或描述可能没打中搜索意图", x.Pos, x.CTR/x.Expected*100)
-				out = append(out, x)
-			}
-		}
-		return topN(out, 10), nil
+		return ctrQueries(rows, cr.Days), nil
 	case "drops":
 		rows, err := m.queryRows(ctx, site.ID, cr, "", nil, "coalesce(c2,0)-coalesce(c1,0) DESC", 200)
 		if err != nil {
@@ -136,6 +133,42 @@ func (m *Svc) Search(ctx context.Context, site store.Site, r period.Range, tab s
 	default:
 		return m.queryRows(ctx, site.ID, cr, "", nil, "coalesce(c1,0) DESC, coalesce(i1,0) DESC", 15)
 	}
+}
+
+// SearchOpportunities 一次查出高曝光搜索词后同时计算“差一点上首页”和“高曝光低点击”两类机会。
+func (m *Svc) SearchOpportunities(ctx context.Context, site store.Site, r period.Range) (near, ctr []QueryRow, err error) {
+	cr, _, ok := m.SearchRange(ctx, site, r)
+	if !ok {
+		return nil, nil, nil
+	}
+	rows, err := m.queryRows(ctx, site.ID, cr, "", nil, "coalesce(i1,0) DESC", 400)
+	if err != nil {
+		return nil, nil, err
+	}
+	return nearQueries(rows, cr.Days), ctrQueries(rows, cr.Days), nil
+}
+
+func nearQueries(rows []QueryRow, days int) []QueryRow {
+	var out []QueryRow
+	for _, x := range rows {
+		if x.Pos >= 8 && x.Pos <= 20 && x.Impr >= max(50, days*5) {
+			x.Gain = int(math.Max(0, float64(x.Impr)*(ExpectedCTR(3)-x.CTR)))
+			out = append(out, x)
+		}
+	}
+	sortBy(out, func(a, b QueryRow) bool { return a.Gain > b.Gain })
+	return topN(out, 12)
+}
+
+func ctrQueries(rows []QueryRow, days int) []QueryRow {
+	var out []QueryRow
+	for _, x := range rows {
+		if x.Pos <= 10 && x.Impr >= max(100, days*10) && x.CTR < x.Expected*0.5 {
+			x.Note = fmt.Sprintf("在第 %.1f 位，点击率只有同排名平均的 %.0f%%，标题或描述可能没打中搜索意图", x.Pos, x.CTR/x.Expected*100)
+			out = append(out, x)
+		}
+	}
+	return topN(out, 10)
 }
 
 type PageQueries struct {
@@ -174,6 +207,8 @@ type SearchSmall struct {
 	Key, Label, Kind string
 	Better           int
 	Cur, Prev        float64
+	NoCompare        bool
+	GapNote          string
 	Series           Series
 }
 
@@ -182,6 +217,7 @@ func (m *Svc) SearchSmalls(ctx context.Context, site store.Site, r period.Range)
 	if !ok {
 		return nil, latest, false
 	}
+	gap := m.TableGap(ctx, site.ID, "gsc_daily", cr)
 	defs := []SearchSmall{
 		{Key: "sc", Label: "点击", Kind: "count", Better: 1},
 		{Key: "imp", Label: "曝光", Kind: "count", Better: 1},
@@ -202,6 +238,7 @@ func (m *Svc) SearchSmalls(ctx context.Context, site store.Site, r period.Range)
 	for i := range defs {
 		e := metricExpr[defs[i].Key]
 		defs[i].Cur, defs[i].Prev = vals[defs[i].Key][0], vals[defs[i].Key][1]
+		defs[i].NoCompare, defs[i].GapNote = gap != "", gap
 		defs[i].Series = m.DailySeries(ctx, site.ID, cr, e[0], e[1])
 	}
 	return defs, latest, true

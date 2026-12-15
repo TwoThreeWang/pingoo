@@ -48,6 +48,15 @@ func (a *Agent) scope(ctx context.Context, id *int64) (*toolEnv, error) {
 		}
 		sites = RealSites(ss)
 	}
+	if ids, limited := ctx.Value(keyReportSites).([]int64); limited {
+		plan := a.Store.PlanOf(ctx, store.UserID(ctx))
+		sites = slices.DeleteFunc(sites, func(s store.Site) bool {
+			return s.Demo || plan.Paused(s) || !slices.Contains(ids, s.ID)
+		})
+		if len(sites) == 0 || len(sites) != len(ids) {
+			return nil, ErrSourceChanged
+		}
+	}
 	return &toolEnv{a: a, sites: sites, windows: map[int64]period.Range{}, refs: map[entity]string{}, values: map[string]entity{}}, nil
 }
 
@@ -218,13 +227,10 @@ func (e *toolEnv) siteSignals(ctx context.Context, n int, r period.Range) string
 }
 
 func (e *toolEnv) coverage(ctx context.Context, id int64, table string, r period.Range) (int, int) {
-	var cur, prev int
-	err := e.a.Store.Pool.QueryRow(ctx, `SELECT count(DISTINCT date) FILTER (WHERE date BETWEEN $2 AND $3),
-	count(DISTINCT date) FILTER (WHERE date BETWEEN $4 AND $5) FROM `+table+` WHERE site_id=$1 AND ((date BETWEEN $2 AND $3) OR (date BETWEEN $4 AND $5))`, id, r.Start, r.End, r.PrevStart, r.PrevEnd).Scan(&cur, &prev)
-	if err != nil {
+	if e.a == nil || e.a.M == nil {
 		return 0, 0
 	}
-	return cur, prev
+	return e.a.M.Coverage(ctx, id, table, r)
 }
 
 func measured(label string, cur, prev float64, c, p int, r period.Range, kind string) string {
@@ -338,7 +344,7 @@ func (e *toolEnv) overview(ctx context.Context, n int, r period.Range, topics ..
 	if all || wants("search") {
 		cr, _, ok := e.a.M.SearchRange(ctx, s, r)
 		if ok && !r.Hourly {
-			cur, prev, _ := e.a.M.SearchTotals(ctx, s.ID, r, cr.End)
+			cur, prev := e.a.M.ExactSearchTotals(ctx, s.ID, cr)
 			c, p := e.coverage(ctx, s.ID, "gsc_daily", cr)
 			lines = append(lines, "搜索 "+rangeText(cr), measured("搜索点击", float64(cur), float64(prev), c, p, cr, "count"))
 		} else {
@@ -369,18 +375,23 @@ func restore[T any](e *toolEnv, v T) T {
 }
 
 const localModel = "本地统计"
-const localSummary = localModel + "摘要（本次未扣积分）"
+const localSummary = localModel + "摘要（本次未计入次数）"
 
 func (e *toolEnv) pageFacts(ctx context.Context, s store.Site, r period.Range, path string) string {
 	if r.Hourly {
 		return "页面明细按日同步，所选小时范围没有可比明细。"
 	}
 	p := e.a.M.PageAnalysis(ctx, s, r, path)
-	c, prev := e.coverage(ctx, s.ID, "ga_daily", r)
-	lines := []string{fmt.Sprintf("%s %s", e.member(s.ID, "pages", path), rangeText(r)), measured("页面浏览量", p.Views, p.PrevViews, c, prev, r, "count"), measured("入口访问次数", p.Entries, p.PrevEntries, c, prev, r, "count")}
+	vc, vprev := e.coverage(ctx, s.ID, "ga_daily_pages", r)
+	ec, eprev := e.coverage(ctx, s.ID, "ga_daily_landing", r)
+	lines := []string{
+		fmt.Sprintf("%s %s", e.member(s.ID, "pages", path), rangeText(r)),
+		measured("页面浏览量", p.Views, p.PrevViews, vc, vprev, r, "count"),
+		measured("入口访问次数", p.Entries, p.PrevEntries, ec, eprev, r, "count"),
+	}
 	if p.HasSearch {
-		c, prev = e.coverage(ctx, s.ID, "gsc_daily", p.SearchRange)
-		lines = append(lines, "搜索 "+rangeText(p.SearchRange), measured("页面搜索点击", p.Clicks, p.PrevClicks, c, prev, p.SearchRange, "count"))
+		sc, sprev := e.coverage(ctx, s.ID, "gsc_daily_pages", p.SearchRange)
+		lines = append(lines, "搜索 "+rangeText(p.SearchRange), measured("页面搜索点击", p.Clicks, p.PrevClicks, sc, sprev, p.SearchRange, "count"))
 		for _, q := range topN(p.Queries, 3) {
 			lines = append(lines, fmt.Sprintf("%s 点击 %d，曝光 %d", e.member(s.ID, "queries", q.Query), q.Clicks, q.Impr))
 		}
@@ -413,9 +424,19 @@ func (e *toolEnv) searchFacts(ctx context.Context, s store.Site, r period.Range,
 	if err != nil || len(rows) == 0 {
 		return ""
 	}
+	c, p := e.coverage(ctx, s.ID, "gsc_daily_queries", cr)
+	pd := period.DaysBetween(cr.PrevStart, cr.PrevEnd) + 1
+	comp := c >= cr.Days && p >= pd
 	lines := []string{"搜索词 " + rangeText(cr)}
+	if !comp {
+		lines = append(lines, fmt.Sprintf("（搜索词明细覆盖：本期 %d/%d 天，对比期 %d/%d 天，覆盖不完整，暂不比较）", c, cr.Days, p, pd))
+	}
 	for _, q := range topN(rows, 3) {
-		lines = append(lines, fmt.Sprintf("%s 点击 %d，上期 %d；曝光 %d，点击率 %.1f%%，平均排名 %.1f", e.member(s.ID, "queries", q.Query), q.Clicks, q.PrevClicks, q.Impr, q.CTR*100, q.Pos))
+		if comp {
+			lines = append(lines, fmt.Sprintf("%s 点击 %d，上期 %d；曝光 %d，点击率 %.1f%%，平均排名 %.1f", e.member(s.ID, "queries", q.Query), q.Clicks, q.PrevClicks, q.Impr, q.CTR*100, q.Pos))
+		} else {
+			lines = append(lines, fmt.Sprintf("%s 本期点击 %d；曝光 %d，点击率 %.1f%%，平均排名 %.1f", e.member(s.ID, "queries", q.Query), q.Clicks, q.Impr, q.CTR*100, q.Pos))
+		}
 	}
 	return strings.Join(lines, "\n")
 }

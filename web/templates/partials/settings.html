@@ -42,44 +42,44 @@
 
 {{define "settings-ai"}}
 <div class="plan-box">
-  <div class="plan-now"><span class="muted">当前套餐</span> <b>{{.Plan.Name}}</b>
-    {{if .Admin}}<span class="muted">· 管理员账号，长期有效</span>
+  <div class="plan-now"><span class="muted">当前版本</span> <b>{{if .SelfHosted}}自部署完整版{{else}}{{.Plan.Name}}{{end}}</b>
+    {{if .SelfHosted}}<span class="muted">· 不限制站点数与 AI 次数</span>
+    {{else if .Admin}}<span class="muted">· 管理员账号，不限网站和 AI 次数</span>
     {{else if .Expires}}<span class="muted">· 到期 {{tsDate (deref2 .Expires)}}（还剩 {{.DaysLeft}} 天）</span>
     {{else if .Expired}}<span class="warn-t">· 付费套餐已于 {{tsDate (deref2 .Expired)}} 到期，{{tsDate .GraceEnd}} 前续费，数据一点都不会少</span>{{end}}
-    <span style="margin-left:auto;display:flex;gap:12px">{{if .Plan.BuyURL}}<a class="tlink" href="{{.Plan.BuyURL}}" target="_blank" rel="noopener">{{if .Expired}}续费{{else}}购买{{end}}{{.Plan.Name}}卡密</a>{{end}}<a class="tlink" href="/#pricing">比较套餐</a></span></div>
-  <div class="plan-facts">{{.SitesUsed}}{{if lt .Plan.Sites 100000}} / {{.Plan.Sites}}{{end}} 个网站 · 明细保留 {{keepText .Plan.DetailDays}} · 每日趋势保留 {{keepText .Plan.TotalDays}}{{if gt .Plan.SyncHours 0}} · 每 {{.Plan.SyncHours}} 小时刷新{{end}}{{if .Plan.Digest}} · 每日邮件简报{{end}}{{if gt .Plan.MonthlyCredits 0}} · 每月送 {{num .Plan.MonthlyCredits}} 积分{{if .NextCredits}}（下次 {{tsMD (deref2 .NextCredits)}}）{{end}}{{end}}</div>
+    {{if not .SelfHosted}}<span style="margin-left:auto;display:flex;gap:12px">{{if .Plan.BuyURL}}<a class="tlink" href="{{.Plan.BuyURL}}" target="_blank" rel="noopener">{{if .Expired}}续费{{else}}购买{{end}}{{.Plan.Name}}卡密</a>{{end}}<a class="tlink" href="/#pricing">比较套餐</a></span>{{end}}</div>
+  <div class="plan-facts">{{.SitesUsed}}{{if lt .Plan.Sites 100000}} / {{.Plan.Sites}}{{end}} 个网站 · 明细保留 {{keepText .Plan.DetailDays}} · 每日趋势保留 {{keepText .Plan.TotalDays}}{{if gt .Plan.SyncHours 0}} · 每 {{.Plan.SyncHours}} 小时刷新{{end}}{{if .Plan.Digest}} · 每日邮件简报{{end}}{{if not .Unlimited}} · 每月 {{num .CallsLimit}} 次 AI 分析{{end}}</div>
 </div>
 <div class="big3">
-  <div><div class="k">积分余额</div><div class="n">{{num .Credits}}</div></div>
-  <div><div class="k">本月消耗</div><div class="n">{{num .Usage.Credits}}</div></div>
-  <div><div class="k">本月调用</div><div class="n">{{num .Usage.Calls}}</div></div>
+  <div><div class="k">本月 AI 次数</div><div class="n">{{num .CallsUsed}}{{if not .Unlimited}} / {{num .CallsLimit}}{{end}}</div></div>
+  <div><div class="k">已连网站</div><div class="n">{{num .SitesUsed}}{{if not .Unlimited}} / {{num .Plan.Sites}}{{end}}</div></div>
+  <div><div class="k">本月有效调用</div><div class="n">{{num .Usage.Calls}}</div></div>
 </div>
-<form class="redeem" hx-post="/settings/redeem" hx-swap="none">
-  <div class="field" style="margin:0"><label for="code">兑换卡密<span class="muted" style="font-weight:400">（积分卡密或套餐卡密：开通、续期、升级套餐都在这里）</span></label>
-    <div class="row-actions" style="margin:0"><input class="input mono" id="code" name="code" placeholder="PGO-XXXX-XXXX-XXXX-XXXX" autocomplete="off" required style="max-width:280px"><button class="btn dark" type="submit">兑换</button>{{if .BuyURL}}<a class="tlink" href="{{.BuyURL}}" target="_blank" rel="noopener">购买积分卡密</a>{{end}}</div></div>
-</form>
+{{if not .SelfHosted}}<form class="redeem" hx-post="/settings/redeem" hx-swap="none">
+  <div class="field" style="margin:0"><label for="code">兑换套餐卡密<span class="muted" style="font-weight:400">（开通、续期或升级套餐都在这里，每月 1 日自动重置 AI 次数）</span></label>
+    <div class="row-actions" style="margin:0"><input class="input mono" id="code" name="code" placeholder="PGO-XXXX-XXXX-XXXX-XXXX" autocomplete="off" required style="max-width:280px"><button class="btn dark" type="submit">兑换</button></div></div>
+</form>{{end}}
 {{if .Models}}
 <form hx-post="/settings/ai" hx-swap="none" style="margin-top:22px">
   <div class="field" style="max-width:420px"><label for="aiModel">使用的模型</label>
     <select class="select" id="aiModel" name="model">
-      {{range .Models}}<option value="{{.ID}}" {{if eq .ID $.ModelID}}selected{{end}}>{{.Name}}{{if .IsDefault}}（默认）{{end}} · 倍率 ×{{trimFloat .Multiplier}}</option>{{end}}
+      {{range .Models}}<option value="{{.ID}}" {{if eq .ID $.ModelID}}selected{{end}}>{{.Name}}{{if .IsDefault}}（默认）{{end}}</option>{{end}}
     </select>
-    <span class="hint">倍率越高，同样的用量扣的积分越多。洞察、诊断、问答和报告都用这个模型。</span></div>
-  <label class="toggle"><input type="checkbox" class="sw" name="auto_ai" {{if .AutoAI}}checked{{end}}><span class="tx"><b>每天自动生成 AI 内容</b><span>每天同步完自动给每个网站写“近 7 天”的洞察，并按「报告」里的设置生成周报、月报。会持续消耗积分；关掉后只在你点“生成”时才用。超过 3 天没打开 Pingoo 时洞察先不提前写（没人看就不花积分），你回来打开页面时当场生成；报告不受影响。</span></span></label>
+    <span class="hint">洞察、诊断、问答和报告都用这个模型。</span></div>
+  <label class="toggle"><input type="checkbox" class="sw" name="auto_ai" {{if .AutoAI}}checked{{end}}><span class="tx"><b>每天自动生成 AI 内容</b><span>每天同步完自动给每个网站写“近 7 天”的洞察，并按「报告」里的设置生成周报、月报（会计入每月 AI 次数）。关掉后只在你点“生成”时才使用。超过 3 天没打开 Pingoo 时洞察先不提前写，你回来打开页面时当场生成；报告不受影响。</span></span></label>
   <div class="foot-save" style="border:0;padding-top:4px;justify-content:flex-start"><button class="btn dark" type="submit">保存</button></div>
 </form>
-{{if .Holds}}<p class="note">按实际用量扣积分（1 元 = {{.PerYuan}} 积分，按服务商价格 × 倍率），失败的任务全额退回。开始前先预扣一笔、结束后多退少补：用当前模型，洞察预扣 {{index .Holds "insight"}}、问答 {{index .Holds "chat"}}、诊断 {{index .Holds "diagnose"}}、报告 {{index .Holds "report"}} 积分，余额不够预扣时不能开始；实际用量超过预扣时按实际扣，余额可能变成负数，下次充值先抵扣。<a href="/help#credits">积分怎么算</a></p>{{end}}
 {{else}}<p class="note">平台还没有可用的 AI 模型，等管理员配置好就能用了。</p>{{end}}
-<div class="sec-h" style="margin-top:28px;border-bottom-color:var(--line)"><h2 style="font-size:15px">积分明细<small>最近 30 条</small></h2><div class="r"><a class="tlink" href="/credits">查看全部 →</a></div></div>
+<div class="sec-h" style="margin-top:28px;border-bottom-color:var(--line)"><h2 style="font-size:15px">AI 调用与套餐记录<small>最近 30 条</small></h2></div>
 {{if .Ledger}}
 <div class="tbl-wrap"><table class="tbl">
-  <tr><th class="l">时间</th><th class="l">项目</th><th>tokens</th><th>积分</th></tr>
+  <tr><th class="l">时间</th><th class="l">项目</th><th>tokens</th><th>状态</th></tr>
   {{range .Ledger}}<tr><td class="l mono" style="font-size:12.5px">{{tsShort .CreatedAt}}</td>
-    <td class="l">{{ledgerKind .Kind}}{{if .Model}} <span class="muted">· {{.Model}}</span>{{end}}{{if .Note}} <span class="muted">· {{.Note}}</span>{{end}}{{if .Pending}} <span class="pill">进行中</span>{{end}}</td>
+    <td class="l">{{ledgerKind .Kind}}{{if .Model}} <span class="muted">· {{.Model}}</span>{{end}}{{if .Note}} <span class="muted">· {{.Note}}</span>{{end}}</td>
     <td class="tnum">{{if or .In .Out}}{{compact (add0 .In .Out)}}{{end}}</td>
-    <td class="tnum">{{if gt .Credits 0}}<span class="d good">+{{num .Credits}}</span>{{else if lt .Credits 0}}{{num .Credits}}{{else}}0{{end}}</td></tr>{{end}}
+    <td class="tnum">{{if .Pending}}<span class="pill">进行中</span>{{else if .Failed}}<span class="muted">未计入次数</span>{{else if eq .Kind "plan"}}<span class="d good">已生效</span>{{else}}计 1 次{{end}}</td></tr>{{end}}
 </table></div>
-{{else}}<p class="note">还没有积分记录。</p>{{end}}
+{{else}}<p class="note">还没有调用记录。</p>{{end}}
 {{end}}
 
 {{define "sync-status"}}
@@ -128,15 +128,19 @@
 {{define "site-form"}}
 <div class="dr-h"><div><div class="mono muted">{{if .New}}手动添加网站{{else}}编辑网站{{end}}</div><h2>{{if .New}}新网站{{else}}{{.Site.Name}}{{end}}</h2></div><button class="close" data-close aria-label="关闭">×</button></div>
 <form class="dr-b" id="siteForm" hx-post="/settings/sites/{{.Site.ID}}">
+  {{if not .New}}
+  <input type="hidden" name="original_ga" value="{{.Site.GAProperty}}">
+  <input type="hidden" name="original_gsc" value="{{.Site.GSCSite}}">
+  {{end}}
   <div class="field"><label for="edName">名称</label><input class="input" id="edName" name="name" value="{{.Site.Name}}" required></div>
   <div class="field"><label for="edDomain">域名</label><input class="input mono" id="edDomain" name="domain" value="{{.Site.Domain}}" placeholder="blog.example.com"></div>
   {{if .Site.Demo}}<div class="notice">{{icon "info14"}}<span>这是演示网站，数据是模拟的，不会去同步 Google。</span></div>{{else}}
   <div class="field"><label for="edGa">GA 媒体资源</label>
-    {{if .Props}}<select class="select" id="edGa" name="ga_property"><option value="">不连接</option>{{range .Props}}<option value="{{.Property}}" {{if eq .Property $.Site.GAProperty}}selected{{end}}>{{.DisplayName}} · {{.Property}}</option>{{end}}</select>
+    {{if .Props}}<select class="select" id="edGa" name="ga_property"><option value="">不连接</option>{{$hasGA := false}}{{range .Props}}{{if eq .Property $.Site.GAProperty}}{{$hasGA = true}}{{end}}<option value="{{.Property}}" {{if eq .Property $.Site.GAProperty}}selected{{end}}>{{.DisplayName}} · {{.Property}}</option>{{end}}{{if and $.Site.GAProperty (not $hasGA)}}<option value="{{$.Site.GAProperty}}" selected>{{$.Site.GAProperty}}（当前已连接）</option>{{end}}</select>
     {{else}}<input class="input mono" id="edGa" name="ga_property" value="{{.Site.GAProperty}}" placeholder="properties/123456789"><span class="hint">{{if .LoadErr}}无法列出媒体资源：{{.LoadErr}}{{else}}在 GA「管理 → 媒体资源设置」里能看到媒体资源 ID。{{end}}</span>{{end}}
   </div>
   <div class="field"><label for="edGsc">Search Console 网站</label>
-    {{if .GSCSites}}<select class="select" id="edGsc" name="gsc_site"><option value="">不连接</option>{{range .GSCSites}}<option value="{{.SiteURL}}" {{if eq .SiteURL $.Site.GSCSite}}selected{{end}}>{{.SiteURL}}</option>{{end}}</select>
+    {{if .GSCSites}}<select class="select" id="edGsc" name="gsc_site"><option value="">不连接</option>{{$hasGSC := false}}{{range .GSCSites}}{{if eq .SiteURL $.Site.GSCSite}}{{$hasGSC = true}}{{end}}<option value="{{.SiteURL}}" {{if eq .SiteURL $.Site.GSCSite}}selected{{end}}>{{.SiteURL}}</option>{{end}}{{if and $.Site.GSCSite (not $hasGSC)}}<option value="{{$.Site.GSCSite}}" selected>{{$.Site.GSCSite}}（当前已连接）</option>{{end}}</select>
     {{else}}<input class="input mono" id="edGsc" name="gsc_site" value="{{.Site.GSCSite}}" placeholder="sc-domain:example.com">{{end}}
     <span class="hint">没有找到？确认服务账号已经在 Search Console 里被加为用户。</span></div>
   {{end}}
@@ -193,7 +197,7 @@
     <div class="field"><label for="pi">输入价格</label><input class="input" id="pi" name="price_in" inputmode="decimal" value="{{trimFloat $m.PriceIn}}"><span class="hint">元 / 百万 tokens</span></div>
     <div class="field"><label for="pc">缓存命中价格</label><input class="input" id="pc" name="price_cache" inputmode="decimal" value="{{trimFloat $m.PriceCache}}"><span class="hint">元 / 百万 tokens；不支持缓存的填和输入一样</span></div>
     <div class="field"><label for="po">输出价格</label><input class="input" id="po" name="price_out" inputmode="decimal" value="{{trimFloat $m.PriceOut}}"><span class="hint">元 / 百万 tokens</span></div>
-    <div class="field"><label for="px">倍率</label><input class="input" id="px" name="multiplier" inputmode="decimal" value="{{trimFloat $m.Multiplier}}"><span class="hint">扣积分 = 价格 × 用量 × 倍率 × {{.PerYuan}}</span></div>
+    <div class="field"><label for="px">成本倍率</label><input class="input" id="px" name="multiplier" inputmode="decimal" value="{{trimFloat $m.Multiplier}}"><span class="hint">仅用于后台估算成本：分 = 元价 × 用量 × 倍率 × 100</span></div>
   </div>
   <div class="field"><label for="pts">思考强度</label>
     <select class="select" id="pts" name="thinking_style" aria-label="思考参数的写法">{{range .Styles}}<option value="{{.Key}}" {{if eq .Key $.Style}}selected{{end}}>{{.Label}}</option>{{end}}</select>

@@ -35,7 +35,7 @@ type Agent struct {
 var errStopped = errors.New("已停止")
 
 // StopDiagnosis 让正在跑的诊断停下来（用户关掉了诊断窗口，结果已经没人看了）。诊断不在跑时什么也不做。
-// 只负责发出停止信号：把记录标成“已停止”、结算积分由诊断自己的后台任务收尾时做。
+// 只负责发出停止信号：把记录标成“已停止”、结束配额记录由诊断自己的后台任务收尾时做。
 func (a *Agent) StopDiagnosis(id int64) bool {
 	a.mu.Lock()
 	stop := a.stops[id]
@@ -53,8 +53,8 @@ func New(st *store.Store, m *metrics.Svc, sy *syncer.Syncer, log *slog.Logger) *
 
 var ErrNoAI = errors.New("平台还没有可用的 AI 模型，请联系管理员")
 
-// ErrNoCredits 表示积分不够这一次任务的预扣额。
-var ErrNoCredits = errors.New("积分不足，充值后才能使用 AI 功能（设置 → AI 与积分）")
+// ErrQuota 表示本月 AI 次数配额已用完。
+var ErrQuota = store.ErrQuotaExceeded
 
 // ErrBudget 表示全站今天的 token 用量已经到了管理员设的上限。
 var ErrBudget = errors.New("今天全站的 AI 用量已经到上限了，明天会自动恢复")
@@ -98,27 +98,59 @@ func (a *Agent) Busy(key string) bool {
 	return a.running[key]
 }
 
-// bill 是一次 AI 任务的计费：开始时按这类任务的上限预扣积分，结束时按实际用量结算、退回多余，失败全额退回。
-type bill struct {
-	a      *Agent
-	id     int64
-	m      store.AIModel
-	budget int64 // 这次任务最多付得起多少积分：预扣的 + 预扣后还剩的余额
-	done   bool
-}
+type ctxKey int
 
-// near 表示用量快到用户付得起的上限了（八成）：该收尾了——不再查数据，用已经查到的直接给结论，
-// 剩下两成留给最后一轮回答。余额充足的用户基本碰不到（任务本身最多 10 轮），分析不会被提前打断；
-// 只有余额不够继续查的时候才会提前收尾，免得余额被扣成很大的负数。免费模型（价格是 0）永远不会提前收尾。
-func (b *bill) near(u llm.Usage) bool {
-	if b == nil {
-		return false
+const (
+	keyAuto ctxKey = iota + 1
+	keyReportSites
+)
+
+// WithAutoReport 固定出队时通过资格检查的站点，避免生成和写回时重新扩大范围。
+func WithAutoReport(ctx context.Context, sites []store.Site) context.Context {
+	ids := make([]int64, len(sites))
+	for i, site := range sites {
+		ids[i] = site.ID
 	}
-	used := b.m.RawCost(u.PromptTokens, u.CompletionTokens, u.Cached())
-	return used > 0 && used >= 0.8*float64(b.budget)
+	return context.WithValue(WithAuto(ctx), keyReportSites, ids)
 }
 
-// begin 为当前用户（context 里的用户）开始一次 AI 任务：选模型、检查全站上限、预扣积分。
+// WithAuto 标记后台自动调度任务，使 begin 在配额事务内复核用户的 auto_ai 开关。
+func WithAuto(ctx context.Context) context.Context { return context.WithValue(ctx, keyAuto, true) }
+
+func isAuto(ctx context.Context) bool {
+	v, _ := ctx.Value(keyAuto).(bool)
+	return v
+}
+
+// ErrSourceChanged 表示生成期间网站数据源被切换/断开或网站列表已变动。
+var ErrSourceChanged = errors.New("数据源已变更，本次分析已取消，未计入本月次数")
+
+// checkSources 区分真实换源和查询失败，避免临时数据库错误被当作换源。
+func (a *Agent) checkSources(ctx context.Context, siteID *int64, orig []store.Site) error {
+	e, err := a.scope(ctx, siteID)
+	if errors.Is(err, store.ErrNotFound) {
+		return ErrSourceChanged
+	}
+	if err != nil {
+		return err
+	}
+	if !slices.EqualFunc(orig, e.sites, func(x, y store.Site) bool {
+		return x.ID == y.ID && x.GAProperty == y.GAProperty && x.GSCSite == y.GSCSite
+	}) {
+		return ErrSourceChanged
+	}
+	return nil
+}
+
+// bill 是一次 AI 任务的配额与用量记录：开始前占一次配额，结束时记录 token 与内部成本，失败时不计入本月次数。
+type bill struct {
+	a    *Agent
+	id   int64
+	m    store.AIModel
+	done bool
+}
+
+// begin 为当前用户开始一次 AI 任务：选模型、检查全站每日 token 上限、占用本月次数配额。
 func (a *Agent) begin(ctx context.Context, kind string) (*llm.Client, *bill, error) {
 	uid := store.UserID(ctx)
 	m, err := a.Store.ModelFor(ctx, uid)
@@ -128,14 +160,14 @@ func (a *Agent) begin(ctx context.Context, kind string) (*llm.Client, *bill, err
 	if _, _, over := a.Budget(ctx); over {
 		return nil, nil, ErrBudget
 	}
-	hold := m.Hold(kind)
-	id, err := a.Store.Reserve(ctx, uid, kind, m.Name, hold)
-	budget := hold
-	if u, uerr := a.Store.User(ctx, uid); err == nil && uerr == nil && u.Credits > 0 {
-		budget += u.Credits // 预扣之后还剩的余额也付得起
+	p := a.Store.PlanOf(ctx, uid)
+	reserve := a.Store.ReserveCall
+	if isAuto(ctx) {
+		reserve = a.Store.ReserveAutoCall
 	}
-	if errors.Is(err, store.ErrNoCredits) {
-		return nil, nil, ErrNoCredits
+	id, err := reserve(ctx, uid, kind, m.Name, p.MonthlyCalls, a.Store.MonthStart(ctx))
+	if errors.Is(err, store.ErrQuotaExceeded) {
+		return nil, nil, ErrQuota
 	}
 	if err != nil {
 		return nil, nil, err
@@ -145,15 +177,10 @@ func (a *Agent) begin(ctx context.Context, kind string) (*llm.Client, *bill, err
 	c.Thinking, c.Light = m.Thinking(kind), m.Thinking("repair") // 思考强度按任务类型定
 	c.KeepReasoning = m.KeepReasoning()
 	c.Log = a.Log
-	return c, &bill{a: a, id: id, m: m, budget: budget}, nil
+	return c, &bill{a: a, id: id, m: m}, nil
 }
 
-// settle 按任务的结果结算：成功照常扣，失败全额退回。ok 表示拿到了能用的结果（例如回答解析成功）。
-func (b *bill) settle(u llm.Usage, err error, ok bool) {
-	b.finish(u, err != nil || !ok)
-}
-
-// finish 结算。failed 为 true 时全额退回（用户不为失败的任务付费）；重复调用只算第一次。
+// finish 结束记录。failed 为 true 时不计入本月次数；重复调用只算第一次。
 func (b *bill) finish(u llm.Usage, failed bool) { b.close(u, failed, "") }
 
 func (b *bill) close(u llm.Usage, failed bool, note string) {
@@ -161,17 +188,17 @@ func (b *bill) close(u llm.Usage, failed bool, note string) {
 		return
 	}
 	b.done = true
-	ctx, cancel := finishCtx()
+	ctx, cancel := finishCtx(context.Background())
 	defer cancel()
-	charge := b.m.Cost(u.PromptTokens, u.CompletionTokens, u.Cached())
+	cost := b.m.Cost(u.PromptTokens, u.CompletionTokens, u.Cached())
 	switch {
-	case failed:
-		charge, note = 0, "没有成功，已全额退回"
-	case note == "" && u.Estimated:
+	case failed && note == "":
+		note = "没有成功，未计入本月次数"
+	case !failed && note == "" && u.Estimated:
 		note = "接口没有返回用量，按字数估算"
 	}
-	if err := b.a.Store.Settle(ctx, b.id, u.PromptTokens, u.CompletionTokens, u.Cached(), charge, note); err != nil {
-		b.a.Log.Error("结算积分失败", "ledger", b.id, "err", err)
+	if err := b.a.Store.FinishCall(ctx, b.id, u.PromptTokens, u.CompletionTokens, u.Cached(), cost, failed, note); err != nil {
+		b.a.Log.Error("保存 AI 用量失败", "ledger", b.id, "err", err)
 	}
 }
 
@@ -179,7 +206,7 @@ func (b *bill) close(u llm.Usage, failed bool, note string) {
 // 只用来挡住偶尔失控的输出：出现过一份洞察“想”了 6 万多 token 的情况。
 const maxOutput = 16000
 
-func (e *toolEnv) runner(c *llm.Client, b *bill, onTool func(string, string, bool)) *llm.Agent {
+func (e *toolEnv) runner(c *llm.Client, _ *bill, onTool func(string, string, bool)) *llm.Agent {
 	defs := toolDefs()
 	hasGA := slices.ContainsFunc(e.sites, func(s store.Site) bool { return !s.Demo && s.GAProperty != "" })
 	hasGSC := slices.ContainsFunc(e.sites, func(s store.Site) bool { return !s.Demo && s.GSCSite != "" })
@@ -192,15 +219,18 @@ func (e *toolEnv) runner(c *llm.Client, b *bill, onTool func(string, string, boo
 		}
 		return false
 	})
-	return &llm.Agent{Client: c, Tools: defs, Handlers: hs, MaxSteps: 6, MaxCalls: 5, MaxOutput: maxOutput, OnTool: onTool, Budget: b.near}
+	return &llm.Agent{Client: c, Tools: defs, Handlers: hs, MaxSteps: 6, MaxCalls: 5, MaxOutput: maxOutput, OnTool: onTool}
 }
 
-const systemPrompt = `你帮站长解读网站统计，用中文回答。只引用本次的日期、数据和对象，原样保留 [[S1]] 等编号；工具的 site_id 是 S 后的数字。先说影响最大的变化和证据，再给能验证的下一步。比较需注明对比期；缺失不能算零，近似人数不能当作去重总人数。相关性不能证明原因，有推测要标明；没有异常或证据时可以少写或不给建议。只查询回答所缺的维度；过滤值用同维度的对象编号，渠道和设备也可直接用已显示的名称。`
+const basePrompt = `你帮站长解读网站统计，用中文回答。只引用本次的日期、数据和对象，原样保留 [[S1]] 等编号。先说影响最大的变化和证据，再给能验证的下一步。比较需注明对比期；缺失不能算零，近似人数不能当作去重总人数。百分点和比例直接按已给数值写（不要把小数当百分数再缩放），没有异常或证据时可以少写或不给建议；相关性不能证明原因，推测要标明。`
+
+const systemPrompt = basePrompt + `需要补查时才调工具，只查询回答所缺的维度；工具的 site_id 填 S 后的数字；过滤值用同维度的对象编号，渠道和设备也可直接用已显示的名称。`
 
 // finishCtx 专门用来把任务结果写回数据库。任务自己的 ctx 这时可能已经超时或被取消，
 // 再用它写会立刻失败，记录就一直停在“进行中”（问答会因此拒绝后面所有的新问题）。
-func finishCtx() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.Background(), 15*time.Second)
+// 保留任务所属用户和自动报告范围，只解除原超时和取消信号。
+func finishCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 }
 
 // recovered 在后台任务的 defer 里调用：任务里出现 panic 时记下日志并返回 true，由调用方把记录标成失败。
@@ -225,25 +255,38 @@ type briefFact struct {
 type factLines []briefFact
 
 func (f factLines) lookup(ref string) *briefFact {
-	n, err := strconv.Atoi(strings.TrimPrefix(strings.TrimSpace(ref), "E"))
+	s := strings.TrimSpace(ref)
+	s = strings.TrimPrefix(s, "[")
+	s = strings.TrimSuffix(s, "]")
+	s = strings.TrimSpace(s)
+	if len(s) > 0 && (s[0] == 'E' || s[0] == 'e') {
+		s = s[1:]
+	}
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == 0 {
+		return nil
+	}
+	n, err := strconv.Atoi(s[:i])
 	if err != nil || n < 1 || n > len(f) {
 		return nil
 	}
 	return &f[n-1]
 }
 
-func brief[T any](ctx context.Context, c *llm.Client, b *bill, lines factLines, task string, valid func(T) bool) (T, llm.Usage, bool, error) {
+func brief[T any](ctx context.Context, c *llm.Client, lines factLines, task string, valid func(T) bool) (T, llm.Usage, bool, error) {
 	var out T
 	var req strings.Builder
 	for i, line := range lines {
 		fmt.Fprintf(&req, "E%d %s\n", i+1, line.prompt)
 	}
 	if len(lines) == 0 {
-		b.finish(llm.Usage{}, true)
 		return out, llm.Usage{}, false, nil
 	}
 	facts := req.String()
-	resp, err := c.Chat(ctx, llm.Request{Messages: []llm.Message{{Role: "system", Content: systemPrompt}, {Role: "user", Content: facts + task}}, MaxTokens: maxOutput, Temperature: 0.3})
+	resp, err := c.Chat(ctx, llm.Request{Messages: []llm.Message{{Role: "system", Content: basePrompt}, {Role: "user", Content: facts + task}}, MaxTokens: maxOutput, Temperature: 0.3})
 	res := llm.RunResult{}
 	ok := false
 	if resp != nil {
@@ -255,7 +298,6 @@ func brief[T any](ctx context.Context, c *llm.Client, b *bill, lines factLines, 
 	if err == nil {
 		out, ok = parseOrRepair(ctx, c, &res, task, facts, valid)
 	}
-	b.settle(res.Usage, err, ok)
 	if errors.Is(err, llm.ErrContentFilter) {
 		err = nil
 	}
@@ -273,7 +315,7 @@ func parseOrRepair[T any](ctx context.Context, c *llm.Client, res *llm.RunResult
 		facts += "\n补充查询：\n" + strings.Join(res.ToolResults, "\n")
 	}
 	resp, err := c.Chat(ctx, llm.Request{Thinking: c.Light, MaxTokens: maxOutput, Messages: []llm.Message{
-		{Role: "system", Content: "把给定的统计证据整理成指定的 JSON 格式。只能引用这些证据及编号，区分事实和推测。只输出 JSON。"},
+		{Role: "system", Content: "把给定的统计证据整理成指定的 JSON 格式。严格保留 [[S1]]、[[P1]]、[[Q1]]、[[D1]] 等编号及原数字和百分比，不得编造数据或改写编号，区分事实和推测。只输出 JSON。"},
 		{Role: "user", Content: "格式要求：\n" + format + "\n\n已核实的证据：\n" + facts},
 	}})
 	if resp != nil {

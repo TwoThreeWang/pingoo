@@ -34,12 +34,12 @@ var seoPages = map[string]seoPage{
 	"landing": {Title: "Pingoo · 用 AI 读懂 Google Analytics 和 Search Console 的网站数据简报",
 		Desc:     "Pingoo 每天同步 Google Analytics 和 Search Console 的数据，自动找出流量上涨、下滑、新搜索词和统计代码失效等变化，再让 AI 用大白话讲清原因和下一步。适合同时运营多个网站的独立开发者，免费注册。",
 		Keywords: seoKeywords + ",网站简报,流量异常提醒,多网站管理", Sitemap: true},
-	"help": {Desc: "Pingoo 使用帮助：怎么连接 Google Analytics 和 Search Console 服务账号、各项指标和提醒是什么意思、积分和套餐怎么算、常见问题。",
+	"help": {Desc: "Pingoo 使用帮助：怎么连接 Google Analytics 和 Search Console 服务账号、各项指标和提醒是什么意思、套餐与每月 AI 次数、常见问题。",
 		Keywords: seoKeywords + ",GA 服务账号,Search Console API,使用帮助", Sitemap: true},
 	"about": {Desc: "关于 Pingoo：一个给独立开发者的网站数据简报工具，把 GA 和 Search Console 的数据变成每天能看懂的结论和建议。",
 		Keywords: seoKeywords, Sitemap: true},
 	"privacy": {Desc: "Pingoo 隐私政策：我们收集哪些信息、怎么使用和保护、数据保留多久，以及你可以怎么管理和删除它们。", Sitemap: true},
-	"terms":   {Desc: "Pingoo 服务条款：账号、积分、套餐、AI 功能的使用规则和责任说明。", Sitemap: true},
+	"terms":   {Desc: "Pingoo 服务条款：账号、套餐、每月 AI 次数、AI 功能的使用规则和责任说明。", Sitemap: true},
 	"register": {Desc: "免费注册 Pingoo，只需要一个邮箱。连接 Google Analytics 和 Search Console 后，每天自动收到所有网站的数据简报和 AI 分析。",
 		Keywords: seoKeywords, Sitemap: true},
 	"changelog": {Desc: "Pingoo 更新日志：每个版本新增的功能、改进和修复。", Sitemap: true},
@@ -66,8 +66,9 @@ func (s *Server) seoFor(w http.ResponseWriter, r *http.Request, name, title, lay
 	}
 	ctx := r.Context()
 	base := s.siteURL(ctx)
-	// 重置密码的地址里带着一次性的链接令牌，不能让统计代码把它发出去；本机调试、还没在后台填站点地址时也不统计
-	if name != "reset" && !isLocalURL(base) {
+	selfHosted := s.Cfg != nil && s.Cfg.SelfHosted
+	// 重置密码的地址里带着一次性的链接令牌，不能让统计代码把它发出去；自部署模式、本机调试、还没在后台填站点地址时也不加载第三方统计
+	if !selfHosted && name != "reset" && !isLocalURL(base) {
 		v.GTM = gtmID
 		w.Header().Set("Content-Security-Policy", publicCSP)
 	}
@@ -81,7 +82,7 @@ func (s *Server) seoFor(w http.ResponseWriter, r *http.Request, name, title, lay
 		v.Title = p.Title
 	}
 	if name == "landing" {
-		v.LD = s.landingLD(ctx, base, p.Desc)
+		v.LD = s.landingLD(ctx, base, p.Desc, selfHosted)
 	}
 	return v
 }
@@ -98,22 +99,24 @@ func isLocalURL(u string) bool {
 // currencyCodes 把后台填的货币符号换成结构化数据要的 ISO 4217 代码；认不出的符号就不写价格。
 var currencyCodes = map[string]string{"$": "USD", "US$": "USD", "¥": "CNY", "￥": "CNY", "CN¥": "CNY", "€": "EUR", "£": "GBP", "HK$": "HKD", "NT$": "TWD", "JP¥": "JPY"}
 
-// landingLD 是首页的结构化数据：网站、组织，以及带各档价格的软件应用。
-func (s *Server) landingLD(ctx context.Context, base, desc string) map[string]any {
+// landingLD 是首页的结构化数据：网站、组织，以及带各档价格的软件应用（自部署模式不输出商业套餐信息）。
+func (s *Server) landingLD(ctx context.Context, base, desc string, selfHosted bool) map[string]any {
 	app := map[string]any{"@type": "SoftwareApplication", "name": "Pingoo", "url": base + "/", "description": desc,
 		"applicationCategory": "BusinessApplication", "operatingSystem": "Web", "inLanguage": "zh-CN"}
-	cfg := s.Store.Plans(ctx)
-	if code := currencyCodes[strings.TrimSpace(cfg.Currency)]; code != "" {
-		var offers []map[string]any
-		for _, p := range cfg.List() {
-			if p.Paid() && p.Price <= 0 {
-				continue // 没填价格的付费档不展示价格
+	if !selfHosted {
+		cfg := s.Store.Plans(ctx)
+		if code := currencyCodes[strings.TrimSpace(cfg.Currency)]; code != "" {
+			var offers []map[string]any
+			for _, p := range cfg.List() {
+				if p.Paid() && p.Price <= 0 {
+					continue // 没填价格的付费档不展示价格
+				}
+				offers = append(offers, map[string]any{"@type": "Offer", "name": p.Name, "price": strconv.FormatFloat(p.Price, 'f', -1, 64),
+					"priceCurrency": code, "url": base + "/#pricing"})
 			}
-			offers = append(offers, map[string]any{"@type": "Offer", "name": p.Name, "price": strconv.FormatFloat(p.Price, 'f', -1, 64),
-				"priceCurrency": code, "url": base + "/#pricing"})
-		}
-		if len(offers) > 0 {
-			app["offers"] = offers
+			if len(offers) > 0 {
+				app["offers"] = offers
+			}
 		}
 	}
 	return map[string]any{"@context": "https://schema.org", "@graph": []any{
@@ -128,7 +131,7 @@ func (s *Server) robots(w http.ResponseWriter, r *http.Request) {
 	var b strings.Builder
 	b.WriteString("User-agent: *\nAllow: /\n")
 	for _, p := range []string{"/overview", "/sites/", "/reports", "/chat", "/messages/", "/diagnoses/", "/todos", "/part/",
-		"/credits", "/settings", "/admin", "/forgot", "/reset"} {
+		"/settings", "/admin", "/forgot", "/reset"} {
 		b.WriteString("Disallow: " + p + "\n")
 	}
 	b.WriteString("\nSitemap: " + s.siteURL(r.Context()) + "/sitemap.xml\n")

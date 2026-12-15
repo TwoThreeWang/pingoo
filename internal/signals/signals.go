@@ -114,11 +114,12 @@ func week(t time.Time) string  { y, w := t.ISOWeek(); return fmt.Sprintf("%d-W%0
 
 func title(t, path string) string { return metrics.BookTitle(t, path) }
 
-// Detect 对一个网站跑一遍所有规则。
+// Detect 对一个网站跑一遍所有规则。GA 和 Search Console 独立检测，纯 GSC 站点也能触发搜索排名告警。
 func (d *Detector) Detect(ctx context.Context, site store.Site) {
 	ctx = store.WithUser(ctx, site.UserID) // 按网站主人关掉的提醒类型来检测
 	latest := d.M.GALatest(ctx, site.ID)
-	if latest.IsZero() {
+	gscLatest := d.M.GSCLatest(ctx, site.ID)
+	if latest.IsZero() && gscLatest.IsZero() {
 		return
 	}
 	c := detection{muted: map[string]bool{}, factor: floorFactor(site.SignalLevel)}
@@ -126,132 +127,149 @@ func (d *Detector) Detect(ctx context.Context, site store.Site) {
 		c.muted[k] = true
 	}
 	ctx = context.WithValue(ctx, ctxKey{}, c)
-	d.dailyAnomalies(ctx, site, latest, c)
+	if !latest.IsZero() {
+		d.dailyAnomalies(ctx, site, latest, c)
 
-	loc := site.Location()
-	r7 := period.Custom(latest.AddDate(0, 0, -6), latest)
-	r28 := period.Custom(latest.AddDate(0, 0, -27), latest)
-	_ = loc
+		r7 := period.Custom(latest.AddDate(0, 0, -6), latest)
+		r28 := period.Custom(latest.AddDate(0, 0, -27), latest)
 
-	// 页面飙升
-	if rows, err := d.M.Content(ctx, site, r7, "rising"); err == nil {
-		for _, p := range rows {
-			if c.atLeast(float64(p.Views), 150) && float64(p.Views) >= float64(p.PrevViews)*3 {
-				src := strings.TrimSpace(p.Main)
-				short := "浏览飙升"
-				if src != "" {
-					if i := strings.LastIndex(src, " "); i > 0 {
-						short = src[:i] + " 带来流量"
+		page7 := d.M.Comparable(ctx, site.ID, "ga_daily_pages", r7)
+		page28 := d.M.Comparable(ctx, site.ID, "ga_daily_pages", r28)
+		src7 := d.M.Comparable(ctx, site.ID, "ga_daily_sources", r7)
+		src28 := d.M.Comparable(ctx, site.ID, "ga_daily_sources", r28)
+
+		// 页面飙升
+		if page7 {
+			if rows, err := d.M.Content(ctx, site, r7, "rising"); err == nil {
+				for _, p := range rows {
+					if c.atLeast(float64(p.Views), 150) && float64(p.Views) >= float64(p.PrevViews)*3 {
+						src := strings.TrimSpace(p.Main)
+						short := "浏览飙升"
+						if src != "" {
+							if i := strings.LastIndex(src, " "); i > 0 {
+								short = src[:i] + " 带来流量"
+							}
+						}
+						growth := "新上线"
+						if p.PrevViews > 0 {
+							growth = fmt.Sprintf("+%.0f%%", (float64(p.Views)/float64(p.PrevViews)-1)*100)
+						}
+						t := fmt.Sprintf("%s近 7 天浏览 %s（上期 %s，%s）", title(p.Title, p.Path), fmtN(float64(p.Views)), fmtN(float64(p.PrevViews)), growth)
+						if src != "" {
+							t += "，主要来自 " + src
+						}
+						d.emit(ctx, site, "page_surge", "good", t, short, d.peakDay(ctx, site.ID, p.Path, r7), "page:"+p.Path+":"+week(latest),
+							map[string]any{"path": p.Path, "views": p.Views, "prev": p.PrevViews})
 					}
 				}
-				growth := "新上线"
-				if p.PrevViews > 0 {
-					growth = fmt.Sprintf("+%.0f%%", (float64(p.Views)/float64(p.PrevViews)-1)*100)
+			}
+		}
+		// 页面下滑
+		if page28 {
+			if rows, err := d.M.Content(ctx, site, r28, "declining"); err == nil {
+				for _, p := range topN(rows, 2) {
+					if c.atLeast(float64(p.PrevViews), 200) && float64(p.Views) <= float64(p.PrevViews)*0.65 {
+						t := fmt.Sprintf("%s近 28 天浏览 −%.0f%%（%s → %s），%s", title(p.Title, p.Path), (1-float64(p.Views)/float64(p.PrevViews))*100,
+							fmtN(float64(p.PrevViews)), fmtN(float64(p.Views)), p.Main)
+						d.emit(ctx, site, "page_decline", "warn", t, "", latest, "page:"+p.Path+":"+month(latest), map[string]any{"path": p.Path})
+					}
 				}
-				t := fmt.Sprintf("%s近 7 天浏览 %s（上期 %s，%s）", title(p.Title, p.Path), fmtN(float64(p.Views)), fmtN(float64(p.PrevViews)), growth)
-				if src != "" {
-					t += "，主要来自 " + src
+			}
+		}
+		// 新冒头的页面
+		if page7 {
+			if rows, err := d.M.Content(ctx, site, r7, "fresh"); err == nil {
+				for _, p := range topN(rows, 2) {
+					if c.atLeast(float64(p.Views), 100) {
+						t := fmt.Sprintf("新页面%s上线后 7 天内浏览 %s", title(p.Title, p.Path), fmtN(float64(p.Views)))
+						if p.Main != "" {
+							t += "，主要来自 " + p.Main
+						}
+						d.emit(ctx, site, "page_new", "good", t, shortTitle(p.Title, p.Path)+" 上线", p.FirstSeen, "page:"+p.Path,
+							map[string]any{"path": p.Path})
+					}
 				}
-				d.emit(ctx, site, "page_surge", "good", t, short, d.peakDay(ctx, site.ID, p.Path, r7), "page:"+p.Path+":"+week(latest),
-					map[string]any{"path": p.Path, "views": p.Views, "prev": p.PrevViews})
 			}
 		}
-	}
-	// 页面下滑
-	if rows, err := d.M.Content(ctx, site, r28, "declining"); err == nil {
-		for _, p := range topN(rows, 2) {
-			if c.atLeast(float64(p.PrevViews), 200) && float64(p.Views) <= float64(p.PrevViews)*0.65 {
-				t := fmt.Sprintf("%s近 28 天浏览 −%.0f%%（%s → %s），%s", title(p.Title, p.Path), (1-float64(p.Views)/float64(p.PrevViews))*100,
-					fmtN(float64(p.PrevViews)), fmtN(float64(p.Views)), p.Main)
-				d.emit(ctx, site, "page_decline", "warn", t, "", latest, "page:"+p.Path+":"+month(latest), map[string]any{"path": p.Path})
-			}
-		}
-	}
-	// 新冒头的页面
-	if rows, err := d.M.Content(ctx, site, r7, "fresh"); err == nil {
-		for _, p := range topN(rows, 2) {
-			if c.atLeast(float64(p.Views), 100) {
-				t := fmt.Sprintf("新页面%s上线后 7 天内浏览 %s", title(p.Title, p.Path), fmtN(float64(p.Views)))
-				if p.Main != "" {
-					t += "，主要来自 " + p.Main
+		// 新外链
+		if src7 {
+			if rows, err := d.M.Sources(ctx, site, r7, "referrers"); err == nil {
+				for _, s := range topN(rows, 3) {
+					t := fmt.Sprintf("新外链 %s 带来 %s 位访客，平均停留 %s", s.Name, fmtN(float64(s.Sessions)), durZh(s.Dwell))
+					if s.Landing != "" {
+						t += "，落在" + s.Landing
+					}
+					d.emit(ctx, site, "new_referrer", "good", t, metrics.SourceLabel("Referral", s.Name), s.FirstSeen, "ref:"+s.Name,
+						map[string]any{"source": s.Name, "sessions": s.Sessions})
 				}
-				d.emit(ctx, site, "page_new", "good", t, shortTitle(p.Title, p.Path)+" 上线", p.FirstSeen, "page:"+p.Path,
-					map[string]any{"path": p.Path})
 			}
 		}
-	}
-	// 新外链
-	if rows, err := d.M.Sources(ctx, site, r7, "referrers"); err == nil {
-		for _, s := range topN(rows, 3) {
-			t := fmt.Sprintf("新外链 %s 带来 %s 位访客，平均停留 %s", s.Name, fmtN(float64(s.Sessions)), durZh(s.Dwell))
-			if s.Landing != "" {
-				t += "，落在" + s.Landing
-			}
-			d.emit(ctx, site, "new_referrer", "good", t, metrics.SourceLabel("Referral", s.Name), s.FirstSeen, "ref:"+s.Name,
-				map[string]any{"source": s.Name, "sessions": s.Sessions})
-		}
-	}
-	// AI 来源
-	if rows, err := d.M.Sources(ctx, site, r28, "ai"); err == nil {
-		cur, prev := 0, 0
-		var top string
-		for i, s := range rows {
-			cur += s.Sessions
-			prev += s.Prev
-			if i == 0 {
-				top = metrics.SourceLabel("Referral", s.Name)
+		// AI 来源
+		if src28 {
+			cur, prev := d.M.AISourceTotals(ctx, site.ID, r28)
+			if c.atLeast(float64(cur), 30) && float64(cur) >= float64(prev)*1.5 {
+				var top string
+				if rows, err := d.M.Sources(ctx, site, r28, "ai"); err == nil && len(rows) > 0 {
+					top = metrics.SourceLabel("Referral", rows[0].Name)
+				}
+				t := fmt.Sprintf("来自 AI 助手的访客近 28 天 %s 人", fmtN(float64(cur)))
+				if prev > 0 {
+					t += fmt.Sprintf("，比上期 +%.0f%%", (float64(cur)/float64(prev)-1)*100)
+				}
+				if top != "" {
+					t += "，最多的是 " + top
+				}
+				d.emit(ctx, site, "ai_referrer", "good", t, "", latest, "ai:"+month(latest), map[string]any{"sessions": cur, "prev": prev})
 			}
 		}
-		if c.atLeast(float64(cur), 30) && float64(cur) >= float64(prev)*1.5 {
-			t := fmt.Sprintf("来自 AI 助手的访客近 28 天 %s 人", fmtN(float64(cur)))
-			if prev > 0 {
-				t += fmt.Sprintf("，比上期 +%.0f%%", (float64(cur)/float64(prev)-1)*100)
-			}
-			t += "，最多的是 " + top
-			d.emit(ctx, site, "ai_referrer", "good", t, "", latest, "ai:"+month(latest), map[string]any{"sessions": cur, "prev": prev})
-		}
-	}
-	// 搜索：排名下滑、差一点上首页、高曝光低点击
-	if rows, err := d.M.Search(ctx, site, r7, "drops"); err == nil {
-		for _, q := range topN(rows, 3) {
-			if q.PrevPos <= 6 && q.Pos-q.PrevPos >= 2.5 && c.atLeast(float64(q.PrevClicks), 10) {
-				t := fmt.Sprintf("“%s”排名 %.1f → %.1f，这个词的点击 %s", q.Query, q.PrevPos, q.Pos, signedPct(float64(q.Clicks), float64(q.PrevClicks)))
-				d.emit(ctx, site, "rank_drop", "warn", t, "“"+q.Query+"”排名下滑", latest, "q:"+q.Query+":"+week(latest),
-					map[string]any{"query": q.Query, "from": q.PrevPos, "to": q.Pos})
+		// 手机端体验
+		a := d.M.Audience(ctx, site, r28)
+		var mob, desk *metrics.DeviceRow
+		for i := range a.Devices {
+			switch a.Devices[i].Name {
+			case "手机":
+				mob = &a.Devices[i]
+			case "电脑":
+				desk = &a.Devices[i]
 			}
 		}
+		if mob != nil && desk != nil && mob.Share >= 0.2 && desk.EngRate-mob.EngRate >= 0.2 {
+			t := fmt.Sprintf("手机端认真阅读的比例 %.0f%%，电脑端 %.0f%%，手机体验可能有问题", mob.EngRate*100, desk.EngRate*100)
+			d.emit(ctx, site, "mobile_gap", "warn", t, "", latest, "mobile:"+month(latest), map[string]any{"mobile": mob.EngRate, "desktop": desk.EngRate})
+		}
+		// 404
+		for _, h := range d.M.Health(ctx, site) {
+			if strings.Contains(h.Title, "404") && h.Status == "warn" {
+				d.emit(ctx, site, "not_found", "info", h.Title+"，"+strings.TrimSuffix(h.Detail, "。"), "", latest, "404:"+month(latest), nil)
+			}
+		}
+		d.adSignals(ctx, site, latest, c)
 	}
-	if n, impr, top := d.M.NearTopSummary(ctx, site, r28); n >= 3 && top != nil {
-		t := fmt.Sprintf("%d 个搜索词排在第 8～20 位，合计 %s 次曝光，离首页只差一点；最有希望的是“%s”（第 %.1f 位）", n, fmtN(float64(impr)), top.Query, top.Pos)
-		d.emit(ctx, site, "near_top", "chance", t, "", latest, "near:"+month(latest), map[string]any{"count": n, "impressions": impr})
-	}
-	if rows, err := d.M.Search(ctx, site, r28, "ctr"); err == nil && len(rows) > 0 {
-		q := rows[0]
-		t := fmt.Sprintf("“%s”曝光 %s 次，点击率仅 %.1f%%（同排名平均约 %.0f%%），标题和描述值得重写", q.Query, fmtN(float64(q.Impr)), q.CTR*100, q.Expected*100)
-		d.emit(ctx, site, "low_ctr", "chance", t, "", latest, "ctr:"+q.Query+":"+month(latest), map[string]any{"query": q.Query, "path": q.Path})
-	}
-	// 手机端体验
-	a := d.M.Audience(ctx, site, r28)
-	var mob, desk *metrics.DeviceRow
-	for i := range a.Devices {
-		switch a.Devices[i].Name {
-		case "手机":
-			mob = &a.Devices[i]
-		case "电脑":
-			desk = &a.Devices[i]
+	// 搜索：排名下滑、差一点上首页、高曝光低点击（按 GSC 最新同步日期独立评估，支持纯 GSC 站点）
+	if !gscLatest.IsZero() {
+		r7g := period.Custom(gscLatest.AddDate(0, 0, -6), gscLatest)
+		r28g := period.Custom(gscLatest.AddDate(0, 0, -27), gscLatest)
+		if cr, _, ok := d.M.SearchRange(ctx, site, r7g); ok && d.M.Comparable(ctx, site.ID, "gsc_daily_queries", cr) {
+			if rows, err := d.M.Search(ctx, site, r7g, "drops"); err == nil {
+				for _, q := range topN(rows, 3) {
+					if q.PrevPos <= 6 && q.Pos-q.PrevPos >= 2.5 && c.atLeast(float64(q.PrevClicks), 10) {
+						t := fmt.Sprintf("“%s”排名 %.1f → %.1f，这个词的点击 %s", q.Query, q.PrevPos, q.Pos, signedPct(float64(q.Clicks), float64(q.PrevClicks)))
+						d.emit(ctx, site, "rank_drop", "warn", t, "“"+q.Query+"”排名下滑", gscLatest, "q:"+q.Query+":"+week(gscLatest),
+							map[string]any{"query": q.Query, "from": q.PrevPos, "to": q.Pos})
+					}
+				}
+			}
+		}
+		if n, impr, top := d.M.NearTopSummary(ctx, site, r28g); n >= 3 && top != nil {
+			t := fmt.Sprintf("%d 个搜索词排在第 8～20 位，合计 %s 次曝光，离首页只差一点；最有希望的是“%s”（第 %.1f 位）", n, fmtN(float64(impr)), top.Query, top.Pos)
+			d.emit(ctx, site, "near_top", "chance", t, "", gscLatest, "near:"+month(gscLatest), map[string]any{"count": n, "impressions": impr, "query": top.Query, "path": top.Path})
+		}
+		if rows, err := d.M.Search(ctx, site, r28g, "ctr"); err == nil && len(rows) > 0 {
+			q := rows[0]
+			t := fmt.Sprintf("“%s”曝光 %s 次，点击率仅 %.1f%%（同排名平均约 %.0f%%），标题和描述值得重写", q.Query, fmtN(float64(q.Impr)), q.CTR*100, q.Expected*100)
+			d.emit(ctx, site, "low_ctr", "chance", t, "", gscLatest, "ctr:"+q.Query+":"+month(gscLatest), map[string]any{"query": q.Query, "path": q.Path})
 		}
 	}
-	if mob != nil && desk != nil && mob.Share >= 0.2 && desk.EngRate-mob.EngRate >= 0.2 {
-		t := fmt.Sprintf("手机端认真阅读的比例 %.0f%%，电脑端 %.0f%%，手机体验可能有问题", mob.EngRate*100, desk.EngRate*100)
-		d.emit(ctx, site, "mobile_gap", "warn", t, "", latest, "mobile:"+month(latest), map[string]any{"mobile": mob.EngRate, "desktop": desk.EngRate})
-	}
-	// 404
-	for _, c := range d.M.Health(ctx, site) {
-		if strings.Contains(c.Title, "404") && c.Status == "warn" {
-			d.emit(ctx, site, "not_found", "info", c.Title+"，"+strings.TrimSuffix(c.Detail, "。"), "", latest, "404:"+month(latest), nil)
-		}
-	}
-	d.adSignals(ctx, site, latest, c)
 }
 
 // adSignals 是网站上广告收益（AdSense 等）的两条规则：
@@ -262,9 +280,13 @@ func (d *Detector) adSignals(ctx context.Context, site store.Site, latest time.T
 	if !d.M.HasAds(ctx, site.ID) {
 		return
 	}
-	cur := d.M.AdTotals(ctx, site.ID, latest.AddDate(0, 0, -6), latest)
-	base := d.M.AdTotals(ctx, site.ID, latest.AddDate(0, 0, -34), latest.AddDate(0, 0, -7))
-	if base.Revenue > 0 && base.Views > 0 && c.atLeast(float64(cur.Views), 1000) {
+	r7 := period.Custom(latest.AddDate(0, 0, -6), latest)
+	baseR := period.Custom(latest.AddDate(0, 0, -34), latest.AddDate(0, 0, -7))
+	curCov, _ := d.M.Coverage(ctx, site.ID, "ga_daily", r7)
+	baseCov, _ := d.M.Coverage(ctx, site.ID, "ga_daily", baseR)
+	cur := d.M.AdTotals(ctx, site.ID, r7.Start, r7.End)
+	base := d.M.AdTotals(ctx, site.ID, baseR.Start, baseR.End)
+	if curCov >= 7 && baseCov >= 28 && base.Revenue > 0 && base.Views > 0 && c.atLeast(float64(cur.Views), 1000) {
 		rpm, baseRPM := cur.RPM(), base.RPM()
 		viewsChange := (float64(cur.Views)/7)/(float64(base.Views)/28) - 1
 		if baseRPM > 0 && rpm <= baseRPM*0.7 && viewsChange > -0.15 {

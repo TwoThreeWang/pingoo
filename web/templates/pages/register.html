@@ -2,6 +2,13 @@
 <main class="login">
   {{template "auth-pitch"}}
   <section>
+    {{if $d.SignupClosed}}
+    <div class="form">
+      <h2>暂不开放注册</h2>
+      <p>当前实例已关闭公开注册。如果你是管理员或已有账号，请直接登录。</p>
+      <a class="btn dark" href="/login">去登录</a>
+    </div>
+    {{else}}
     <form class="form" method="post" action="/register" data-pow>
       {{template "pow-fields" $d}}
       <h2>免费注册</h2>
@@ -12,6 +19,7 @@
       <button class="btn dark" type="submit">注册并发送初始密码</button>
       <div class="forgot">注册即表示同意<a class="tlink" href="/terms">服务条款</a>和<a class="tlink" href="/privacy">隐私政策</a>。已经有账号？<a class="tlink" href="/login">登录</a></div>
     </form>
+    {{end}}
   </section>
 </main>
 {{end}}

@@ -23,16 +23,24 @@
       <div class="kicker mono"><span class="dia"></span>{{$d.Range.Kicker}}摘要</div>
       <div class="loading-block"><div class="skel" style="width:80%;height:28px"></div><div class="skel" style="width:55%;height:28px"></div><div class="skel" style="width:90%"></div><div class="skel" style="width:70%"></div></div>
     </div>
+    {{$ovHasGA := or $d.O.HasGA (gt $d.O.Visitors 0) (gt $d.O.VisitorsPrev 0) $d.O.VisitorsNoCompare (gt (len $d.O.Series.Cur) 0)}}
+    {{$gaN := $d.O.GASites}}{{if eq $gaN 0}}{{$gaN = len $d.O.Cards}}{{end}}
     <div class="hero">
-      <div class="k"><span>访客 · {{len $d.O.Cards}} 个网站合计</span>
-        <span class="legend"><span><i style="background:var(--accent)"></i>本期</span><span><i style="background:var(--prev)"></i>{{$d.Range.PrevName}}</span></span></div>
+      <div class="k"><span>访客{{if $ovHasGA}} · {{$gaN}} 个网站合计{{end}}</span>
+        {{if $ovHasGA}}<span class="legend"><span><i style="background:var(--accent)"></i>本期</span>{{if $d.O.Series.Prev}}<span><i style="background:var(--prev)"></i>{{$d.Range.PrevName}}</span>{{end}}</span>{{end}}</div>
+      {{if $ovHasGA}}
       <div class="n">{{num $d.O.Visitors}}</div>
-      <div class="m">{{delta $d.O.Visitors $d.O.VisitorsPrev 1}}<span>{{$d.Range.PrevName}} {{num $d.O.VisitorsPrev}}</span></div>
-      <div class="chart" tabindex="0" aria-label="合计访客趋势，按左右方向键查看每个时间点" data-chart="{{json (chartCmp $d.O.Series (printf "%d 个网站合计" (len $d.O.Cards)) "访客" "count" $d.Range.PrevName)}}"></div>
+      {{if $d.O.VisitorsNoCompare}}<div class="m"><span class="d flat">{{gapText $d.O.VisitorsGap}}</span></div>{{else}}<div class="m">{{delta $d.O.Visitors $d.O.VisitorsPrev 1}}<span>{{$d.Range.PrevName}} {{num $d.O.VisitorsPrev}}</span></div>{{end}}
+      <div class="chart" tabindex="0" aria-label="合计访客趋势，按左右方向键查看每个时间点" data-chart="{{json (chartCmp $d.O.Series (printf "%d 个网站合计" $gaN) "访客" "count" $d.Range.PrevName)}}"></div>
+      {{else}}
+      <div class="n" style="color:var(--ink-3)">—</div>
+      <div class="m"><span>未连接 Google Analytics</span></div>
+      <div class="empty-line" style="margin:14px 0">接入 Google Analytics 后会在这里显示访客趋势。</div>
+      {{end}}
       <div class="minis">
         <div class="mini" title="在 Google 搜索结果中点进你网站的次数，来自 Search Console">
           <div class="k">搜索点击</div>
-          {{if $d.O.HasSearch}}<div class="n">{{num $d.O.Clicks}}</div><div class="m">{{delta $d.O.Clicks $d.O.ClicksPrev 1}}</div>
+          {{if $d.O.HasSearch}}<div class="n">{{num $d.O.Clicks}}</div><div class="m">{{if $d.O.ClicksNoCompare}}<span class="d flat">{{gapText $d.O.ClicksGap}}</span>{{else}}{{delta $d.O.Clicks $d.O.ClicksPrev 1}}{{end}}</div>
           {{else}}<div class="n" style="color:var(--ink-3)">—</div><div class="m">{{if $d.Range.Hourly}}GSC 延迟 2～3 天{{else}}暂无搜索数据{{end}}</div>{{end}}
         </div>
         <div class="mini" id="ov-live" title="过去 30 分钟内有活动的访客" hx-get="/part/overview-live" hx-trigger="load" hx-swap="innerHTML">
@@ -50,12 +58,35 @@
 
   <section class="sec">
     <div class="sec-h">
-      <h2>需要关注<small>{{len $d.O.Signals}}</small></h2>
+      <h2>涨流量与收入机会<small>{{len $d.Opportunities}}</small></h2>
+      <div class="r"><span class="mono">优先改这些地方见效最快</span>
+        {{if gt (len $d.Opportunities) $d.MaxAlert}}<button class="tlink" data-expand="opps" data-label="全部 {{len $d.Opportunities}} 条">全部 {{len $d.Opportunities}} 条</button>{{end}}</div>
+    </div>
+    <div class="alerts" id="opps">
+    {{range $i, $s := $d.Opportunities}}
+      <div class="alert{{if ge $i $d.MaxAlert}} more{{end}}">
+        <span class="i mono">{{pad2 (add $i 1)}}</span>
+        {{sev $s.Severity}}
+        <a class="s" href="/sites/{{$s.SiteID}}">{{$s.SiteName}}</a>
+        <span class="t">{{$s.Title}}</span>
+        {{if or (diagnosable $s.Severity) (eq $s.Kind "page_decline")}}<button class="act main" data-diagnose="/sites/{{$s.SiteID}}/diagnose?signal={{$s.ID}}">{{sigActionLabel $s.Severity $s.Kind}} <span class="arr">→</span></button>
+        {{else}}<a class="act" href="/sites/{{$s.SiteID}}?range=d28#{{signalSection $s.Kind}}">查看 <span class="arr">→</span></a>{{end}}
+        <button class="x" hx-post="/signals/{{$s.ID}}/dismiss" hx-target="closest .alert" hx-swap="outerHTML" title="忽略，不再提醒" aria-label="忽略">×</button>
+      </div>
+    {{else}}
+      <div class="empty-line">暂无待优化机会，出现排名 8～20 位的词、高曝光低点击页面或低收益高流量页面时会列在这里。</div>
+    {{end}}
+    </div>
+  </section>
+
+  <section class="sec">
+    <div class="sec-h">
+      <h2>异常提醒<small>{{len $d.Alerts}}</small></h2>
       <div class="r"><span class="mono">每天同步后自动检测</span>
-        {{if gt (len $d.O.Signals) $d.MaxAlert}}<button class="tlink" data-expand="alerts" data-label="全部 {{len $d.O.Signals}} 条">全部 {{len $d.O.Signals}} 条</button>{{end}}</div>
+        {{if gt (len $d.Alerts) $d.MaxAlert}}<button class="tlink" data-expand="alerts" data-label="全部 {{len $d.Alerts}} 条">全部 {{len $d.Alerts}} 条</button>{{end}}</div>
     </div>
     <div class="alerts" id="alerts">
-    {{range $i, $s := $d.O.Signals}}
+    {{range $i, $s := $d.Alerts}}
       <div class="alert{{if ge $i $d.MaxAlert}} more{{end}}">
         <span class="i mono">{{pad2 (add $i 1)}}</span>
         {{sev $s.Severity}}
@@ -66,7 +97,7 @@
         <button class="x" hx-post="/signals/{{$s.ID}}/dismiss" hx-target="closest .alert" hx-swap="outerHTML" title="忽略，不再提醒" aria-label="忽略">×</button>
       </div>
     {{else}}
-      <div class="empty-line">一切正常，没有需要处理的事。</div>
+      <div class="empty-line">一切正常，没有需要止损的异常。</div>
     {{end}}
     </div>
   </section>
@@ -95,13 +126,14 @@
           <div class="p-id"><a class="nm" href="/sites/{{.Site.ID}}">{{.Site.Name}}</a><span class="dm mono">{{.Site.Domain}}</span></div>
           {{status .Status}}
         </div>
-        <div class="p-num"><span class="n">{{num .Visitors}}</span>{{delta .Visitors .VisitorsPrev 1}}<span class="u">访客{{if .Approx}}*{{end}}</span></div>
+        {{$hasGA := or .HasGA (gt .Visitors 0) (gt .VisitorsPrev 0) .VisitorsNoCompare (gt .PV 0)}}
+        <div class="p-num">{{if $hasGA}}<span class="n">{{num .Visitors}}</span>{{if .VisitorsNoCompare}}<span class="d flat">{{gapText .VisitorsGap}}</span>{{else}}{{delta .Visitors .VisitorsPrev 1}}{{end}}{{else}}<span class="n" style="color:var(--ink-3)">—</span>{{end}}<span class="u">访客{{if .Approx}}*{{end}}</span></div>
         <div class="chart" tabindex="0" aria-label="{{.Site.Name}} 访客趋势" data-chart="{{json (cardChart . $d.Range.PrevName)}}"></div>
         <div class="axis mono"><span>{{first .Series.Labels}}</span><span>{{last .Series.Labels}}</span></div>
         <div class="p-sub">
-          <span>搜索点击 {{if .HasSearch}}<b>{{num .Clicks}}</b> {{delta .Clicks .ClicksPrev 1}}{{else}}<b>—</b>{{end}}</span>
-          <span>浏览量 <b>{{num .PV}}</b></span>
-          {{if .HasAds}}<span title="网站上的广告收入（{{.Site.Currency}}），来自 GA4 关联的 AdSense">广告收入 <b>{{money .AdRevenue}}</b> {{decDelta .AdRevenue .AdRevPrev}}</span>{{end}}
+          <span>搜索点击 {{if .HasSearch}}<b>{{num .Clicks}}</b> {{if .ClicksNoCompare}}<span class="d flat">{{gapText .ClicksGap}}</span>{{else}}{{delta .Clicks .ClicksPrev 1}}{{end}}{{else}}<b>—</b>{{if .ClicksNoCompare}} <span class="d flat">{{gapText .ClicksGap}}</span>{{end}}{{end}}</span>
+          <span>浏览量 <b>{{if $hasGA}}{{num .PV}}{{else}}—{{end}}</b></span>
+          {{if .HasAds}}<span title="网站上的广告收入（{{.Site.Currency}}），来自 GA4 关联的 AdSense">广告收入 <b>{{money .AdRevenue}}</b> {{if .AdsNoCompare}}<span class="d flat">{{gapText .AdsGap}}</span>{{else}}{{decDelta .AdRevenue .AdRevPrev}}{{end}}</span>{{end}}
           <span id="live-{{.Site.ID}}"></span>
         </div>
         {{with .Highlight}}<div class="p-hl"><span class="tag">{{sevLabel .Severity}}</span>{{.Title}}</div>{{end}}

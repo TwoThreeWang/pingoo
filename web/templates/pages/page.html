@@ -25,13 +25,13 @@
       {{range $v.Tiles}}
       <div class="tile static">
         <span class="k">{{.Label}}<span class="qm" title="{{.Tip}}">?</span></span>
-        {{if .HasVal}}<div class="n">{{fmtTile .Kind .Cur}}</div><div class="m">{{tileDelta .}}<span>上期 {{fmtTile .Kind .Prev}}</span></div>
+        {{if .HasVal}}<div class="n">{{fmtTile .Kind .Cur}}</div>{{if .NoCompare}}<div class="m">{{tileDelta .}}</div>{{else}}<div class="m">{{tileDelta .}}<span>上期 {{fmtTile .Kind .Prev}}</span></div>{{end}}
         {{else}}<div class="n na">—</div><div class="m"><span>{{.Note}}</span></div>{{end}}
       </div>
       {{end}}
     </div>
     <div class="chart-box">
-      <div class="chart-head"><h3>每日浏览</h3><div class="legend"><span><i style="background:var(--accent)"></i>本期</span><span><i style="background:var(--prev)"></i>上期</span></div></div>
+      <div class="chart-head"><h3>每日浏览</h3><div class="legend"><span><i style="background:var(--accent)"></i>本期</span>{{if $v.Chart.Prev}}<span><i style="background:var(--prev)"></i>上期</span>{{end}}</div></div>
       <div class="main-chart chart" tabindex="0" aria-label="这个页面每日浏览的趋势" data-chart="{{json $v.Chart}}"></div>
     </div>
   </section>
@@ -47,12 +47,12 @@
         {{else}}<p class="empty">这个页面很少作为入口页，没有来源数据。读者大多是从网站的其他页面点过来的。</p>{{end}}
       </div>
       <div>
-        <div class="sec-h"><h2>带来点击的搜索词<small>{{if $p.HasSearch}}截至 {{md $p.SearchRange.End}}{{else}}Search Console{{end}}</small></h2></div>
+        <div class="sec-h"><h2>带来点击的搜索词<small>{{if $p.HasSearch}}截至 {{md $p.SearchThrough}}{{else}}Search Console{{end}}</small></h2></div>
         {{if $p.Queries}}
         <div class="tbl-wrap"><table class="tbl">
           <tr><th class="l">搜索词</th><th>点击</th><th>曝光</th><th>排名</th></tr>
           {{range $p.Queries}}<tr><td class="l" style="white-space:normal">{{.Query}}</td><td><b>{{num .Clicks}}</b></td><td>{{num .Impr}}</td>
-            <td><span class="posc"><b>{{printf "%.1f" .Pos}}</b>{{if .PrevPos}}<span class="from">{{printf "%.1f" .PrevPos}} →</span>{{end}}</span></td></tr>{{end}}
+            <td><span class="posc"><b>{{printf "%.1f" .Pos}}</b>{{if and $v.QueriesComparable .PrevPos}}<span class="from">{{printf "%.1f" .PrevPos}} →</span>{{end}}</span></td></tr>{{end}}
         </table></div>
         {{else}}<p class="empty">{{if $p.HasSearch}}这段时间没有带来点击的搜索词。{{else}}这个页面没有搜索数据，或者网站还没连接 Search Console。{{end}}</p>{{end}}
       </div>

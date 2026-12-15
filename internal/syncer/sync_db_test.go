@@ -3,11 +3,13 @@ package syncer
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -335,5 +337,203 @@ func TestSyncGSCRefreshOnlyChangedDays(t *testing.T) {
 	_ = pool.QueryRow(ctx, `SELECT clicks FROM gsc_daily_pages WHERE date = $1::date`, day(3)).Scan(&kept)
 	if clicks(2) != 2 || kept != 77 {
 		t.Errorf("有变化的那天要重写（%d，应为 2），更早的明细不动（%d，应为 77）", clicks(2), kept)
+	}
+}
+
+func TestSyncerRejectsStaleSourceAfterDisconnect(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.Open(t)
+	st := store.New(pool, secret.New("0123456789abcdef0123456789abcdef"))
+	s := New(st, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	uid := testdb.User(t, pool, "stale-sync@example.test")
+	ctx = store.WithUser(ctx, uid)
+	id, err := st.CreateSite(ctx, store.Site{Name: "S", GAProperty: "properties/1", Timezone: "UTC"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSite, _ := st.Site(ctx, id)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(started) })
+		<-release
+		var req struct {
+			DateRanges []struct{ StartDate, EndDate string } `json:"dateRanges"`
+			Dimensions []struct{ Name string }               `json:"dimensions"`
+			Metrics    []struct{ Name string }               `json:"metrics"`
+			Offset     int                                   `json:"offset"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		type val struct {
+			Value string `json:"value"`
+		}
+		type row struct {
+			DimensionValues []val `json:"dimensionValues"`
+			MetricValues    []val `json:"metricValues"`
+		}
+		var rows []row
+		from, _ := time.Parse("2006-01-02", req.DateRanges[0].StartDate)
+		to, _ := time.Parse("2006-01-02", req.DateRanges[0].EndDate)
+		for d := from; !d.After(to) && req.Offset == 0; d = d.AddDate(0, 0, 1) {
+			x := row{}
+			for _, dim := range req.Dimensions {
+				v := "x"
+				switch dim.Name {
+				case "date":
+					v = d.Format("20060102")
+				case "hour":
+					v = "3"
+				case "newVsReturning":
+					v = "returning"
+				case "pagePath", "landingPage":
+					v = "/a"
+				}
+				x.DimensionValues = append(x.DimensionValues, val{v})
+			}
+			for range req.Metrics {
+				x.MetricValues = append(x.MetricValues, val{"2"})
+			}
+			rows = append(rows, x)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"rows": rows, "rowCount": len(rows)})
+	}))
+	defer srv.Close()
+	gc := google.NewWithHTTP(srv.Client(), google.Endpoints{Data: srv.URL, Admin: srv.URL, GSC: srv.URL})
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- s.syncGA(ctx, gc, oldSite)
+	}()
+	<-started
+	// 后台拉取旧数据源期间用户断开了 GA 连接
+	if _, err := st.UpdateSite(ctx, store.Site{ID: id, Name: "S", GAProperty: "", Timezone: "UTC"}); err != nil {
+		close(release)
+		t.Fatal(err)
+	}
+	close(release)
+	if err := <-errCh; !errors.Is(err, ErrStaleSync) {
+		t.Fatalf("断开 GA 后过期同步应返回 ErrStaleSync，实际: %v", err)
+	}
+	for _, q := range []string{
+		`SELECT count(*) FROM ga_daily WHERE site_id=$1`,
+		`SELECT count(*) FROM ga_daily_pages WHERE site_id=$1`,
+		`SELECT count(*) FROM sync_state WHERE site_id=$1`,
+	} {
+		var n int
+		_ = pool.QueryRow(ctx, q, id).Scan(&n)
+		if n != 0 {
+			t.Fatalf("过期同步不得写入任何旧数据 (%s): count=%d", q, n)
+		}
+	}
+}
+
+func TestSyncSiteReloadsLatestConfigUnderLock(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.Open(t)
+	st := store.New(pool, secret.New("0123456789abcdef0123456789abcdef"))
+	s := New(st, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	uid := testdb.User(t, pool, "reload-lock@example.test")
+	ctx = store.WithUser(ctx, uid)
+	id, err := st.CreateSite(ctx, store.Site{Name: "S", GAProperty: "properties/1", Timezone: "UTC"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleSite, _ := st.Site(ctx, id)
+
+	unlock, ok := s.TryLockSite(id)
+	if !ok {
+		t.Fatal("expected TryLockSite to succeed")
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- s.SyncSite(ctx, staleSite) // 拿着旧快照进入，应当在锁内重新读最新配置
+	}()
+	// 在站点锁保护下断开 GA
+	if _, err := st.UpdateSite(ctx, store.Site{ID: id, Name: "S", GAProperty: "", Timezone: "UTC"}); err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	unlock()
+	if err := <-done; err != nil {
+		t.Fatalf("SyncSite should cleanly skip disconnected site without calling Google: %v", err)
+	}
+}
+
+func TestSyncGAFailsAndPreservesHistoricalAdRevenueOnAdError(t *testing.T) {
+	ctx := context.Background()
+	pool := testdb.Open(t)
+	st := store.New(pool, secret.New("0123456789abcdef0123456789abcdef"))
+	s := New(st, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	uid := testdb.User(t, pool, "ads-fail@example.test")
+	ctx = store.WithUser(ctx, uid)
+	id, err := st.CreateSite(ctx, store.Site{Name: "AdSite", GAProperty: "properties/1", Timezone: "UTC"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	site, _ := st.Site(ctx, id)
+	yesterday := yesterdayIn(site.Location())
+
+	// 预置昨天已有广告收入 42 与页面广告明细
+	if _, err := pool.Exec(ctx, `INSERT INTO ga_daily(site_id,date,active_users,new_users,returning_users,sessions,engaged_sessions,page_views,engagement_seconds,ad_revenue,ad_impressions,ad_clicks)
+		VALUES($1,$2,10,5,5,10,8,20,100,42,1000,10)`, id, yesterday); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO ga_daily_ads(site_id,date,path,revenue,impressions,clicks)
+		VALUES($1,$2,'/a',42,1000,10)`, id, yesterday); err != nil {
+		t.Fatal(err)
+	}
+	bf := yesterday.AddDate(0, 0, -2)
+	_ = st.SaveSyncState(ctx, store.SyncState{SiteID: id, Source: "ga", BackfilledFrom: &bf, LastSynced: &bf, Status: "ok", Progress: 100})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			DateRanges []struct{ StartDate, EndDate string } `json:"dateRanges"`
+			Dimensions []struct{ Name string }               `json:"dimensions"`
+			Metrics    []struct{ Name string }               `json:"metrics"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if len(req.Metrics) > 0 && req.Metrics[0].Name == "totalAdRevenue" {
+			http.Error(w, `{"error":{"message":"ad query boom"}}`, http.StatusInternalServerError)
+			return
+		}
+		var vals []map[string]string
+		for range req.Metrics {
+			vals = append(vals, map[string]string{"value": "3"})
+		}
+		from, _ := time.Parse("2006-01-02", req.DateRanges[0].StartDate)
+		to, _ := time.Parse("2006-01-02", req.DateRanges[0].EndDate)
+		var rows []map[string]any
+		for d := from; !d.After(to); d = d.AddDate(0, 0, 1) {
+			dims := make([]map[string]string, len(req.Dimensions))
+			for i, dim := range req.Dimensions {
+				v := map[string]string{"date": d.Format("20060102"), "newVsReturning": "returning", "pagePath": "/a", "pageTitle": "A", "hour": "0"}[dim.Name]
+				if v == "" {
+					v = "x"
+				}
+				dims[i] = map[string]string{"value": v}
+			}
+			rows = append(rows, map[string]any{"dimensionValues": dims, "metricValues": vals})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"rows": rows, "rowCount": len(rows)})
+	}))
+	defer srv.Close()
+	gc := google.NewWithHTTP(srv.Client(), google.Endpoints{Data: srv.URL, Admin: srv.URL})
+
+	if err := s.syncGA(ctx, gc, site); err == nil {
+		t.Fatal("广告查询失败时同步不能静默返回成功")
+	}
+	var rev float64
+	if err := pool.QueryRow(ctx, `SELECT ad_revenue FROM ga_daily WHERE site_id=$1 AND date=$2`, id, yesterday).Scan(&rev); err != nil {
+		t.Fatal(err)
+	}
+	if rev != 42 {
+		t.Fatalf("广告查询失败后历史收入应保持 42，实际变成 %.2f", rev)
+	}
+	var adsCnt int
+	_ = pool.QueryRow(ctx, `SELECT count(*) FROM ga_daily_ads WHERE site_id=$1 AND date=$2`, id, yesterday).Scan(&adsCnt)
+	if adsCnt != 1 {
+		t.Fatalf("广告查询失败后历史 ga_daily_ads 应保留 1 条，实际 %d", adsCnt)
 	}
 }

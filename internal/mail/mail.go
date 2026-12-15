@@ -76,15 +76,24 @@ func ValidAddress(email string) bool {
 	return err == nil && a.Address == email && Domain(email) != ""
 }
 
+func isBatchKind(kind string) bool {
+	return kind == "digest" || kind == "plan_expiring" || kind == "plan_expired"
+}
+
 // Send 发一封邮件。所有邮件都走这里：先兜底检查收件域名（收不了信的跳过并记日志），再记一条发信记录，最后发送。
 // 发信记录在发送前写，所以限额按“尝试次数”算，发送失败也计数（防止有人靠失败反复触发）。
+// 批量邮件（每日简报、到期提醒）会为注册、找回密码、验证码预留额度，避免免费简报挤占核心认证邮件。
 func (m *Mailer) Send(ctx context.Context, msg Msg) error {
 	cfg := m.Config(ctx)
 	if !cfg.Enabled() {
 		return ErrNotConfigured
 	}
-	// 全站 24 小时发信硬上限：所有邮件都在这里把关（注册、找回密码、验证码、反馈……），哪个入口被刷都超不过它
-	if limit := m.Store.MailLimit(ctx); m.Store.MailCount(ctx, "", "", "", 0, time.Now().Add(-24*time.Hour)) >= limit {
+	limit := m.Store.MailLimit(ctx)
+	if isBatchKind(msg.Kind) && limit > 4 {
+		limit -= min(50, max(limit/4, 1))
+	}
+	since := time.Now().Add(-24 * time.Hour)
+	if m.Store.MailCount(ctx, "", "", "", 0, since) >= limit {
 		m.Log.Error("已达到 24 小时发信上限，邮件没有发出", "kind", msg.Kind, "limit", limit)
 		return ErrDailyLimit
 	}
@@ -92,7 +101,14 @@ func (m *Mailer) Send(ctx context.Context, msg Msg) error {
 		m.Log.Warn("收件域名无法接收邮件，跳过", "kind", msg.Kind, "domain", Domain(msg.To))
 		return ErrUndeliverable
 	}
-	id := m.Store.LogMail(ctx, msg.Kind, msg.To, msg.IP, msg.UserID)
+	id, ok, err := m.Store.ReserveMail(ctx, msg.Kind, msg.To, msg.IP, msg.UserID, since, limit)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		m.Log.Error("已达到 24 小时发信上限，邮件没有发出", "kind", msg.Kind, "limit", limit)
+		return ErrDailyLimit
+	}
 	if m.Sent != nil {
 		m.Sent(msg)
 	}

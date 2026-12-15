@@ -3,6 +3,7 @@ package metrics
 import (
 	"context"
 	"strings"
+	"time"
 
 	"pingoo/internal/period"
 	"pingoo/internal/store"
@@ -27,6 +28,7 @@ type PageAnalysis struct {
 	Pos, PrevPos         float64
 	HasSearch            bool
 	SearchRange          period.Range
+	SearchThrough        time.Time
 	Series               Series
 	Sources              []PageSource
 	SourceSessions       map[string]int // raw sessionSource, before display labels merge different sources
@@ -54,16 +56,7 @@ func (m *Svc) PageAnalysis(ctx context.Context, site store.Site, r period.Range,
 		site.ID, path, r.Start, r.End, r.PrevStart, r.PrevEnd).Scan(&p.Entries, &p.PrevEntries, &g1, &g2)
 	p.EngRate, p.PrevEngRate = ratio(g1, p.Entries), ratio(g2, p.PrevEntries)
 
-	dates := r.Dates()
-	p.Series = Series{Dates: dates}
-	p.Series.Cur = m.dailySeriesWhere(ctx, "ga_daily_pages", "sum(page_views)::float8", site.ID, dates, "path", path)
-	p.Series.Prev = m.dailySeriesWhere(ctx, "ga_daily_pages", "sum(page_views)::float8", site.ID, r.PrevDates(), "path", path)
-	for _, d := range dates {
-		p.Series.Labels = append(p.Series.Labels, period.MD(d))
-	}
-	for _, d := range r.PrevDates() {
-		p.Series.PrevLabels = append(p.Series.PrevLabels, period.MD(d))
-	}
+	p.Series = m.pageSeries(ctx, site.ID, r, path)
 
 	rows, err := m.Store.Pool.Query(ctx, `SELECT channel, source, sum(sessions), sum(engaged_sessions) FROM ga_daily_landing
 		WHERE site_id=$1 AND path=$2 AND date BETWEEN $3 AND $4 GROUP BY channel, source ORDER BY 3 DESC`, site.ID, path, r.Start, r.End)
@@ -98,8 +91,9 @@ func (m *Svc) PageAnalysis(ctx context.Context, site store.Site, r period.Range,
 		}
 	}
 
-	if cr, _, ok := m.SearchRange(ctx, site, r); ok {
+	if cr, latest, ok := m.SearchRange(ctx, site, r); ok {
 		p.SearchRange = cr
+		p.SearchThrough = r.ClampEnd(latest).End
 		var x1, x2 float64
 		_ = m.Store.Pool.QueryRow(ctx, `SELECT
 			coalesce(sum(clicks) FILTER (WHERE date BETWEEN $3 AND $4),0), coalesce(sum(clicks) FILTER (WHERE date BETWEEN $5 AND $6),0),

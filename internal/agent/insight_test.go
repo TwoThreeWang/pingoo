@@ -2,6 +2,7 @@ package agent
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,11 @@ func TestCachedLocalSummary(t *testing.T) {
 	c.FormatCachedSummary(true)
 	if !strings.Contains(c.Lede, "5.7 万") || !strings.Contains(c.Lede, "0.5 页") || len(c.Details) != 3 || strings.Contains(js(c), "secret") || strings.Contains(js(c), "3312") || strings.Contains(c.Lede, "新访客") {
 		t.Fatalf("%+v", c)
+	}
+	legacy := InsightContent{Headline: "本地统计摘要（本次未扣积分）", Lede: "访客：200，上期 100（增长 100.0%）\n浏览量：400，上期 200（增长 100.0%）"}
+	legacy.FormatCachedSummary(true)
+	if len(legacy.Details) != 2 || strings.Contains(legacy.Headline, "摘要") {
+		t.Fatalf("legacy cached summary should also format cleanly: %+v", legacy)
 	}
 }
 
@@ -112,6 +118,14 @@ func TestInsightPortfolio(t *testing.T) {
 	d.portfolio(rows)
 	if !strings.Contains(d.lede, " 500 次浏览") || !strings.Contains(d.lede, "多了 100 次") {
 		t.Fatal(d)
+	}
+
+	// 2 个完整 GA 网站 + 1 个仅连接 GSC 的网站：只对 2 个 GA 网站汇总近 7 天浏览量，不能被 GSC-only 拉低成“部分不可比”
+	rowsWithGSC := append(slices.Clone(rows), siteStats{n: 3, r: r, gscOnly: true})
+	var dm briefing
+	dm.portfolio(rowsWithGSC)
+	if !strings.Contains(dm.lede, "2 个网站近 7 天共记录了 500 次浏览") {
+		t.Fatalf("GSC-only site should not suppress complete GA portfolio summary: %+v", dm)
 	}
 }
 

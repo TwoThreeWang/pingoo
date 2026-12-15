@@ -120,7 +120,18 @@ func (s *Store) FinishInsight(ctx context.Context, id int64, content any, trace,
 	if errMsg != "" {
 		status = "error"
 	}
-	_, err := s.Pool.Exec(ctx, `UPDATE insights SET status=$2,content=$3,trace=$4,model=$5,error=$6 WHERE id=$1`, id, status, raw, trace, model, errMsg)
+	tag, err := s.Pool.Exec(ctx, `UPDATE insights SET status=$2,content=$3,trace=$4,model=$5,error=$6 WHERE id=$1`, id, status, raw, trace, model, errMsg)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DeleteInsight(ctx context.Context, id int64) error {
+	_, err := s.Pool.Exec(ctx, `DELETE FROM insights WHERE id=$1 AND user_id=$2`, id, UserID(ctx))
 	return err
 }
 
@@ -133,15 +144,27 @@ func (s *Store) InsightCard(ctx context.Context, siteID, id int64, index int) (j
 	return data, start, end, notFound(err)
 }
 
-// LatestInsight 返回某个网站（nil 表示全部网站）某个日期范围最新的一条洞察。
-func (s *Store) LatestInsight(ctx context.Context, siteID *int64, rangeKey string) (Insight, error) {
+const insightCols = `id,site_id,range_key,period_start,period_end,status,content,trace,model,error,created_at`
+
+func scanInsight(row pgx.Row) (Insight, error) {
 	var x Insight
 	var content []byte
-	err := s.Pool.QueryRow(ctx, `SELECT id,site_id,range_key,period_start,period_end,status,content,trace,model,error,created_at
-		FROM insights WHERE user_id=$3 AND site_id IS NOT DISTINCT FROM $1 AND range_key=$2 ORDER BY created_at DESC LIMIT 1`, siteID, rangeKey, UserID(ctx)).
-		Scan(&x.ID, &x.SiteID, &x.RangeKey, &x.PeriodStart, &x.PeriodEnd, &x.Status, &content, &x.Trace, &x.Model, &x.Error, &x.CreatedAt)
+	err := row.Scan(&x.ID, &x.SiteID, &x.RangeKey, &x.PeriodStart, &x.PeriodEnd, &x.Status, &content, &x.Trace, &x.Model, &x.Error, &x.CreatedAt)
 	x.Content = content
 	return x, notFound(err)
+}
+
+// LatestInsight 返回某个网站（nil 表示全部网站）某个日期范围最新的一条洞察。
+func (s *Store) LatestInsight(ctx context.Context, siteID *int64, rangeKey string) (Insight, error) {
+	return scanInsight(s.Pool.QueryRow(ctx, `SELECT `+insightCols+`
+		FROM insights WHERE user_id=$3 AND site_id IS NOT DISTINCT FROM $1 AND range_key=$2 ORDER BY created_at DESC LIMIT 1`, siteID, rangeKey, UserID(ctx)))
+}
+
+// LatestInsightForPeriod 返回指定网站、日期范围键及精确起止日期的最新一条洞察。
+func (s *Store) LatestInsightForPeriod(ctx context.Context, siteID *int64, rangeKey string, start, end time.Time) (Insight, error) {
+	return scanInsight(s.Pool.QueryRow(ctx, `SELECT `+insightCols+`
+		FROM insights WHERE user_id=$3 AND site_id IS NOT DISTINCT FROM $1 AND range_key=$2 AND period_start=$4 AND period_end=$5
+		ORDER BY created_at DESC LIMIT 1`, siteID, rangeKey, UserID(ctx), start, end))
 }
 
 // InsightFailStreak 返回某个网站（nil 表示全部网站）某个日期范围的洞察已经连续失败了几次：
@@ -201,9 +224,15 @@ func (s *Store) FinishDiagnosis(ctx context.Context, id int64, steps []Step, res
 	if errMsg != "" {
 		status = "error"
 	}
-	_, err := s.Pool.Exec(ctx, `UPDATE diagnoses SET status=$2,steps=$3,result=$4,trace=$5,model=$6,error=$7,finished_at=now() WHERE id=$1`,
+	tag, err := s.Pool.Exec(ctx, `UPDATE diagnoses SET status=$2,steps=$3,result=$4,trace=$5,model=$6,error=$7,finished_at=now() WHERE id=$1`,
 		id, status, st, res, trace, model, errMsg)
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *Store) Diagnosis(ctx context.Context, id int64) (Diagnosis, error) {
@@ -279,9 +308,15 @@ func (s *Store) FinishReport(ctx context.Context, id int64, content, snapshot an
 	if errMsg != "" {
 		status = "error"
 	}
-	_, err := s.Pool.Exec(ctx, `UPDATE reports SET status=$2,content=$3,snapshot=$4,trace=$5,model=$6,tokens_in=$7,tokens_out=$8,error=$9,finished_at=now() WHERE id=$1`,
+	tag, err := s.Pool.Exec(ctx, `UPDATE reports SET status=$2,content=$3,snapshot=$4,trace=$5,model=$6,tokens_in=$7,tokens_out=$8,error=$9,finished_at=now() WHERE id=$1`,
 		id, status, c, sn, trace, model, in, out, errMsg)
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *Store) Report(ctx context.Context, id int64) (Report, error) {
@@ -486,8 +521,11 @@ func (s *Store) AddMessage(ctx context.Context, m Message) (int64, error) {
 func (s *Store) UpdateMessage(ctx context.Context, m Message) error {
 	steps, _ := json.Marshal(nonNil(m.Steps))
 	fu, _ := json.Marshal(nonNilS(m.Followups))
-	_, err := s.Pool.Exec(ctx, `UPDATE messages SET content=$2,steps=$3,followups=$4,trace=$5,status=$6,error=$7,tool_log=coalesce($8::jsonb,tool_log) WHERE id=$1`,
+	tag, err := s.Pool.Exec(ctx, `UPDATE messages SET content=$2,steps=$3,followups=$4,trace=$5,status=$6,error=$7,tool_log=coalesce($8::jsonb,tool_log) WHERE id=$1`,
 		m.ID, m.Content, steps, fu, m.Trace, m.Status, m.Error, []byte(m.ChatPlan))
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
 	return err
 }
 

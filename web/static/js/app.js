@@ -32,6 +32,18 @@
   });
   document.addEventListener('htmx:sendError', function () { toast('网络连接失败'); });
 
+  // 只在替换或断开已有绑定时确认，取消时不发出请求。
+  document.addEventListener('htmx:confirm', function (e) {
+    var f = e.detail.elt;
+    if (!f || f.id !== 'siteForm') return;
+    function replaced(oldKey, key) {
+      var old = f.elements[oldKey], next = f.elements[key];
+      return old && old.value && next && old.value !== next.value.trim();
+    }
+    if ((replaced('original_ga', 'ga_property') || replaced('original_gsc', 'gsc_site')) &&
+        !confirm('更换或断开数据源会清除对应的历史统计和相关洞察。确认继续？')) e.preventDefault();
+  });
+
   // ---------- 请求进行中的反馈 ----------
   // 点了按钮到结果出来之前，按钮转圈、不能重复点。不然慢一点的操作（生成、同步、导入网站、测试连接、生成演示数据）看起来像没反应。
   function busyEls(elt) {
@@ -87,7 +99,7 @@
     var c = d.querySelector('.close'); if (c) c.focus({ preventScroll: true });
   };
   // 诊断还没出结果就关掉窗口（或者离开页面、又点了另一个诊断）：结果没有地方再看了，让后台停下来，
-  // 不然它会接着跑完、照常扣积分。同时清空抽屉，否则藏起来的抽屉还会每 1.5 秒去查一次进度。
+  // 避免继续消耗 AI 次数和模型 token。同时清空抽屉，否则藏起来的抽屉还会每 1.5 秒去查一次进度。
   // 用 sendBeacon：页面正在关闭时普通请求可能发不出去。
   function stopDiagnosis() {
     var b = document.querySelector('#drawer-body [data-running]');

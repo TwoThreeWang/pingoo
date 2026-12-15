@@ -26,6 +26,7 @@ type Config struct {
 	// 设了它，并且请求直接来自 TRUSTED_PROXIES 里的地址时，优先用这个头里的 IP，不用把整条代理链都列进 TRUSTED_PROXIES。
 	RealIPHeader string
 	MailDryRun   bool // MAIL_DRYRUN=true：不真的发信，只写日志（本地开发用）
+	SelfHosted   bool // SELF_HOSTED=true：自部署完整版（不限制站点数和 AI 次数，隐藏 SaaS 套餐与卡密）
 }
 
 func Load() (*Config, error) {
@@ -37,6 +38,7 @@ func Load() (*Config, error) {
 		AdminEmail:    strings.ToLower(strings.TrimSpace(os.Getenv("ADMIN_EMAIL"))),
 		AdminPassword: os.Getenv("ADMIN_PASSWORD"),
 		MailDryRun:    getenv("MAIL_DRYRUN", "false") == "true",
+		SelfHosted:    getenv("SELF_HOSTED", "false") == "true",
 	}
 	if c.ListenAddr == "" {
 		c.ListenAddr = ":" + getenv("SERVER_PORT", "5004")

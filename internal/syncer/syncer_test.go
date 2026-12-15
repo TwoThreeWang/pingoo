@@ -1,8 +1,11 @@
 package syncer
 
 import (
+	"errors"
 	"testing"
 	"time"
+
+	"pingoo/internal/google"
 )
 
 func TestTrimLongTail(t *testing.T) {
@@ -54,5 +57,79 @@ func TestWindowSplit(t *testing.T) {
 	}
 	if tc, tok, _, fok := w.split(d(6), d(8)); !tok || fok || tc != (chunk{d(6), d(8)}) {
 		t.Fatalf("整段都在明细保留期以前: %v %v %v", tc, tok, fok)
+	}
+}
+
+func TestSiteLockMutualExclusion(t *testing.T) {
+	s := New(nil, nil)
+	unlock1, ok1 := s.TryLockSite(42)
+	if !ok1 {
+		t.Fatal("first TryLockSite should succeed")
+	}
+	if _, ok2 := s.TryLockSite(42); ok2 {
+		t.Fatal("second TryLockSite for same site should fail while locked")
+	}
+	unlockOther, okOther := s.TryLockSite(99)
+	if !okOther {
+		t.Fatal("TryLockSite for different site should succeed")
+	}
+	unlockOther()
+	unlock1()
+	unlockAgain, okAgain := s.TryLockSite(42)
+	if !okAgain {
+		t.Fatal("TryLockSite after unlock should succeed")
+	}
+	unlockAgain()
+}
+
+func TestGADailyTablePreserveAdsAndShortRowGuards(t *testing.T) {
+	run := func(dims, metrics []string) (*google.Report, error) {
+		switch {
+		case len(metrics) == 3 && metrics[0] == "totalAdRevenue":
+			return nil, errors.New("ad api down")
+		case len(dims) == 2 && dims[1] == "newVsReturning":
+			return &google.Report{Rows: []google.Row{
+				{Dims: []string{"20261201", "returning"}, Metrics: []float64{4}},
+			}}, nil
+		default:
+			return &google.Report{Rows: []google.Row{
+				{Dims: []string{"20261201"}, Metrics: []float64{10, 5, 12, 8, 20, 300}},
+			}}, nil
+		}
+	}
+	tbl, ai, err := gaDailyTable(run, 1, time.UTC)
+	if err != nil {
+		t.Fatalf("expected non-fatal ad error with preserveAds, got %v", err)
+	}
+	if ai.err == nil || !tbl.preserveAds {
+		t.Fatalf("ad error must set preserveAds=true so historical ad_revenue is untouched: ai.err=%v preserveAds=%v", ai.err, tbl.preserveAds)
+	}
+	if len(tbl.rows) != 1 || tbl.rows[0][4].(int) != 4 {
+		t.Fatalf("unexpected valid rows: %+v", tbl.rows)
+	}
+}
+
+func TestGADailyTableRejectsIncompleteData(t *testing.T) {
+	for _, broken := range []string{"activeUsers", "newVsReturning", "totalAdRevenue"} {
+		t.Run(broken, func(t *testing.T) {
+			run := func(dims, metrics []string) (*google.Report, error) {
+				row := google.Row{Dims: []string{"20261201"}, Metrics: make([]float64, len(metrics))}
+				if len(dims) == 2 && broken != "newVsReturning" {
+					row.Dims = append(row.Dims, "returning")
+				}
+				if len(dims) == 1 && metrics[0] == broken {
+					row.Metrics = row.Metrics[:1]
+				}
+				return &google.Report{Rows: []google.Row{row}}, nil
+			}
+			tbl, ai, err := gaDailyTable(run, 1, time.UTC)
+			if broken == "totalAdRevenue" {
+				if ai.err == nil || !tbl.preserveAds {
+					t.Fatal("广告响应损坏时必须保留旧收入")
+				}
+			} else if err == nil {
+				t.Fatal("不完整的数据不能用于替换历史记录")
+			}
+		})
 	}
 }

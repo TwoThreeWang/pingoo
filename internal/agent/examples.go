@@ -14,7 +14,7 @@ import (
 // ========== 演示账号的示例 ==========
 //
 // 演示账号不能调用 AI，但访客需要看到 AI 功能是什么样子。DemoExamples 按演示数据里的真实数字和“需要关注”
-// 拼出几份示例：全部网站和每个网站“近 7 天”的洞察、上周的周报、每个网站一份诊断。不调用 AI、不花积分；
+// 拼出几份示例：全部网站和每个网站“近 7 天”的洞察、上周的周报、每个网站一份诊断。不调用 AI、不消耗次数；
 // 模型一栏写“示例”，正文里也说明是示例。演示数据每天刷新时会跟着重新生成。
 
 // ExampleModel 是示例内容的“模型”名。
@@ -186,13 +186,7 @@ func writeWeekly(ctx context.Context, st *store.Store, m *metrics.Svc, sites []s
 	for _, s := range sites {
 		row := snapshotRow(ctx, m, s, r)
 		snap.Rows = append(snap.Rows, row)
-		snap.Total.Visitors += row.Visitors
-		snap.Total.PrevVis += row.PrevVis
-		if row.HasSearch {
-			snap.Total.HasSearch = true
-			snap.Total.Clicks += row.Clicks
-			snap.Total.PrevClicks += row.PrevClicks
-		}
+		addReportRow(&snap.Total, row)
 		if row.Visitors-row.PrevVis > best.Visitors-best.PrevVis || best.Name == "" {
 			best = row
 		}
@@ -211,6 +205,7 @@ func writeWeekly(ctx context.Context, st *store.Store, m *metrics.Svc, sites []s
 		}
 	}
 	snap.Total.Name = "全部网站"
+	finalizeSnapshot(ctx, m, sites, r, &snap)
 	content.Title = fmt.Sprintf("上周共 %s 位访客，%s", metrics.Thousands(float64(snap.Total.Visitors)), changeWords(float64(snap.Total.Visitors), float64(snap.Total.PrevVis)))
 	content.Lede = fmt.Sprintf("%s 涨得最多（%s）。下面是上周最值得注意的几件事和这周可以做的事。%s",
 		best.Name, changeWords(float64(best.Visitors), float64(best.PrevVis)), exampleNote)
@@ -221,12 +216,38 @@ func writeWeekly(ctx context.Context, st *store.Store, m *metrics.Svc, sites []s
 	return st.FinishReport(ctx, id, content, snap, "", ExampleModel, 0, 0, "")
 }
 
-// snapshotRow 是报告里一个网站的核心数字（访客、搜索点击、每日访客小图）。
+// snapshotRow 是报告里一个网站的核心数字（访客、搜索点击、每日访客小图及对比覆盖状态）。
 func snapshotRow(ctx context.Context, m *metrics.Svc, s store.Site, r period.Range) ReportRow {
-	cur, prev := m.Totals(ctx, s, r)
-	row := ReportRow{SiteID: s.ID, Name: s.Name, Visitors: cur.Users, PrevVis: prev.Users}
-	row.Clicks, row.PrevClicks, row.HasSearch = m.SearchTotals(ctx, s.ID, r, m.GSCLatest(ctx, s.ID))
-	row.Spark = m.DailySeries(ctx, s.ID, r, "ga_daily", "sum(active_users)::float8").Cur
+	hasGA := s.Demo || s.GAProperty != "" || !m.GALatest(ctx, s.ID).IsZero()
+	row := ReportRow{SiteID: s.ID, Name: s.Name, HasGA: hasGA}
+	if hasGA {
+		cur, prev := m.Totals(ctx, s, r)
+		row.Visitors, row.PrevVis = cur.Users, prev.Users
+		row.VisitorsGap = m.TotalsGap(ctx, s.ID, r, cur, prev)
+		row.VisitorsNoCompare = row.VisitorsGap != ""
+		row.Spark = m.DailySeries(ctx, s.ID, r, "ga_daily", "sum(active_users)::float8").Cur
+	}
+	gscLatest := m.GSCLatest(ctx, s.ID)
+	hasGSC := s.Demo || s.GSCSite != "" || !gscLatest.IsZero()
+	row.HasGSC = hasGSC
+	row.GSCSite = s.GSCSite
+	if hasGSC && !r.Hourly {
+		// 报告固定统计 [r.Start..r.End] 对比 [r.PrevStart..r.PrevEnd]：按完整区间取数与校验覆盖，避免截断对比窗口把上期基准裁小而算出虚假涨幅。
+		cr := r.ClampEnd(gscLatest)
+		curDays, prevDays := m.Coverage(ctx, s.ID, "gsc_daily", r)
+		row.HasSearch = curDays > 0
+		row.Clicks, row.PrevClicks = m.ExactSearchTotals(ctx, s.ID, r)
+		row.ClicksGap = metrics.CoverageGap(curDays, r.Days, prevDays, period.DaysBetween(r.PrevStart, r.PrevEnd)+1)
+		row.ClicksNoCompare = row.ClicksGap != ""
+		if cr.Days > 0 && cr.Days < r.Days {
+			row.ClicksNote = fmt.Sprintf("仅统计至 %s（GSC 延迟）", period.MD(cr.End))
+		} else if !row.HasSearch {
+			if row.ClicksGap == "" {
+				row.ClicksGap = "本期数据不完整"
+			}
+			row.ClicksNote = "本期尚未同步 GSC"
+		}
+	}
 	row.Status = statusOf(row)
 	return row
 }

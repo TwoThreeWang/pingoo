@@ -62,10 +62,11 @@ type siteStats struct {
 	r         period.Range
 	cur, prev metrics.Totals
 	c, p      int
+	gscOnly   bool
 }
 
 func (x siteStats) comparable() bool {
-	return x.c == x.r.Days && x.p == period.DaysBetween(x.r.PrevStart, x.r.PrevEnd)+1
+	return !x.gscOnly && x.c == x.r.Days && x.p == period.DaysBetween(x.r.PrevStart, x.r.PrevEnd)+1
 }
 
 func (x siteStats) impact() int {
@@ -151,8 +152,11 @@ func (d *briefing) describeTraffic(cur, prev metrics.Totals, live bool) {
 // site. Only complete, non-live periods can contribute to the PV total.
 func (d *briefing) portfolio(rows []siteStats) {
 	r := rows[0].r
-	var total, previous, complete int
+	var gaTotal, total, previous, complete int
 	for _, x := range rows {
+		if !x.gscOnly {
+			gaTotal++
+		}
 		if x.comparable() {
 			complete++
 			if !r.Live {
@@ -161,10 +165,20 @@ func (d *briefing) portfolio(rows []siteStats) {
 			}
 		}
 	}
-	d.add(fmt.Sprintf("共 %d 个网站，按各站当地日期统计，可比较 %d 站，展开变化最大的 %d 站。", len(rows), complete, min(5, len(rows))))
+	if gaTotal == 0 {
+		d.add(fmt.Sprintf("共 %d 个网站，均只接入 Search Console，展开最近搜索表现变化。", len(rows)))
+		d.headline = "当前仅接入了搜索数据"
+		d.lede = "接入 Google Analytics 后可在这里查看全站访客和浏览量变化。"
+		return
+	}
+	scope := "按统一统计窗口"
+	if !r.Hourly {
+		scope = fmt.Sprintf("统一按 %s 统计", rangeText(r))
+	}
+	d.add(fmt.Sprintf("共 %d 个网站，%s，可比较 %d 站，展开变化最大的 %d 站。", len(rows), scope, complete, min(5, len(rows))))
 	if complete == 0 {
 		d.headline = "各站数据还不能完整比较"
-		d.lede = "各网站按当地日期统计。请先核对各站的数据覆盖情况。"
+		d.lede = "各站尚缺完整覆盖数据。请先核对各站的数据覆盖情况。"
 		return
 	}
 	if r.Live {
@@ -186,7 +200,7 @@ func (d *briefing) portfolio(rows []siteStats) {
 		}
 	}
 	d.lede = fmt.Sprintf("%d 个网站两期数据完整，合计浏览量%s。", complete, changeText(total, previous, "次"))
-	if complete == len(rows) && r.Key == "d7" {
+	if complete == gaTotal && r.Key == "d7" {
 		d.lede = fmt.Sprintf("%d 个网站近 7 天共记录了%s浏览，%s。", complete, amount(total, "次"), changeText(total, previous, "次"))
 	}
 	if rows[0].impact() > 0 {
@@ -198,12 +212,9 @@ func (e *toolEnv) briefFacts(ctx context.Context, r period.Range) briefing {
 	d := briefing{headline: "暂无可分析的网站", lede: "连接网站并同步数据后即可查看变化。"}
 	var rows []siteStats
 	for i, s := range e.sites {
-		sr := r
-		if len(e.sites) > 1 && period.Valid(r.Key) {
-			sr = e.a.M.SyncedRange(ctx, s, r.Key).WithCompare(r.Compare)
-		}
-		cur, prev, c, p := e.traffic(ctx, s, sr)
-		rows = append(rows, siteStats{i + 1, sr, cur, prev, c, p})
+		cur, prev, c, p := e.traffic(ctx, s, r)
+		gscOnly := !s.Demo && s.GAProperty == "" && c == 0 && e.a != nil && e.a.M != nil && !e.a.M.GSCLatest(ctx, s.ID).IsZero()
+		rows = append(rows, siteStats{i + 1, r, cur, prev, c, p, gscOnly})
 	}
 	if len(rows) > 1 {
 		slices.SortStableFunc(rows, func(a, b siteStats) int { return b.impact() - a.impact() })
@@ -217,17 +228,26 @@ func (e *toolEnv) briefFacts(ctx context.Context, r period.Range) briefing {
 			header += "（截至当前，对比昨日同时段）"
 		}
 		d.add(header)
-		for _, line := range trafficLines(x.r, x.cur, x.prev, x.c, x.p, nil) {
-			d.add(line)
-		}
-		if len(rows) == 1 {
-			d.summary(x)
-		}
-		for _, line := range e.adLines(ctx, s, x.r, x.cur, x.prev, x.c, x.p) {
-			d.add(line)
+		if !x.gscOnly {
+			for _, line := range trafficLines(x.r, x.cur, x.prev, x.c, x.p, nil) {
+				d.add(line)
+			}
+			if len(rows) == 1 {
+				d.summary(x)
+			}
+			for _, line := range e.adLines(ctx, s, x.r, x.cur, x.prev, x.c, x.p) {
+				d.add(line)
+			}
+		} else if len(rows) == 1 {
+			d.headline = "当前仅接入了搜索数据"
+			d.lede = "下方是 Search Console 搜索表现。接入 Google Analytics 后可查看访客和浏览量分析。"
 		}
 		if !x.r.Hourly {
 			e.searchEvidence(ctx, &d, s, x.r, rank < 2)
+			if len(rows) == 1 {
+				e.channelEvidence(ctx, &d, s, x.r)
+				e.searchOpportunities(ctx, &d, s, x.r)
+			}
 		}
 		if rank < 2 {
 			e.highlights(ctx, &d, x)
@@ -236,20 +256,86 @@ func (e *toolEnv) briefFacts(ctx context.Context, r period.Range) briefing {
 	return d
 }
 
+// channelEvidence 为单站洞察补充渠道结构与对比变化（只包含标准渠道名称，不含站点和路径隐私；对比期不完整时不作增长比较）。
+func (e *toolEnv) channelEvidence(ctx context.Context, d *briefing, s store.Site, r period.Range) {
+	if e.a == nil || e.a.M == nil {
+		return
+	}
+	c, p := e.coverage(ctx, s.ID, "ga_daily_sources", r)
+	if c == 0 {
+		return
+	}
+	rows, err := e.a.M.Sources(ctx, s, r, "channels")
+	if err != nil {
+		return
+	}
+	pd := period.DaysBetween(r.PrevStart, r.PrevEnd) + 1
+	comparable := c >= r.Days && p >= pd
+	for _, x := range topN(rows, 3) {
+		if x.Sessions < 20 && (!comparable || x.Prev < 20) {
+			continue
+		}
+		var line string
+		if comparable {
+			line = fmt.Sprintf("渠道 %s 会话 %s，%s", x.Name, amount(x.Sessions, "次"), changeText(x.Sessions, x.Prev, "次"))
+		} else {
+			line = fmt.Sprintf("渠道 %s：本期会话 %s（覆盖 %d/%d 天，对比期覆盖 %d/%d 天，无法完整比较）",
+				x.Name, amount(x.Sessions, "次"), c, r.Days, p, pd)
+		}
+		if x.EngRate > 0 {
+			line += fmt.Sprintf("，认真阅读 %.0f%%", x.EngRate*100)
+		}
+		d.add(line)
+	}
+}
+
+// searchOpportunities 为单站洞察补充差一点上首页 / 高曝光低点击机会（单次查询合并计算，搜索词经匿名编号脱敏）。
+func (e *toolEnv) searchOpportunities(ctx context.Context, d *briefing, s store.Site, r period.Range) {
+	if e.a == nil || e.a.M == nil || s.GSCSite == "" {
+		return
+	}
+	near, ctr, err := e.a.M.SearchOpportunities(ctx, s, r)
+	if err != nil {
+		return
+	}
+	if len(near) > 0 {
+		q := near[0]
+		qref := e.member(s.ID, "queries", q.Query)
+		e.labels[qref] = q.Query
+		prompt := fmt.Sprintf("差一点上首页：%s 排第 %.1f 位，曝光 %s，点击 %s（点击率 %.1f%%）",
+			qref, q.Pos, amount(q.Impr, "次"), amount(q.Clicks, "次"), q.CTR*100)
+		detail := fmt.Sprintf("差一点上首页：搜索词“%s”排第 %.1f 位，曝光 %s，点击 %s（点击率 %.1f%%）",
+			q.Query, q.Pos, amount(q.Impr, "次"), amount(q.Clicks, "次"), q.CTR*100)
+		d.finding(prompt, detail, InsightItem{Title: qref, Section: "search", Query: q.Query, Path: q.Path, Evidence: detail}, alertPriority("near_top"))
+	}
+	if len(ctr) > 0 {
+		q := ctr[0]
+		qref := e.member(s.ID, "queries", q.Query)
+		e.labels[qref] = q.Query
+		prompt := fmt.Sprintf("高曝光低点击：%s 排第 %.1f 位，曝光 %s，点击率 %.1f%%（同排名平均约 %.0f%%）",
+			qref, q.Pos, amount(q.Impr, "次"), q.CTR*100, q.Expected*100)
+		detail := fmt.Sprintf("高曝光低点击：搜索词“%s”排第 %.1f 位，曝光 %s，点击率 %.1f%%（同排名平均约 %.0f%%）",
+			q.Query, q.Pos, amount(q.Impr, "次"), q.CTR*100, q.Expected*100)
+		d.finding(prompt, detail, InsightItem{Title: qref, Section: "search", Query: q.Query, Path: q.Path, Evidence: detail}, alertPriority("low_ctr"))
+	}
+}
+
 const maxSearchPriority = 80
 
 func (e *toolEnv) searchEvidence(ctx context.Context, d *briefing, s store.Site, r period.Range, detail bool) {
-	cr, _, ok := e.a.M.SearchRange(ctx, s, r)
+	cr, latest, ok := e.a.M.SearchRange(ctx, s, r)
 	if !ok {
 		return
 	}
-	cur, prev, _ := e.a.M.SearchTotals(ctx, s.ID, r, cr.End)
+	through := r.ClampEnd(latest).End
+	cur, prev := e.a.M.ExactSearchTotals(ctx, s.ID, cr)
 	c, p := e.coverage(ctx, s.ID, "gsc_daily", cr)
-	if !cr.End.Equal(r.End) {
-		d.add("搜索数据 " + rangeText(cr))
+	pd := period.DaysBetween(cr.PrevStart, cr.PrevEnd) + 1
+	if !through.Equal(r.End) {
+		d.add(fmt.Sprintf("搜索数据仅同步至 %s（%s）", period.MD(through), rangeText(cr)))
 	}
 	line := measured("Google 搜索点击", float64(cur), float64(prev), c, p, cr, "count")
-	if c != cr.Days || p != cr.Days {
+	if c != cr.Days || p != pd {
 		d.add(line)
 		return
 	}
@@ -259,8 +345,8 @@ func (e *toolEnv) searchEvidence(ctx context.Context, d *briefing, s store.Site,
 			title = "Google 搜索点击有所回落"
 		}
 		body := "搜索点击" + changeText(cur, prev, "次") + "。"
-		if !cr.End.Equal(r.End) {
-			body = "截至 " + period.MD(cr.End) + "，" + body
+		if !through.Equal(r.End) {
+			body = "截至 " + period.MD(through) + "，" + body
 		}
 		d.finding(line, line, InsightItem{Type: itemType2(float64(cur), float64(prev)), Section: "search", Title: title, Evidence: body}, min(maxSearchPriority, absDelta(cur, prev)))
 		if len(e.sites) == 1 && d.next == "" {
@@ -270,9 +356,16 @@ func (e *toolEnv) searchEvidence(ctx context.Context, d *briefing, s store.Site,
 		d.add(line)
 	}
 	if detail {
+		c, p := e.coverage(ctx, s.ID, "gsc_daily_queries", cr)
+		pd := period.DaysBetween(cr.PrevStart, cr.PrevEnd) + 1
+		comp := c >= cr.Days && p >= pd
 		rows, _ := e.a.M.Search(ctx, s, r, "top")
 		for _, q := range topN(rows, 2) {
-			d.add(fmt.Sprintf("搜索词 %s 点击 %d，上期 %d，曝光 %d，点击率 %.1f%%，平均排名 %.1f", e.member(s.ID, "queries", q.Query), q.Clicks, q.PrevClicks, q.Impr, q.CTR*100, q.Pos))
+			if comp {
+				d.add(fmt.Sprintf("搜索词 %s 点击 %d，上期 %d，曝光 %d，点击率 %.1f%%，平均排名 %.1f", e.member(s.ID, "queries", q.Query), q.Clicks, q.PrevClicks, q.Impr, q.CTR*100, q.Pos))
+			} else {
+				d.add(fmt.Sprintf("搜索词 %s 本期点击 %d，曝光 %d，点击率 %.1f%%，平均排名 %.1f（搜索词明细覆盖 %d/%d 天，对比期 %d/%d 天）", e.member(s.ID, "queries", q.Query), q.Clicks, q.Impr, q.CTR*100, q.Pos, c, cr.Days, p, pd))
+			}
 		}
 	}
 }
@@ -298,23 +391,17 @@ func (e *toolEnv) highlights(ctx context.Context, d *briefing, x siteStats) {
 	r := x.r
 	var pages []metrics.PageChange
 	var paths []string
-	if !r.Hourly && x.comparable() && r.Compare == "" {
-		c, p := x.c, x.p
-		if !x.cur.Approx || !x.prev.Approx {
-			c, p = e.coverage(ctx, s.ID, "ga_daily", r)
-		}
-		if c == r.Days && p == r.Days {
-			rows, _ := e.a.M.PageChanges(ctx, s, r)
-			for _, row := range rows {
-				// Tiny swings on a large site are rarely useful, even at 100%.
-				if absDelta(row.Views, row.PrevViews) < max(x.cur.PV, x.prev.PV)/1000 {
-					continue
-				}
-				pages = append(pages, row)
-				paths = append(paths, row.Path)
-				if len(pages) == 3 {
-					break
-				}
+	if !r.Hourly && x.comparable() && r.Compare == "" && e.a.M.Comparable(ctx, s.ID, "ga_daily_pages", r) {
+		rows, _ := e.a.M.PageChanges(ctx, s, r)
+		for _, row := range rows {
+			// Tiny swings on a large site are rarely useful, even at 100%.
+			if absDelta(row.Views, row.PrevViews) < max(x.cur.PV, x.prev.PV)/1000 {
+				continue
+			}
+			pages = append(pages, row)
+			paths = append(paths, row.Path)
+			if len(pages) == 3 {
+				break
 			}
 		}
 	}
@@ -427,6 +514,8 @@ func (e *toolEnv) highlights(ctx context.Context, d *briefing, x siteStats) {
 				card.Title = "搜索词「" + e.member(s.ID, "queries", query) + "」"
 			} else if sig.Kind == "low_ctr" {
 				card.Evidence = "搜索词「" + query + "」曝光很多，但点击率明显偏低。"
+			} else if sig.Kind == "near_top" {
+				card.Evidence = "搜索词「" + query + "」排在第 8～20 位，曝光不少。"
 			}
 		}
 		d.finding(line, period.MD(sig.EventDate)+" 提醒 · "+sig.Title, card, priority)
@@ -533,7 +622,7 @@ func (e *toolEnv) presentInsight(d briefing, draft InsightContent, single bool) 
 var oldTotal = regexp.MustCompile(`^(访客（近似）|访客|浏览量|搜索点击)：([0-9,]+)，上期 ([0-9,]+)（[^{}]*）$`)
 
 func (c *InsightContent) FormatCachedSummary(single bool) {
-	if len(c.Details) > 0 || c.Headline != localSummary {
+	if len(c.Details) > 0 || !strings.HasPrefix(c.Headline, localModel+"摘要") {
 		return
 	}
 	raw := c.Lede

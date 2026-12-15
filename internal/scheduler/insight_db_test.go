@@ -25,7 +25,7 @@ func TestInsightDue(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	exec(`UPDATE users SET auto_ai=true, credits=100 WHERE id=$1`, uid)
+	exec(`UPDATE users SET auto_ai=true WHERE id=$1`, uid)
 	uctx := store.WithUser(ctx, uid)
 	id, err := st.CreateSite(uctx, store.Site{Name: "A", GAProperty: "properties/1", Timezone: "Asia/Shanghai"})
 	if err != nil {
@@ -42,7 +42,7 @@ func TestInsightDue(t *testing.T) {
 	}
 	exec(`UPDATE sessions SET last_seen_at=now()-interval '1 day' WHERE id='s1'`)
 	if !s.insightDue(ctx, site) {
-		t.Fatal("最近来过、开了自动生成、有积分：应该写洞察")
+		t.Fatal("最近来过、开了自动生成且未超月度次数：应该写洞察")
 	}
 
 	fail := func(ago string) {

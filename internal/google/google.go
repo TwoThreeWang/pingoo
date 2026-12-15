@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -400,18 +401,33 @@ func (c *Client) RunReport(ctx context.Context, property string, r ReportRequest
 			out.Currency = resp.Metadata.CurrencyCode
 		}
 		if len(resp.DimensionHeaders) > 0 {
-			out.Dimensions = out.Dimensions[:0]
+			out.Dimensions = make([]string, 0, len(resp.DimensionHeaders))
 			for _, h := range resp.DimensionHeaders {
 				out.Dimensions = append(out.Dimensions, h.Name)
 			}
 		}
+		// 不能让残缺的分页结果进入按日期整段替换的同步逻辑。
+		if offset > 0 && (resp.RowCount != out.RowCount || len(resp.Rows) == 0) ||
+			resp.RowCount > 0 && offset+len(resp.Rows) > resp.RowCount ||
+			len(resp.Rows) == 0 && resp.RowCount > 0 {
+			return nil, errors.New("GA 返回的分页数据不完整")
+		}
 		for _, row := range resp.Rows {
+			// 多日期区间会额外返回 dateRange，单个命名区间也可能有该列。
+			dims := len(row.DimensionValues)
+			extraRange := dims == len(r.Dimensions)+1 && (len(r.Ranges) > 1 || len(r.Ranges) == 1 && r.Ranges[0].Name != "")
+			if (dims != len(r.Dimensions) && !extraRange) || len(row.MetricValues) != len(r.Metrics) {
+				return nil, errors.New("GA 返回的维度或指标列数与请求不符")
+			}
 			x := Row{}
 			for _, d := range row.DimensionValues {
 				x.Dims = append(x.Dims, d.Value)
 			}
 			for _, m := range row.MetricValues {
-				f, _ := strconv.ParseFloat(m.Value, 64)
+				f, err := strconv.ParseFloat(m.Value, 64)
+				if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+					return nil, errors.New("GA 返回的指标不是有效数字")
+				}
 				x.Metrics = append(x.Metrics, f)
 			}
 			out.Rows = append(out.Rows, x)
@@ -622,6 +638,9 @@ func (c *Client) SearchAnalytics(ctx context.Context, site, start, end string, d
 			return nil, err
 		}
 		for _, r := range resp.Rows {
+			if len(r.Keys) != len(dims) {
+				return nil, errors.New("Search Console 返回的维度列数与请求不符")
+			}
 			out = append(out, GSCRow{Keys: r.Keys, Clicks: r.Clicks, Impressions: r.Impressions, CTR: r.CTR, Position: r.Position})
 		}
 		startRow += len(resp.Rows)

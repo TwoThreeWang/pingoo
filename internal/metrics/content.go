@@ -289,8 +289,10 @@ func (m *Svc) declineReasons(ctx context.Context, site store.Site, r period.Rang
 	if len(paths) == 0 {
 		return out
 	}
-	latest := m.GSCLatest(ctx, site.ID)
-	cr := r.ClampEnd(latest)
+	cr, _, ok := m.SearchRange(ctx, site, r)
+	if !ok || !m.Comparable(ctx, site.ID, "gsc_daily_pages", cr) {
+		return out
+	}
 	rows, err := m.Store.Pool.Query(ctx, `SELECT path,
 		coalesce(sum(clicks) FILTER (WHERE date BETWEEN $2 AND $3),0), coalesce(sum(clicks) FILTER (WHERE date BETWEEN $4 AND $5),0),
 		coalesce(sum(pos_x_impr) FILTER (WHERE date BETWEEN $2 AND $3),0)/nullif(sum(impressions) FILTER (WHERE date BETWEEN $2 AND $3),0),
@@ -488,21 +490,28 @@ type Share struct {
 	Pct   float64
 }
 
+func (m *Svc) pageSeries(ctx context.Context, siteID int64, r period.Range, path string) Series {
+	dates, prevDates := r.Dates(), r.PrevDates()
+	s := Series{Dates: dates, PrevDates: prevDates}
+	s.Cur = m.dailySeriesWhere(ctx, "ga_daily_pages", "sum(page_views)::float8", siteID, dates, "path", path)
+	pd := period.DaysBetween(r.PrevStart, r.PrevEnd) + 1
+	if _, p := m.Coverage(ctx, siteID, "ga_daily_pages", r); pd > 0 && p >= pd {
+		s.Prev = m.dailySeriesWhere(ctx, "ga_daily_pages", "sum(page_views)::float8", siteID, prevDates, "path", path)
+	}
+	for _, x := range dates {
+		s.Labels = append(s.Labels, period.MD(x))
+	}
+	for _, x := range prevDates {
+		s.PrevLabels = append(s.PrevLabels, period.MD(x))
+	}
+	return s
+}
+
 func (m *Svc) PageDetail(ctx context.Context, site store.Site, r period.Range, path string) PageDetail {
 	if r.Hourly {
 		r = period.Resolve("d7", time.Now(), site.Location())
 	}
-	d := PageDetail{Path: path}
-	dates := r.Dates()
-	d.Series = Series{Dates: dates}
-	d.Series.Cur = m.dailySeriesWhere(ctx, "ga_daily_pages", "sum(page_views)::float8", site.ID, dates, "path", path)
-	d.Series.Prev = m.dailySeriesWhere(ctx, "ga_daily_pages", "sum(page_views)::float8", site.ID, r.PrevDates(), "path", path)
-	for _, x := range dates {
-		d.Series.Labels = append(d.Series.Labels, period.MD(x))
-	}
-	for _, x := range r.PrevDates() {
-		d.Series.PrevLabels = append(d.Series.PrevLabels, period.MD(x))
-	}
+	d := PageDetail{Path: path, Series: m.pageSeries(ctx, site.ID, r, path)}
 	rows, err := m.Store.Pool.Query(ctx, `SELECT channel, source, sum(sessions) FROM ga_daily_landing
 		WHERE site_id=$1 AND path=$2 AND date BETWEEN $3 AND $4 GROUP BY channel, source ORDER BY 3 DESC`, site.ID, path, r.Start, r.End)
 	if err == nil {
@@ -534,18 +543,24 @@ func (m *Svc) PageDetail(ctx context.Context, site store.Site, r period.Range, p
 			d.Sources = append(d.Sources, Share{Label: "其他", Value: other, Pct: ratio(other, total)})
 		}
 	}
-	latest := m.GSCLatest(ctx, site.ID)
-	cr := r.ClampEnd(latest)
-	d.Queries, _ = m.queryRows(ctx, site.ID, cr, "AND path=$6", []any{path}, "c1 DESC", 5)
+	if cr, _, ok := m.SearchRange(ctx, site, r); ok {
+		d.Queries, _ = m.queryRows(ctx, site.ID, cr, "AND path=$6", []any{path}, "c1 DESC", 5)
+	}
 	return d
 }
 
-func (m *Svc) dailySeriesWhere(ctx context.Context, table, expr string, siteID int64, dates []time.Time, col, val string) []float64 {
-	out := make([]float64, len(dates))
+// dailySeriesWhere 按天查某维度成员的值：全站当天存在明细记录但该成员无记录时返回 0（真实零流量），
+// 全站当天没有任何明细记录（未同步或超出保留期）时保持为 nil（图表按断线处理）。
+func (m *Svc) dailySeriesWhere(ctx context.Context, table, expr string, siteID int64, dates []time.Time, col, val string) []*float64 {
+	out := make([]*float64, len(dates))
 	if len(dates) == 0 {
 		return out
 	}
-	rows, err := m.Store.Pool.Query(ctx, `SELECT date, `+expr+` FROM `+table+` WHERE site_id=$1 AND date BETWEEN $2 AND $3 AND `+col+`=$4 GROUP BY date`,
+	rows, err := m.Store.Pool.Query(ctx, `WITH d AS (
+		SELECT date FROM `+table+` WHERE site_id=$1 AND date BETWEEN $2 AND $3 GROUP BY date
+	), p AS (
+		SELECT date, `+expr+` AS v FROM `+table+` WHERE site_id=$1 AND date BETWEEN $2 AND $3 AND `+col+`=$4 GROUP BY date
+	) SELECT d.date, p.v FROM d LEFT JOIN p ON p.date = d.date`,
 		siteID, dates[0], dates[len(dates)-1], val)
 	if err != nil {
 		return out
@@ -558,9 +573,13 @@ func (m *Svc) dailySeriesWhere(ctx context.Context, table, expr string, siteID i
 	for rows.Next() {
 		var d time.Time
 		var v *float64
-		if rows.Scan(&d, &v) == nil && v != nil {
+		if rows.Scan(&d, &v) == nil {
 			if i, ok := idx[period.D(d)]; ok {
-				out[i] = *v
+				val := 0.0
+				if v != nil {
+					val = *v
+				}
+				out[i] = &val
 			}
 		}
 	}

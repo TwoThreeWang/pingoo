@@ -17,51 +17,64 @@ import (
 	"pingoo/internal/store"
 )
 
-// 管理后台：用户与积分、AI 模型和价格、卡密、全站设置、发信情况。只有管理员能进（auth 中间件里拦着）。
+// 管理后台：用户、AI 模型与成本、套餐与卡密、全站设置、发信情况。只有管理员能进（auth 中间件里拦着）。
 
 type adminData struct {
-	Q          string
-	Users      []store.User
-	UserCount  int
-	Models     []store.AIModel
-	ModelNames map[int64]string
-	Usage      []store.UsageRow
-	Batches    []store.CodeBatch
-	Mail       []store.MailStat
-	MailDay    int
-	MailLimit  int
-	Breaker    bool
-	RegHour    int
-	Settings   map[string]string
-	SiteURL    string // 现在生效的站点地址
-	LocalURL   bool   // 站点地址还是 localhost：邮件里的链接别人打不开
-	HasSMTPPw  bool
-	TZs        []string
-	HasDemo    bool
-	PerYuan    int
-	Plans      store.PlanConfig
-	Now        time.Time
+	Q            string
+	Users        []store.User
+	UserCount    int
+	UserUsed     map[int64]int
+	Models       []store.AIModel
+	ModelNames   map[int64]string
+	Usage        []store.UsageRow
+	Batches      []store.CodeBatch
+	Mail         []store.MailStat
+	MailDay      int
+	MailLimit    int
+	Breaker      bool
+	RegHour      int
+	Settings     map[string]string
+	SiteURL      string // 现在生效的站点地址
+	LocalURL     bool   // 站点地址还是 localhost：邮件里的链接别人打不开
+	HasSMTPPw    bool
+	TZs          []string
+	HasDemo      bool
+	SelfHosted   bool
+	SignupClosed bool
+	Plans        store.PlanConfig
+	Now          time.Time
 }
 
 func (s *Server) adminPage(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	d := adminData{Q: strings.TrimSpace(r.URL.Query().Get("q")), MailLimit: s.Store.MailLimit(ctx), PerYuan: store.CreditsPerYuan, Plans: s.Store.Plans(ctx), Now: time.Now(),
-		ModelNames: map[int64]string{}}
+	d := adminData{Q: strings.TrimSpace(r.URL.Query().Get("q")), MailLimit: s.Store.MailLimit(ctx), Plans: s.Store.Plans(ctx), Now: time.Now(),
+		ModelNames: map[int64]string{}, UserUsed: map[int64]int{}, SelfHosted: s.Cfg != nil && s.Cfg.SelfHosted, SignupClosed: !s.signupOpen(ctx)}
 	d.Users, _ = s.Store.Users(ctx, d.Q, 100)
 	_ = s.Store.Pool.QueryRow(ctx, `SELECT count(*) FROM users WHERE NOT demo`).Scan(&d.UserCount)
+	monthStart := s.Store.MonthStart(ctx)
+	if rows, err := s.Store.Pool.Query(ctx, `SELECT user_id, count(*) FROM ledger WHERE kind IN ('insight','diagnose','chat','report') AND NOT failed AND created_at >= $1 GROUP BY user_id`, monthStart); err == nil {
+		for rows.Next() {
+			var uid int64
+			var cnt int
+			if rows.Scan(&uid, &cnt) == nil {
+				d.UserUsed[uid] = cnt
+			}
+		}
+		rows.Close()
+	}
 	d.Models, _ = s.Store.Models(ctx, false)
 	for _, m := range d.Models {
 		d.ModelNames[m.ID] = m.Name
 	}
 	now := time.Now()
-	d.Usage, _ = s.Store.UsageByModel(ctx, time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location()))
+	d.Usage, _ = s.Store.UsageByModel(ctx, monthStart)
 	d.Batches, _ = s.Store.CodeBatches(ctx)
 	d.Mail, _ = s.Store.MailStats(ctx)
 	d.MailDay = s.Store.MailCount(ctx, "", "", "", 0, now.Add(-24*time.Hour))
 	d.RegHour = s.Store.MailCount(ctx, "register", "", "", 0, now.Add(-time.Hour))
 	d.Breaker = d.RegHour > registerAlert
 	d.Settings = map[string]string{}
-	for _, k := range []string{store.KeySignupBonus, store.KeySignupOff, store.KeyAIDailyCap, store.KeyCreditsBuy,
+	for _, k := range []string{store.KeySignupOff, store.KeyAIDailyCap,
 		store.KeySiteURL, store.KeySMTPHost, store.KeySMTPPort, store.KeySMTPUser, store.KeySMTPFrom, store.KeySMTPFromName} {
 		d.Settings[k] = s.Store.SettingOr(ctx, k, "")
 	}
@@ -130,19 +143,12 @@ func (s *Server) adminSaveSettings(w http.ResponseWriter, r *http.Request) {
 		_ = s.Store.SetSetting(ctx, key, v)
 	}
 	plain := func(v string) (string, string) { return v, "" }
-	num(store.KeySignupBonus, 0)
 	num(store.KeyAIDailyCap, 0)
 	num(store.KeyMailLimit, 1)
 	text(store.KeySiteURL, func(v string) (string, string) {
 		v = strings.TrimRight(v, "/")
 		if u, err := url.Parse(v); v != "" && (err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Path != "") {
 			return "", "站点地址要像 https://pingoo.example.com 这样，只写协议和域名"
-		}
-		return v, ""
-	})
-	text(store.KeyCreditsBuy, func(v string) (string, string) {
-		if u, err := url.Parse(v); v != "" && (err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "") {
-			return "", "积分卡密购买链接要以 https:// 或 http:// 开头"
 		}
 		return v, ""
 	})
@@ -198,25 +204,6 @@ func (s *Server) adminMailTest(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) adminCredits(w http.ResponseWriter, r *http.Request) {
-	delta, err := strconv.ParseInt(strings.TrimSpace(r.FormValue("delta")), 10, 64)
-	if err != nil || delta == 0 {
-		toast(w, "请填一个非 0 的整数，负数表示扣减")
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	note := strings.TrimSpace(r.FormValue("note"))
-	if note == "" {
-		note = "管理员调整"
-	}
-	if err := s.Store.AddCredits(r.Context(), pathID(r), delta, "admin", truncate(note, 100)); err != nil {
-		s.fail(w, r, err)
-		return
-	}
-	toast(w, "积分已调整")
-	redirect(w, r, "/admin#users")
-}
-
 func (s *Server) adminDisable(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	u, err := s.Store.User(ctx, pathID(r))
@@ -264,7 +251,7 @@ func (s *Server) adminModelForm(w http.ResponseWriter, r *http.Request) {
 	if style == "" {
 		style = "auto"
 	}
-	s.part(w, "admin-model-form", map[string]any{"M": m, "HasKey": m.APIKey != "", "PerYuan": store.CreditsPerYuan,
+	s.part(w, "admin-model-form", map[string]any{"M": m, "HasKey": m.APIKey != "",
 		"Styles": llm.ThinkingStyles, "Style": style, "Efforts": efforts})
 }
 
@@ -372,7 +359,7 @@ func (s *Server) adminModelTest(w http.ResponseWriter, r *http.Request) {
 
 // ========== 套餐 ==========
 
-// adminPlans 保存各档套餐的名称、价格、网站数、保留天数、每月积分。
+// adminPlans 保存各档套餐的名称、价格、网站数、保留天数、每月 AI 次数。
 func (s *Server) adminPlans(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	cfg := s.Store.Plans(ctx)
@@ -396,7 +383,7 @@ func (s *Server) adminPlans(w http.ResponseWriter, r *http.Request) {
 		p.Sites = atoi(id+"_sites", p.Sites)
 		p.DetailDays = atoi(id+"_detail_days", p.DetailDays)
 		p.TotalDays = atoi(id+"_total_days", p.TotalDays)
-		p.MonthlyCredits = int64(atoi(id+"_monthly_credits", int(p.MonthlyCredits)))
+		p.MonthlyCalls = atoi(id+"_monthly_calls", p.MonthlyCalls)
 		if p.Paid() {
 			p.BuyURL = strings.TrimSpace(r.FormValue(id + "_buy_url"))
 		}
@@ -430,31 +417,23 @@ func (s *Server) adminUserPlan(w http.ResponseWriter, r *http.Request) {
 
 // ========== 卡密 ==========
 
-// adminCodes 生成一批卡密，直接下载成 CSV（原文只在这时能拿到，数据库里只存哈希）。
+// adminCodes 生成一批套餐卡密，直接下载成 CSV（原文只在这时能拿到，数据库里只存哈希）。
 func (s *Server) adminCodes(w http.ResponseWriter, r *http.Request) {
 	n, _ := strconv.Atoi(r.FormValue("count"))
-	credits, _ := strconv.ParseInt(r.FormValue("credits"), 10, 64)
 	days, _ := strconv.Atoi(r.FormValue("valid_days"))
 	planDays, _ := strconv.Atoi(r.FormValue("plan_days"))
 	batch := strings.TrimSpace(r.FormValue("batch"))
-	plan := r.FormValue("kind") // credits / basic / pro
+	plan := r.FormValue("kind") // basic / pro
 	cfg := s.Store.Plans(r.Context())
-	content := ""
-	switch plan {
-	case store.PlanBasic, store.PlanPro:
-		if planDays < 1 || planDays > 3660 {
-			http.Error(w, "套餐天数要在 1～3660 之间", http.StatusBadRequest)
-			return
-		}
-		credits, content = 0, fmt.Sprintf("%s %d 天", cfg.Get(plan).Name, planDays)
-	default:
-		plan, planDays = "", 0
-		if credits < 1 || credits > 100000000 {
-			http.Error(w, "面额要大于 0", http.StatusBadRequest)
-			return
-		}
-		content = fmt.Sprintf("%d 积分", credits)
+	if plan != store.PlanBasic && plan != store.PlanPro {
+		http.Error(w, "请选择基础版或专业版", http.StatusBadRequest)
+		return
 	}
+	if planDays < 1 || planDays > 3660 {
+		http.Error(w, "套餐天数要在 1～3660 之间", http.StatusBadRequest)
+		return
+	}
+	content := fmt.Sprintf("%s %d 天", cfg.Get(plan).Name, planDays)
 	if n < 1 || n > 1000 {
 		http.Error(w, "数量要在 1～1000 之间", http.StatusBadRequest)
 		return
@@ -467,7 +446,7 @@ func (s *Server) adminCodes(w http.ResponseWriter, r *http.Request) {
 		t := time.Now().AddDate(0, 0, days)
 		exp = &t
 	}
-	codes, err := s.Store.CreateCodes(r.Context(), n, credits, plan, planDays, truncate(batch, 40), exp)
+	codes, err := s.Store.CreateCodes(r.Context(), n, plan, planDays, truncate(batch, 40), exp)
 	if err != nil {
 		s.fail(w, r, err)
 		return
