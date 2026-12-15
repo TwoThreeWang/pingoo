@@ -17,7 +17,7 @@
     {{range $i, $item := .Content.Items}}
     <article class="ins">
       {{if eq .Type "good"}}<span class="st">{{icon "good"}}亮点</span>{{else if eq .Type "warn"}}<span class="st">{{icon "warn"}}留意</span>{{else}}<span class="st">{{icon "chance"}}机会</span>{{end}}
-      <h3>{{if .Path}}<a class="ins-page" title="{{.Title}}" href="/sites/{{$.SiteID}}/page?range={{$range}}&amp;path={{.Path}}">{{truncate .Title 52}}</a>{{else}}{{truncate .Title 52}}{{end}}</h3>
+      <h3>{{if .Path}}<a class="ins-page" href="/sites/{{$.SiteID}}/page?range={{$range}}&amp;path={{.Path}}">{{.Title}}</a>{{else}}{{.Title}}{{end}}</h3>
       <div class="ev">{{bold .Evidence}}{{if .Guess}}<span class="guess">推测</span>{{end}}</div>
       <div class="acts">
         {{if .SignalID}}<button class="act main" data-diagnose="/sites/{{$.SiteID}}/diagnose?signal={{.SignalID}}">深入分析 <span class="arr">→</span></button>

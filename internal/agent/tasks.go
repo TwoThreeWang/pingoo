@@ -118,7 +118,7 @@ func (a *Agent) GenerateInsight(ctx context.Context, site *store.Site, r period.
 	if site == nil {
 		task = overviewInsightPrompt
 	}
-	draft, u, ok, callErr := brief(ctx, c, data.lines, task, e.checkInsight(data, site == nil))
+	draft, u, ok, callErr := brief(ctx, c, data.lines, task, data.insightRefs().validate)
 	usage = u
 	fctx, fcancel := finishCtx(ctx)
 	defer fcancel()

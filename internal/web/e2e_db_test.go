@@ -1515,10 +1515,15 @@ func TestE2EInsightCardAndLocalReport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.st.FinishInsight(ctx, ins, agent.InsightContent{Headline: "概览", Items: []agent.InsightItem{{Title: "整体走势平稳 / 昨天", Section: "search", Query: "private-query"}}}, "", "test", ""); err != nil {
+	cardTitle := "过去 7 天主要入口页的曝光和点击同时下降，搜索点击从上期的 1,630 次减少到本期的 259 次，需要排查页面收录情况"
+	lede := "主要入口页的搜索点击下降 84.1%，同期全站浏览量仍增长 14.1%。\n先检查该页面的搜索曝光和平均排名，再对比上期贡献点击最多的搜索词，确认下降是否集中在少数搜索词。如果曝光和排名稳定，再检查标题、摘要和点击率。"
+	if err := e.st.FinishInsight(ctx, ins, agent.InsightContent{Headline: "概览", Lede: lede, Items: []agent.InsightItem{{Title: cardTitle, Section: "search", Query: "private-query"}}}, "", "test", ""); err != nil {
 		t.Fatal(err)
 	}
 	body := e.do("GET", fmt.Sprintf("/sites/%d/part/insight?range=d7", site), nil).Body.String()
+	if !strings.Contains(body, lede) || !strings.Contains(body, "<h3>"+cardTitle+"</h3>") {
+		t.Fatal("洞察正文和卡片标题应完整展示")
+	}
 	if !strings.Contains(body, fmt.Sprintf("diagnose?insight=%d&amp;item=0", ins)) || strings.Contains(body, "private-query") || strings.Contains(body, "&amp;title=") {
 		t.Fatalf("card link: %.1500s", body)
 	}

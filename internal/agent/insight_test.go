@@ -38,7 +38,7 @@ func TestInsightLimitsAndLocalTargets(t *testing.T) {
 		draft.Items = append(draft.Items, x, x)
 	}
 	out := e.presentInsight(d, draft, true)
-	if out.Headline != d.headline || out.Lede != d.lede || len(out.Items) != 3 || len(out.Todos) != 1 || out.Todos[0].ID != 0 || len(out.Details) != 4 || strings.Contains(js(out), "伪造") {
+	if out.Headline != draft.Headline || out.Lede != draft.Lede || len(out.Items) != 3 || len(out.Todos) != 1 || out.Todos[0].ID != 0 || len(out.Details) != 4 || strings.Contains(js(out), "伪造") {
 		t.Fatal(out)
 	}
 	for i, card := range out.Items {
@@ -69,65 +69,32 @@ func TestLocalCoverageAndNoForcedAdvice(t *testing.T) {
 	}
 }
 
-func TestInsightCopyValidation(t *testing.T) {
-	e := toolEnv{labels: map[string]string{"[[P1]]": strings.Repeat("长", 101)}}
-	good := InsightContent{Headline: "近 7 天访客增长 20%", Lede: "近 28 天访客多了 1.2 万人，浏览量多了 12,300 次。"}
-	if !e.validInsight(good) || !e.concise("第 3 名的页面增长了 20%", 30, 1) {
-		t.Fatal("period or ordinal counted as an extra metric")
+func TestInsightPreservesDetailWithoutLengthOrNumberLimits(t *testing.T) {
+	e := toolEnv{labels: map[string]string{"[[P1]]": strings.Repeat("长页面标题", 22)}}
+	d := briefing{headline: "本地结论", lede: "本地概述"}
+	d.finding("搜索词对应 [[P1]]", "本地证据", InsightItem{Title: "原始标题", Section: "search"}, 1)
+	draft := InsightContent{
+		Headline: "近 7 天搜索点击从 1,630 次降到 259 次，需要排查流量下滑的页面",
+		Lede:     "查看[[P1]]的增长。\n访客增长 3%，浏览量增长 5%，搜索点击减少 6 次。" + strings.Repeat("需结合排名和曝光量变化判断。", 12),
+		Items:    []InsightItem{{Title: "搜索点击从 1,630 次降到 259 次", Evidence: "E1"}},
+		Todos:    []InsightTodo{{Text: "核查[[P1]]", Why: "对比[[P1]]近 7 天和前 7 天的数据。"}},
 	}
-	for _, tc := range []struct {
-		lede string
-		want string
-	}{
-		{"", "为空"},
-		{"增长 3%，下降 5%，持平 6 次", "数字超过 2 个（3、5、6）"},
-		{strings.Repeat("长", 101), "还原后 101 字 > 100"},
-		{"查看[[P1]]的增长", "还原后 106 字 > 100"},
-		{"第一行\n第二行", "包含换行或花括号"},
-	} {
-		bad := InsightContent{Headline: good.Headline, Lede: tc.lede}
-		if e.validInsight(bad) {
-			t.Fatalf("invalid introduction accepted: %+v", bad)
+	if reason := d.insightRefs().validate(&draft); reason != "" {
+		t.Fatal(reason)
+	}
+	out := e.presentInsight(d, draft, true)
+	if out.Headline != draft.Headline || out.Lede != e.display(draft.Lede) ||
+		len(out.Items) != 1 || out.Items[0].Title != draft.Items[0].Title ||
+		len(out.Todos) != 1 || out.Todos[0].Text != e.display(draft.Todos[0].Text) || out.Todos[0].Why != e.display(draft.Todos[0].Why) {
+		t.Fatalf("detailed copy was lost: %+v", out)
+	}
+	for _, bad := range []InsightContent{{Headline: "缺少导语", Lede: "  "}, {Headline: "\n", Lede: "缺少标题"}} {
+		if reason := d.insightRefs().validate(&bad); !strings.Contains(reason, "为空") {
+			t.Errorf("missing required content: %q", reason)
 		}
-		if got := e.insightInvalidReason(bad); !strings.Contains(got, tc.want) {
-			t.Fatalf("insightInvalidReason(%q) = %q, want %q", tc.lede, got, tc.want)
+		if out := e.presentInsight(d, bad, true); out.Headline != d.headline || out.Lede != d.lede {
+			t.Error("empty content should use local fallback")
 		}
-	}
-	good.Todos = []InsightTodo{{Text: "检查[[P1]]"}, {Text: "对比来源", Why: "查看[[P1]]"}}
-	out := e.presentInsight(briefing{}, good, true)
-	if out.Headline != good.Headline || out.Lede != good.Lede || len(out.Todos) != 1 || out.Todos[0].Text != "对比来源" || out.Todos[0].Why != "" {
-		t.Fatal(out)
-	}
-}
-
-func TestOverviewCompactsLengthFailures(t *testing.T) {
-	e := toolEnv{sites: []store.Site{{Name: "主站"}, {Name: "分站"}}}
-	d := briefing{comparableSites: 2}
-	d.add("[[S1]] 和 [[S2]]")
-	x := InsightContent{
-		Headline: "2 个可比网站合计浏览量增长，[[S1]]贡献最大",
-		Lede:     "2 个可比网站合计浏览量增长，其中[[S1]]" + strings.Repeat("增长明显，", 20) + "贡献最大；[[S2]]浏览量下降，请核对来源。",
-	}
-	if reason := e.insightInvalidReason(x); !strings.Contains(reason, "字 > 100") || strings.Contains(reason, "数字超过") {
-		t.Fatalf("expected a length-only failure: %s", reason)
-	}
-	single := x
-	if reason := e.checkInsight(d, false)(&single); reason == "" || single.Lede != x.Lede {
-		t.Fatal("single-site content must not be compacted")
-	}
-	if reason := e.checkInsight(d, true)(&x); reason != "" || x.Lede != "[[S2]]浏览量下降，请核对来源。" {
-		t.Fatalf("length-only overview was not compacted: %+v %s", x, reason)
-	}
-	x.Headline = "2 个可比网站合计浏览量增长，[[S1]]" + strings.Repeat("甲", 14)
-	if reason := e.insightInvalidReason(x); !strings.Contains(reason, "字 > 30") {
-		t.Fatalf("expected an overlong headline: %s", reason)
-	}
-	if reason := e.checkInsight(d, true)(&x); reason != "" || !strings.HasPrefix(x.Headline, "可比网站合计") {
-		t.Fatalf("overlong headline was not compacted: %+v %s", x, reason)
-	}
-	x.Lede = strings.Repeat("长", 101)
-	if reason := e.checkInsight(d, true)(&x); !strings.Contains(reason, "字 > 100") {
-		t.Fatal("irreducible introduction bypassed validation")
 	}
 }
 
@@ -135,7 +102,7 @@ func TestInsightPeriodAndTodoReferences(t *testing.T) {
 	e := toolEnv{sites: []store.Site{{Name: "S3 数据站"}}, labels: map[string]string{"[[P1]]": "首页", "[[P2]]": "未授权页面"}}
 	d := briefing{next: "核对来源"}
 	d.add("[[S1]] [[P1]]")
-	check := e.checkInsight(d, false)
+	check := d.insightRefs().validate
 	for _, title := range []string{"今年 Q4 访客增长 8%", "Q1同比下降 4%", "D7 留存增长 3%", "[[S1]]流量上升"} {
 		if reason := check(&InsightContent{Headline: title, Lede: "对比访问来源。"}); reason != "" {
 			t.Errorf("%s: %s", title, reason)

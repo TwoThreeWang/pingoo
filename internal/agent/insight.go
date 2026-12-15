@@ -15,21 +15,22 @@ import (
 	"pingoo/internal/store"
 )
 
-const insightPrompt = `给忙碌的站长写一段自然、克制的中文。先说最值得关注的变化，再说它的影响和如何核实。不要逐行念报表，不重复日期或本期上期数值。访客增量不等于新增用户。不要把峰值日当成整周数据的发生日，搜索点击不等于访客。优先看绝对增减、影响范围、持续性和数据覆盖，低基数的百分比变化不要夸大。没有明显变化就说平稳，不凑建议。
-headline 最多 30 字，尽量不用数字，最多 1 个数值。lede 最多 100 字，最多 2 个数值，优先保留一项变化和下一步。网站数量也算数值，省略站数和多余指标。只用证据中出现的对象编号，完整保留双层方括号。`
+const insightPrompt = `给站长写一份能据此做决定的中文洞察。标题用一句话点明最重要的变化，可以带上关键数字。正文讲清影响、证据和下一步。数据丰富时通常写两三段、约 150～250 字，段落之间用 JSON 的 \n 分隔。篇幅随证据调整，情况简单就短写，多个变化相互影响时可以展开。
+用数字说明变化的方向和规模。重要变化可以同时给出本期值、对比期值和增减幅度，必要时补充影响范围。避免逐行复述报表。核查建议要说明查看什么、怎么判断。没有明显变化时说明依据，不凑数字或建议。
+只用证据中出现的对象编号，完整保留双层方括号。区分事实和推测，交代数据覆盖不全、同步滞后或低基数的影响。访客增量不等于新增用户，搜索点击不等于访客，峰值日不能代表整周。`
 
 const overviewInsightPrompt = insightPrompt + `
-点出最值得关注的网站。只输出以下两个字段的 JSON：
-{"headline":"一句话概括整体趋势","lede":"指出一个网站的关键变化和核查建议"}`
+先交代可比网站的整体趋势和主要贡献，再说明值得关注的异常。区分全站合计和单站指标，让读者看出哪些网站拉动增长、哪些网站出现下滑。证据充分时，点出受影响的页面或搜索词，说明应优先核查什么。只输出以下两个字段的 JSON：
+{"headline":"本期最重要的结论","lede":"整体表现、具体网站的变化及依据、优先核查的步骤"}`
 
 const siteInsightPrompt = insightPrompt + `
-只输出 JSON：{"headline":"一句话结论","lede":"关键变化和下一步","items":[{"title":"短标题，不重复数字","evidence":"E3"}],"todos":[{"text":"一件优先核查的事，60字内","why":"看什么指标来验证，80字内"}]}。items 通常一两条，最多三条，只引用标为可展开的证据编号，系统会自动附上对应说明。待办最多一条。`
+结合来源、页面、搜索词或广告数据说明哪些变化影响了这个网站，以及还有哪些原因需要核实。只输出 JSON：
+{"headline":"本期最重要的结论","lede":"关键变化、影响和核查建议","items":[{"title":"值得关注的变化","evidence":"E3"}],"todos":[{"text":"优先核查的事","why":"用哪些指标验证"}]}。items 选最有用的几条，只引用标为可展开的证据编号，系统会自动附上对应说明。待办只选最优先的一件。`
 
 type briefing struct {
-	lines           factLines
-	headline, lede  string
-	next, section   string
-	comparableSites int
+	lines          factLines
+	headline, lede string
+	next, section  string
 }
 
 // Keep presentation metadata out of the model input, even during JSON repair.
@@ -159,7 +160,6 @@ func (d *briefing) describeTraffic(cur, prev metrics.Totals, live bool) {
 // rows is sorted by absolute impact. Live comparisons use visitors per
 // site. Only complete, non-live periods can contribute to the PV total.
 func (d *briefing) portfolio(rows []siteStats) {
-	d.comparableSites = 0
 	r := rows[0].r
 	var gaTotal, total, previous, complete int
 	for _, x := range rows {
@@ -199,7 +199,6 @@ func (d *briefing) portfolio(rows []siteStats) {
 		}
 		return
 	}
-	d.comparableSites = complete
 	d.add(fmt.Sprintf("%d 个可比网站合计浏览量 %s", complete, countLine(total, previous)))
 	d.headline = "合计浏览量变化不大"
 	if significant(total, previous) {
@@ -532,60 +531,10 @@ func (e *toolEnv) highlights(ctx context.Context, d *briefing, x siteStats) {
 	}
 }
 
-// References, time windows and ordinal ranks identify the context. Count
-// only the remaining values, keeping thousands and decimals together.
-var numericContext = regexp.MustCompile(`[0-9]+[ \t]*天|第[ \t]*[0-9]+[ \t]*[名位]`)
-var numericValue = regexp.MustCompile(`(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?`)
-var siteTotalPrefix = regexp.MustCompile(`^([0-9]+)[ \t]*(?:个)?(?:可比)?(?:网站|站)合计`)
 var bareInsightRef = regexp.MustCompile(`\b[SPQD][0-9]+\b|\[\[|\]\]`)
-var startsWithSite = regexp.MustCompile(`^\[\[S[0-9]+\]\]`)
 
 // 只在有明确时间语境时把 Q、D 缩写当作周期。单独的“核查 Q1”仍可能是搜索词编号。
 var insightPeriod = regexp.MustCompile(`(?:今年|去年|[0-9]{4}年)[ \t]*Q[1-4]\b|\bQ[1-4]\b[ \t]*(?:季度|同比|环比)|\bD[0-9]{1,3}\b[ \t]*留存`)
-
-func insightPlainText(s string) string {
-	return refPattern.ReplaceAllString(insightPeriod.ReplaceAllString(s, " "), "页")
-}
-
-// 只省略已核实的站数。导语重复标题且另有独立的站点结论时，
-// 保留完整的站点句，不截断数值、不从逗号处拆开限定条件。
-func (d briefing) compactOverview(x *InsightContent) {
-	if d.comparableSites == 0 {
-		return
-	}
-	compact := func(s string) string {
-		s = strings.TrimSpace(s)
-		if m := siteTotalPrefix.FindStringSubmatch(s); m != nil && m[1] == strconv.Itoa(d.comparableSites) {
-			return "可比网站合计" + s[len(m[0]):]
-		}
-		return s
-	}
-	x.Headline = compact(x.Headline)
-	x.Lede = compact(x.Lede)
-	if !strings.HasPrefix(x.Lede, "可比网站合计") {
-		return
-	}
-	title, contributor, _ := strings.Cut(x.Headline, "，")
-	first, rest, ok := strings.Cut(x.Lede, "；")
-	if !ok {
-		first, rest, ok = strings.Cut(x.Lede, "。")
-	}
-	// 首段只可重复标题提到的网站，不能删掉其他站点或覆盖范围的限定。
-	ref := startsWithSite.FindString(strings.TrimSpace(contributor))
-	if !ok || ref == "" || !strings.HasPrefix(first, title+"，") || !strings.Contains(first, ref) ||
-		strings.Contains(first, "数据不完整") || strings.Contains(first, "缺失") || strings.Contains(first, "不可比") {
-		return
-	}
-	for _, other := range refPattern.FindAllString(first, -1) {
-		if other != ref {
-			return
-		}
-	}
-	rest = strings.TrimSpace(rest)
-	if startsWithSite.MatchString(rest) && strings.HasSuffix(rest, "。") {
-		x.Lede = rest
-	}
-}
 
 type insightRefs map[string]bool
 
@@ -600,7 +549,8 @@ func (d briefing) insightRefs() insightRefs {
 }
 
 func (refs insightRefs) invalidReason(text string) string {
-	if bareInsightRef.MatchString(insightPlainText(text)) {
+	plain := insightPeriod.ReplaceAllString(text, " ")
+	if bareInsightRef.MatchString(refPattern.ReplaceAllString(plain, " ")) {
 		return "对象编号格式错误"
 	}
 	for _, ref := range refPattern.FindAllString(text, -1) {
@@ -611,82 +561,46 @@ func (refs insightRefs) invalidReason(text string) string {
 	return ""
 }
 
-func (e *toolEnv) checkInsight(d briefing, overview bool) func(*InsightContent) string {
-	refs := d.insightRefs()
-	return func(x *InsightContent) string {
-		reason := e.insightInvalidReason(*x)
-		if overview && reason != "" {
-			d.compactOverview(x)
-			reason = e.insightInvalidReason(*x)
+// 字数和指标数量由模型按证据决定。只检查必填字段和本次证据中的对象编号。
+func (refs insightRefs) validate(x *InsightContent) string {
+	var problems []string
+	if strings.TrimSpace(x.Headline) == "" {
+		problems = append(problems, "headline 为空")
+	}
+	if strings.TrimSpace(x.Lede) == "" {
+		problems = append(problems, "lede 为空")
+	}
+	for _, text := range []string{x.Headline, x.Lede} {
+		if problem := refs.invalidReason(text); problem != "" {
+			problems = append(problems, problem)
+			break
 		}
-		for _, text := range []string{x.Headline, x.Lede} {
-			if problem := refs.invalidReason(text); problem != "" {
-				return strings.TrimPrefix(reason+"；"+problem, "；")
-			}
-		}
-		return reason
 	}
-}
-
-func (e *toolEnv) conciseReason(s string, limit, numbers int) string {
-	text := e.display(s)
-	if strings.TrimSpace(text) == "" {
-		return "为空"
-	}
-	if n := utf8.RuneCountInString(text); n > limit {
-		return fmt.Sprintf("还原后 %d 字 > %d", n, limit)
-	}
-	if strings.ContainsAny(text, "\r\n{}") {
-		return "包含换行或花括号"
-	}
-	values := numericContext.ReplaceAllString(insightPlainText(s), " ")
-	if nums := numericValue.FindAllString(values, -1); len(nums) > numbers {
-		return fmt.Sprintf("数字超过 %d 个（%s）", numbers, strings.Join(nums, "、"))
-	}
-	return ""
-}
-
-func (e *toolEnv) concise(s string, limit, numbers int) bool {
-	return e.conciseReason(s, limit, numbers) == ""
-}
-
-func (e *toolEnv) insightInvalidReason(x InsightContent) string {
-	var parts []string
-	if r := e.conciseReason(x.Headline, 30, 1); r != "" {
-		parts = append(parts, "headline "+r)
-	}
-	if r := e.conciseReason(x.Lede, 100, 2); r != "" {
-		parts = append(parts, "lede "+r)
-	}
-	return strings.Join(parts, "；")
+	return strings.Join(problems, "；")
 }
 
 func insightRepairHint(reason string) string {
 	var hints []string
 	if strings.Contains(reason, "headline ") {
-		hints = append(hints, "headline 未通过校验，改用简短的定性结论，省略所有统计数字。")
+		hints = append(hints, "缺少 headline，请补充本期的主要结论。")
 	}
 	if strings.Contains(reason, "lede ") {
-		hints = append(hints, "lede 未通过校验，只保留一项变化和一个核查建议，最多引用一个数值。")
+		hints = append(hints, "缺少 lede，请根据证据补充具体变化、影响和核查建议。")
 	}
 	if strings.Contains(reason, "对象编号") {
 		hints = append(hints, "上次的对象编号不合规。只复制证据中完整的双层方括号编号，禁止裸写 S3 等编号。")
 	}
 	if len(hints) == 0 {
-		return "上次回答未通过格式校验，请严格按要求精简并重新生成。"
+		return "上次回答未通过格式校验，请按要求重新生成。"
 	}
 	return strings.Join(hints, "")
 }
 
-func (e *toolEnv) validInsight(x InsightContent) bool {
-	return e.insightInvalidReason(x) == ""
-}
-
-// The model can select a finding, but only the referenced local fact can
-// supply the numbers, links, signal id and diagnosis target.
+// 卡片的证据、链接和诊断目标始终来自本地统计。
 func (e *toolEnv) presentInsight(d briefing, draft InsightContent, single bool) InsightContent {
 	out := InsightContent{Headline: d.headline, Lede: d.lede}
-	if e.validInsight(draft) {
+	refs := d.insightRefs()
+	if refs.validate(&draft) == "" {
 		out.Headline, out.Lede = draft.Headline, draft.Lede
 	}
 	out.Headline = e.display(out.Headline)
@@ -708,7 +622,7 @@ func (e *toolEnv) presentInsight(d briefing, draft InsightContent, single bool) 
 		}
 		seen[f] = true
 		card := f.card
-		if card.Path == "" && card.Query == "" && !refPattern.MatchString(title) && e.concise(title, 30, 0) {
+		if card.Path == "" && card.Query == "" && strings.TrimSpace(title) != "" && !refPattern.MatchString(title) && refs.invalidReason(title) == "" {
 			card.Title = title
 		}
 		card.Title = e.display(card.Title)
@@ -745,10 +659,9 @@ func (e *toolEnv) presentInsight(d briefing, draft InsightContent, single bool) 
 		}
 	}
 	// 待办是可选项。跳过无效任务或去掉无效说明，避免为此重试整份洞察。
-	refs := d.insightRefs()
 	for _, t := range draft.Todos {
-		if d.section != "health" && e.concise(t.Text, 60, 1) && refs.invalidReason(t.Text) == "" {
-			if !e.concise(t.Why, 80, 1) || refs.invalidReason(t.Why) != "" {
+		if d.section != "health" && strings.TrimSpace(t.Text) != "" && refs.invalidReason(t.Text) == "" {
+			if refs.invalidReason(t.Why) != "" {
 				t.Why = ""
 			}
 			out.Todos = []InsightTodo{{Text: e.display(t.Text), Why: e.display(t.Why)}}

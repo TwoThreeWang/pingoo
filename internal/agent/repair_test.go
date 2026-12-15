@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 
 	"pingoo/internal/llm"
 	"pingoo/internal/store"
@@ -84,16 +85,11 @@ func TestParseOrRepair(t *testing.T) {
 
 func TestParseOrRepairLogs(t *testing.T) {
 	var buf bytes.Buffer
-	c, _, _ := fakeAI(t, `{"headline":"太长了","lede":"x"}`)
+	c, _, _ := fakeAI(t, `{"lede":"x"}`)
 	c.Log = slog.New(slog.NewTextHandler(&buf, nil))
-	e := toolEnv{labels: map[string]string{}}
+	refs := insightRefs{}
 	res := &llm.RunResult{Content: "不是 JSON", FinishReason: "stop"}
-	if _, ok := parseOrRepairWith(context.Background(), c, res, "fmt", "facts", func(x *InsightContent) string {
-		if x.Headline == "太长了" {
-			return "headline 还原后 31 字 > 30"
-		}
-		return e.insightInvalidReason(*x)
-	}); ok {
+	if _, ok := parseOrRepairWith(context.Background(), c, res, "fmt", "facts", refs.validate); ok {
 		t.Fatal("expected parseOrRepairWith to fail")
 	}
 	logs := buf.String()
@@ -104,7 +100,7 @@ func TestParseOrRepairLogs(t *testing.T) {
 		"stage=repair",
 		"reason=valid",
 		"finish_reason=stop",
-		"headline 还原后 31 字 > 30",
+		"headline 为空",
 		"不是 JSON",
 	} {
 		if !strings.Contains(logs, want) {
@@ -122,7 +118,7 @@ func TestParseOrRepairLogs(t *testing.T) {
 	defer srv.Close()
 	c2 := llm.New(srv.URL, "k", "fake")
 	c2.Log = slog.New(slog.NewTextHandler(&buf, nil))
-	_, _, ok, err := brief(context.Background(), c2, factLines{{prompt: "访客 10"}}, "task", e.checkInsight(briefing{}, false))
+	_, _, ok, err := brief(context.Background(), c2, factLines{{prompt: "访客 10"}}, "task", refs.validate)
 	if ok || err != nil {
 		t.Fatalf("expected content_filter brief to return ok=false, err=nil; got ok=%v err=%v", ok, err)
 	}
@@ -131,21 +127,21 @@ func TestParseOrRepairLogs(t *testing.T) {
 	}
 }
 
-func TestOverviewInsightCompactBeforeRetry(t *testing.T) {
+func TestOverviewInsightKeepsAllMetrics(t *testing.T) {
 	const raw = `{"headline":"9站合计浏览量增长14.1%，[[S6]]贡献最大","lede":"9个可比网站合计浏览量增长14.1%，其中[[S6]]增长14.6%、访客增长4.0%，是主要拉动来源；[[S3]]浏览量下降56.0%，Google搜索点击下降84.1%，需重点关注。","items":[],"todos":[]}`
 	e := toolEnv{sites: make([]store.Site, 9)}
 	e.sites[5].Name, e.sites[2].Name = "增长站", "回落站"
-	d := briefing{comparableSites: 9}
+	d := briefing{}
 	d.add("9 个可比网站合计浏览量增长 14.1%")
 	d.add("[[S6]] 浏览量增长 14.6%，访客增长 4.0%")
 	d.add("[[S3]] 浏览量下降 56.0%，Google搜索点击下降 84.1%")
 	c, calls, bodies := fakeAI(t, raw)
-	draft, usage, ok, err := brief(context.Background(), c, d.lines, overviewInsightPrompt, e.checkInsight(d, true))
-	if err != nil || !ok || calls.Load() != 1 || usage.PromptTokens != 100 || !e.validInsight(draft) {
+	draft, usage, ok, err := brief(context.Background(), c, d.lines, overviewInsightPrompt, d.insightRefs().validate)
+	if err != nil || !ok || calls.Load() != 1 || usage.PromptTokens != 100 {
 		t.Fatalf("expected one successful call, got %+v usage=%+v calls=%d err=%v", draft, usage, calls.Load(), err)
 	}
 	out := e.presentInsight(d, draft, false)
-	if out.Headline != "可比网站合计浏览量增长14.1%，增长站贡献最大" || out.Lede != "回落站浏览量下降56.0%，Google搜索点击下降84.1%，需重点关注。" || len(out.Details) != 3 {
+	if out.Headline != "9站合计浏览量增长14.1%，增长站贡献最大" || out.Lede != "9个可比网站合计浏览量增长14.1%，其中增长站增长14.6%、访客增长4.0%，是主要拉动来源；回落站浏览量下降56.0%，Google搜索点击下降84.1%，需重点关注。" || len(out.Details) != 3 {
 		t.Fatalf("lost scope, reference or metrics: %+v", out)
 	}
 	for _, private := range []string{"增长站", "回落站", "items", "todos"} {
@@ -153,18 +149,32 @@ func TestOverviewInsightCompactBeforeRetry(t *testing.T) {
 			t.Errorf("overview request contained %q", private)
 		}
 	}
-	for _, invalid := range []string{
-		strings.ReplaceAll(raw, "9", "8"),
-		strings.ReplaceAll(raw, "[[S3]]", "[[S2]]"),
-		strings.ReplaceAll(raw, "；", "，"),
-		strings.ReplaceAll(raw, "是主要拉动来源", "但数据不完整"),
-		strings.ReplaceAll(raw, "其中[[S6]]", "其中[[S3]]"),
-		strings.ReplaceAll(raw, "需重点关注。", "访客还减少了10人。"),
-		`{"headline":"S3流量回落","lede":"核实搜索表现。"}`,
-	} {
-		var x InsightContent
-		if err := json.Unmarshal([]byte(invalid), &x); err != nil || e.checkInsight(d, true)(&x) == "" {
-			t.Errorf("invalid overview should require repair: %s (%v)", invalid, err)
+}
+
+func TestOverviewKeepsExpandedReferencesWithoutRetry(t *testing.T) {
+	const raw = `{"headline":"[[S3]]搜索流量骤降需优先核查","lede":"[[S3]]的Google搜索点击大幅下滑，且[[P10]]几乎归零、[[Q8]]点击明显减少，是本期最值得关注的变化。建议核查[[Q13]]、[[Q14]]排名下滑是否为持续现象，并确认[[P10]]是否被下线或屏蔽。"}`
+	e := toolEnv{sites: make([]store.Site, 3), labels: map[string]string{
+		"[[P10]]": "《从搜索曝光到点击转化的详细数据分析指南》：常见问题及案例解析",
+		"[[Q8]]":  "搜索点击率分析",
+		"[[Q13]]": "搜索引擎曝光下降原因与改善方法详解",
+		"[[Q14]]": "网站页面收录状态检查",
+	}}
+	e.sites[2].Name = "example.test"
+	d := briefing{}
+	d.add("[[S3]] 搜索点击减少，[[P10]] 浏览量下降，[[Q8]] 点击减少，[[Q13]]、[[Q14]] 排名下滑")
+	c, calls, bodies := fakeAI(t, raw)
+	draft, usage, ok, err := brief(context.Background(), c, d.lines, overviewInsightPrompt, d.insightRefs().validate)
+	if err != nil || !ok || calls.Load() != 1 || usage.PromptTokens != 100 {
+		t.Fatalf("unexpected retry or fallback: calls=%d, usage=%+v, err=%v", calls.Load(), usage, err)
+	}
+	out := e.presentInsight(d, draft, false)
+	if utf8.RuneCountInString(out.Lede) != 178 || !strings.HasSuffix(out.Lede, "是否被下线或屏蔽。") ||
+		!strings.Contains(out.Headline, e.sites[2].Name) || strings.Contains((*bodies)[0], e.sites[2].Name) {
+		t.Fatalf("lost headline, text or privacy: %+v", out)
+	}
+	for ref, name := range e.labels {
+		if strings.Count(out.Lede, name) != strings.Count(raw, ref) || strings.Contains((*bodies)[0], name) {
+			t.Errorf("reference %s was lost or sent to the model", ref)
 		}
 	}
 }
@@ -173,15 +183,15 @@ func TestInsightRepairFeedback(t *testing.T) {
 	e := toolEnv{sites: []store.Site{{Name: "私有站名"}}}
 	d := briefing{}
 	d.add("[[S1]] 浏览量 100，访客 20")
-	const bad = `{"headline":"浏览量100，访客20","lede":"不可回传文本：12345、67890、99999"}`
+	const bad = `{"headline":"  ","lede":"不可回传文本：12345、67890、99999"}`
 	const good = `{"headline":"浏览量增长","lede":"建议核对[[S1]]的来源变化。"}`
 	c, calls, bodies := fakeAI(t, bad, good)
-	out, usage, ok, err := brief(context.Background(), c, d.lines, overviewInsightPrompt, e.checkInsight(d, true))
+	out, usage, ok, err := brief(context.Background(), c, d.lines, overviewInsightPrompt, d.insightRefs().validate)
 	if err != nil || !ok || calls.Load() != 2 || usage.PromptTokens != 200 || out.Headline != "浏览量增长" {
 		t.Fatalf("repair failed: %+v usage=%+v calls=%d err=%v", out, usage, calls.Load(), err)
 	}
 	retry := (*bodies)[1]
-	for _, want := range []string{"headline 未通过校验", "lede 未通过校验", d.lines[0].prompt} {
+	for _, want := range []string{"缺少 headline", d.lines[0].prompt} {
 		if !strings.Contains(retry, want) {
 			t.Errorf("missing repair hint or evidence: %q", want)
 		}
@@ -192,7 +202,7 @@ func TestInsightRepairFeedback(t *testing.T) {
 		}
 	}
 	c, calls, bodies = fakeAI(t, `{"headline":"S1浏览量上升","lede":"查看流量来源。"}`, good)
-	out, _, ok, err = brief(context.Background(), c, d.lines, siteInsightPrompt, e.checkInsight(d, false))
+	out, _, ok, err = brief(context.Background(), c, d.lines, siteInsightPrompt, d.insightRefs().validate)
 	if err != nil || !ok || calls.Load() != 2 || !strings.Contains((*bodies)[1], "对象编号不合规") ||
 		!strings.Contains((*bodies)[1], "items") || !strings.Contains(e.display(out.Lede), "私有站名") {
 		t.Errorf("invalid site reference was not corrected: %+v err=%v", out, err)
