@@ -527,17 +527,41 @@ func (e *toolEnv) highlights(ctx context.Context, d *briefing, x siteStats) {
 var numericContext = regexp.MustCompile(`[0-9]+[ \t]*天|第[ \t]*[0-9]+[ \t]*[名位]`)
 var numericValue = regexp.MustCompile(`(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?`)
 
-func (e *toolEnv) concise(s string, limit, numbers int) bool {
+func (e *toolEnv) conciseReason(s string, limit, numbers int) string {
 	text := e.display(s)
-	if strings.TrimSpace(text) == "" || utf8.RuneCountInString(text) > limit || strings.ContainsAny(text, "\r\n{}") {
-		return false
+	if strings.TrimSpace(text) == "" {
+		return "为空"
+	}
+	if n := utf8.RuneCountInString(text); n > limit {
+		return fmt.Sprintf("还原后 %d 字 > %d", n, limit)
+	}
+	if strings.ContainsAny(text, "\r\n{}") {
+		return "包含换行或花括号"
 	}
 	values := numericContext.ReplaceAllString(refPattern.ReplaceAllString(s, "页"), " ")
-	return len(numericValue.FindAllString(values, numbers+1)) <= numbers
+	if nums := numericValue.FindAllString(values, -1); len(nums) > numbers {
+		return fmt.Sprintf("数字超过 %d 个（%s）", numbers, strings.Join(nums, "、"))
+	}
+	return ""
+}
+
+func (e *toolEnv) concise(s string, limit, numbers int) bool {
+	return e.conciseReason(s, limit, numbers) == ""
+}
+
+func (e *toolEnv) insightInvalidReason(x InsightContent) string {
+	var parts []string
+	if r := e.conciseReason(x.Headline, 30, 1); r != "" {
+		parts = append(parts, "headline "+r)
+	}
+	if r := e.conciseReason(x.Lede, 100, 2); r != "" {
+		parts = append(parts, "lede "+r)
+	}
+	return strings.Join(parts, "；")
 }
 
 func (e *toolEnv) validInsight(x InsightContent) bool {
-	return e.concise(x.Headline, 30, 1) && e.concise(x.Lede, 100, 2)
+	return e.insightInvalidReason(x) == ""
 }
 
 // The model can select a finding, but only the referenced local fact can

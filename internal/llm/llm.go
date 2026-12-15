@@ -825,10 +825,11 @@ type Agent struct {
 }
 
 type RunResult struct {
-	ToolResults []string // Successful, clipped tool outputs only. Excludes traces, arguments and model text.
-	Content     string
-	Trace       []string
-	Usage       Usage
+	ToolResults  []string // Successful, clipped tool outputs only. Excludes traces, arguments and model text.
+	Content      string
+	FinishReason string
+	Trace        []string
+	Usage        Usage
 }
 
 // ErrContentFilter stops the run immediately; callers can present locally computed evidence.
@@ -906,6 +907,7 @@ func (a *Agent) Run(ctx context.Context, msgs []Message) (*RunResult, error) {
 				}
 				return res, fmt.Errorf("AI 连续 3 次没有给出回答（模型 %s，结束原因 %s），可以稍后再试或换一个模型", who, resp.FinishReason)
 			}
+			res.FinishReason = resp.FinishReason
 			return res, nil
 		}
 		if m.Role == "" {

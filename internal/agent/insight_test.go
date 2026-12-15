@@ -75,10 +75,22 @@ func TestInsightCopyValidation(t *testing.T) {
 	if !e.validInsight(good) || !e.concise("第 3 名的页面增长了 20%", 30, 1) {
 		t.Fatal("period or ordinal counted as an extra metric")
 	}
-	for _, lede := range []string{"", "增长 3%，下降 5%，持平 6 次", strings.Repeat("长", 101), "查看[[P1]]的增长"} {
-		bad := InsightContent{Headline: good.Headline, Lede: lede}
+	for _, tc := range []struct {
+		lede string
+		want string
+	}{
+		{"", "为空"},
+		{"增长 3%，下降 5%，持平 6 次", "数字超过 2 个（3、5、6）"},
+		{strings.Repeat("长", 101), "还原后 101 字 > 100"},
+		{"查看[[P1]]的增长", "还原后 106 字 > 100"},
+		{"第一行\n第二行", "包含换行或花括号"},
+	} {
+		bad := InsightContent{Headline: good.Headline, Lede: tc.lede}
 		if e.validInsight(bad) {
 			t.Fatalf("invalid introduction accepted: %+v", bad)
+		}
+		if got := e.insightInvalidReason(bad); !strings.Contains(got, tc.want) {
+			t.Fatalf("insightInvalidReason(%q) = %q, want %q", tc.lede, got, tc.want)
 		}
 	}
 	good.Todos = []InsightTodo{{Text: "检查[[P1]]"}, {Text: "对比来源", Why: "查看[[P1]]"}}

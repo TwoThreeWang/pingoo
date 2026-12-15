@@ -276,7 +276,7 @@ func (f factLines) lookup(ref string) *briefFact {
 	return &f[n-1]
 }
 
-func brief[T any](ctx context.Context, c *llm.Client, lines factLines, task string, valid func(T) bool) (T, llm.Usage, bool, error) {
+func brief[T any](ctx context.Context, c *llm.Client, lines factLines, task string, invalidReason func(T) string) (T, llm.Usage, bool, error) {
 	var out T
 	var req strings.Builder
 	for i, line := range lines {
@@ -290,24 +290,69 @@ func brief[T any](ctx context.Context, c *llm.Client, lines factLines, task stri
 	res := llm.RunResult{}
 	ok := false
 	if resp != nil {
-		res.Content, res.Usage = resp.Message.Content, resp.Usage
+		res.Content, res.FinishReason, res.Usage = resp.Message.Content, resp.FinishReason, resp.Usage
 		if resp.FinishReason == "content_filter" {
 			err = llm.ErrContentFilter
 		}
 	}
 	if err == nil {
-		out, ok = parseOrRepair(ctx, c, &res, task, facts, valid)
+		out, ok = parseOrRepairWith(ctx, c, &res, task, facts, invalidReason)
 	}
 	if errors.Is(err, llm.ErrContentFilter) {
+		if c != nil && c.Log != nil {
+			c.Log.Warn("AI 简报内容被拦截", "model", c.Model, "finish_reason", res.FinishReason, "raw", logClip(res.Content, 400))
+		}
 		err = nil
 	}
 	return out, res.Usage, ok, err
 }
 
+func logClip(s string, maxRunes int) string {
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + "…"
+}
+
 // Malformed output gets one retry using the allowlisted evidence and schema.
 func parseOrRepair[T any](ctx context.Context, c *llm.Client, res *llm.RunResult, format, facts string, valid func(T) bool) (T, bool) {
-	var out T
-	if llm.ExtractJSON(res.Content, &out) == nil && valid(out) {
+	return parseOrRepairWith(ctx, c, res, format, facts, func(x T) string {
+		if valid(x) {
+			return ""
+		}
+		return "未通过校验"
+	})
+}
+
+func parseOrRepairWith[T any](ctx context.Context, c *llm.Client, res *llm.RunResult, format, facts string, invalidReason func(T) string) (T, bool) {
+	warn := func(stage, reason, finish, raw string, err error) {
+		if c == nil || c.Log == nil {
+			return
+		}
+		args := []any{"model", c.Model, "stage", stage, "reason", reason}
+		if finish != "" {
+			args = append(args, "finish_reason", finish)
+		}
+		if err != nil {
+			args = append(args, "err", err.Error())
+		}
+		args = append(args, "raw", logClip(raw, 400))
+		c.Log.Warn("AI 输出未通过解析或校验", args...)
+	}
+	check := func(stage, raw, finish string) (T, bool) {
+		var out T
+		if err := llm.ExtractJSON(raw, &out); err != nil {
+			warn(stage, "json", finish, raw, err)
+			return out, false
+		}
+		if reason := invalidReason(out); reason != "" {
+			warn(stage, "valid", finish, raw, errors.New(reason))
+			return out, false
+		}
+		return out, true
+	}
+	if out, ok := check("initial", res.Content, res.FinishReason); ok {
 		return out, true
 	}
 	var zero T
@@ -321,11 +366,19 @@ func parseOrRepair[T any](ctx context.Context, c *llm.Client, res *llm.RunResult
 	if resp != nil {
 		res.Usage.Add(resp.Usage)
 	}
-	if err != nil || resp.FinishReason == "content_filter" {
+	if err != nil {
+		warn("repair", "chat", "", "", err)
 		return zero, false
 	}
-	var fixed T
-	if llm.ExtractJSON(resp.Message.Content, &fixed) == nil && valid(fixed) {
+	if resp == nil || resp.FinishReason == "content_filter" {
+		finish, raw := "", ""
+		if resp != nil {
+			finish, raw = resp.FinishReason, resp.Message.Content
+		}
+		warn("repair", "content_filter", finish, raw, nil)
+		return zero, false
+	}
+	if fixed, ok := check("repair", resp.Message.Content, resp.FinishReason); ok {
 		return fixed, true
 	}
 	return zero, false

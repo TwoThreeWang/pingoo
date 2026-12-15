@@ -1,8 +1,10 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -77,6 +79,55 @@ func TestParseOrRepair(t *testing.T) {
 	c, calls, _ = fakeAI(t, "抱歉，我还是没法输出 JSON。")
 	if got, ok := parseOrRepair(ctx, c, &llm.RunResult{Content: "文字回答"}, format, "访客：100，上期 90", valid); ok || got.Headline != "" || calls.Load() != 1 {
 		t.Fatalf("整理失败应该返回 false，且只多调用一次: ok=%v got=%+v calls=%d", ok, got, calls.Load())
+	}
+}
+
+func TestParseOrRepairLogs(t *testing.T) {
+	var buf bytes.Buffer
+	c, _, _ := fakeAI(t, `{"headline":"太长了","lede":"x"}`)
+	c.Log = slog.New(slog.NewTextHandler(&buf, nil))
+	e := toolEnv{labels: map[string]string{}}
+	res := &llm.RunResult{Content: "不是 JSON", FinishReason: "stop"}
+	if _, ok := parseOrRepairWith(context.Background(), c, res, "fmt", "facts", func(x InsightContent) string {
+		if x.Headline == "太长了" {
+			return "headline 还原后 31 字 > 30"
+		}
+		return e.insightInvalidReason(x)
+	}); ok {
+		t.Fatal("expected parseOrRepairWith to fail")
+	}
+	logs := buf.String()
+	for _, want := range []string{
+		"AI 输出未通过解析或校验",
+		"stage=initial",
+		"reason=json",
+		"stage=repair",
+		"reason=valid",
+		"finish_reason=stop",
+		"headline 还原后 31 字 > 30",
+		"不是 JSON",
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("missing %q in logs:\n%s", want, logs)
+		}
+	}
+
+	buf.Reset()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]any{"role": "assistant", "content": ""}, "finish_reason": "safety"}},
+			"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 0},
+		})
+	}))
+	defer srv.Close()
+	c2 := llm.New(srv.URL, "k", "fake")
+	c2.Log = slog.New(slog.NewTextHandler(&buf, nil))
+	_, _, ok, err := brief(context.Background(), c2, factLines{{prompt: "访客 10"}}, "task", e.insightInvalidReason)
+	if ok || err != nil {
+		t.Fatalf("expected content_filter brief to return ok=false, err=nil; got ok=%v err=%v", ok, err)
+	}
+	if logs := buf.String(); !strings.Contains(logs, "AI 简报内容被拦截") || !strings.Contains(logs, "finish_reason=content_filter") {
+		t.Fatalf("missing content_filter log:\n%s", logs)
 	}
 }
 

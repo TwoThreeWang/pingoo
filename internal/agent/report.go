@@ -226,7 +226,12 @@ func (a *Agent) buildReport(ctx context.Context, c *llm.Client, b *bill, id int6
 	}[detail]
 	task := fmt.Sprintf(`用中文写%s。%s 数量是上限，证据不足可少写。重点是变化的贡献、仍待验证的原因及下一步。只输出 JSON：
 {"title":"本期结论","lede":"优先事项","stories":[{"severity":"critical|warn|good|chance|info","site_id":1,"title":"重要变化","body":"日期和证据","confidence":"high|medium|low","basis":"支持此结论的一条证据编号，如 E3"}],"next":[{"site_id":1,"text":"行动","why":"验证指标"}]}。site_id 使用 [[S1]] 中的数字。`, map[string]string{"weekly": "周报", "monthly": "月报"}[kind], length)
-	content, u, ok, err := brief(ctx, c, facts.lines, task, func(x ReportContent) bool { return x.Title != "" })
+	content, u, ok, err := brief(ctx, c, facts.lines, task, func(x ReportContent) string {
+		if x.Title == "" {
+			return "title 为空"
+		}
+		return ""
+	})
 	usage = u
 	fctx, cancel := finishCtx(ctx)
 	defer cancel()

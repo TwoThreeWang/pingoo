@@ -118,7 +118,7 @@ func (a *Agent) GenerateInsight(ctx context.Context, site *store.Site, r period.
 	if site == nil {
 		task += "只写 headline 和 lede，点出最值得关注的网站及下一步，不写卡片和待办。"
 	}
-	draft, u, ok, callErr := brief(ctx, c, data.lines, task, e.validInsight)
+	draft, u, ok, callErr := brief(ctx, c, data.lines, task, e.insightInvalidReason)
 	usage = u
 	fctx, fcancel := finishCtx(ctx)
 	defer fcancel()
@@ -311,7 +311,12 @@ func (a *Agent) StartDiagnosis(ctx context.Context, site store.Site, title, ques
 		var out DiagnosisResult
 		parsed := false
 		if err == nil {
-			out, parsed = parseOrRepair(ctx, c, res, diagnosisFormat, facts, func(x DiagnosisResult) bool { return x.Conclusion != "" })
+			out, parsed = parseOrRepairWith(ctx, c, res, diagnosisFormat, facts, func(x DiagnosisResult) string {
+				if x.Conclusion == "" {
+					return "conclusion 为空"
+				}
+				return ""
+			})
 			usage = res.Usage
 		}
 		if errors.Is(context.Cause(ctx), errStopped) {
