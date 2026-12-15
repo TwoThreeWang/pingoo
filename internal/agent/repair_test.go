@@ -151,6 +151,35 @@ func TestOverviewInsightKeepsAllMetrics(t *testing.T) {
 	}
 }
 
+func TestOverviewBriefKeepsPageAndQueryInDetails(t *testing.T) {
+	const summary = `{"headline":"浏览量增长，搜索点击却在下降","lede":"较上期浏览量增长 14%，主要来自[[S1]]。\n\n[[S2]]搜索点击下降 28%。先核对排名下降的搜索词，查看曝光量是否也在下降。"}`
+	e := toolEnv{
+		sites:  []store.Site{{Name: "甲站"}, {Name: "乙站"}},
+		labels: map[string]string{"[[P1]]": "完整的页面标题", "[[Q2]]": "具体搜索词内容"},
+	}
+	d := briefing{}
+	d.add("可比网站合计浏览量增长 14%，[[S1]] 贡献最大，[[P1]] 浏览量增长")
+	d.add("[[S2]] 搜索点击下降 28%，[[Q2]] 排名下降")
+	c, calls, bodies := fakeAI(t, summary)
+	draft, _, ok, err := brief(context.Background(), c, d.lines, overviewInsightPrompt, d.insightRefs().validate)
+	if err != nil || !ok || calls.Load() != 1 {
+		t.Fatalf("overview: calls=%d, err=%v", calls.Load(), err)
+	}
+	req := (*bodies)[0]
+	if !strings.Contains(req, "120～180") || strings.Contains(req, "150～250") || strings.Contains(siteInsightPrompt, "120～180") {
+		t.Fatal("overview and site writing guidance should be independent")
+	}
+	out := e.presentInsight(d, draft, false)
+	if out.Lede != "较上期浏览量增长 14%，主要来自甲站。\n\n乙站搜索点击下降 28%。先核对排名下降的搜索词，查看曝光量是否也在下降。" {
+		t.Fatalf("lost overview paragraphs or site names: %q", out.Lede)
+	}
+	for ref, label := range e.labels {
+		if !strings.Contains(req, ref) || strings.Contains(req, label) || !strings.Contains(strings.Join(out.Details, "\n"), label) {
+			t.Errorf("missing evidence or unmasked model input for %s", ref)
+		}
+	}
+}
+
 func TestOverviewKeepsExpandedReferencesWithoutRetry(t *testing.T) {
 	const raw = `{"headline":"[[S3]]搜索流量骤降需优先核查","lede":"[[S3]]的Google搜索点击大幅下滑，且[[P10]]几乎归零、[[Q8]]点击明显减少，是本期最值得关注的变化。建议核查[[Q13]]、[[Q14]]排名下滑是否为持续现象，并确认[[P10]]是否被下线或屏蔽。"}`
 	e := toolEnv{sites: make([]store.Site, 3), labels: map[string]string{
