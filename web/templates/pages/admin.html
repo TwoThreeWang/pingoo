@@ -166,7 +166,7 @@
         </form>
         <div class="sblk">
           <div class="sec-h"><h2>演示账号</h2></div>
-          <p style="color:var(--ink-2);font-size:13.5px;margin:0 0 12px">首页的“先看看演示”和顶栏的“看演示”会进入一个共享的只读账号，里面是 6 个模拟网站。这两个入口只对<b>没登录的访客</b>显示（登录后点进去会退出你自己的账号），你自己想看的话先退出登录。演示数据每天凌晨 3 点自动刷新到昨天。{{if $d.HasDemo}}现在已经有演示数据。{{else}}<b>现在还没有演示数据，所以首页不会出现这两个入口</b>，点下面的按钮生成。{{end}}</p>
+          <p style="color:var(--ink-2);font-size:13.5px;margin:0 0 12px">首页的“查看在线演示”和顶栏的“看演示”会进入一个共享的只读账号，里面是 6 个模拟网站。这两个入口只对<b>没登录的访客</b>显示。登录后可用隐私窗口访问 <a class="tlink" href="/demo">演示入口</a>。每天按实例默认时区凌晨 3 点检查并刷新演示数据，统计日期按上海时间计算。{{if $d.HasDemo}}现在已经有演示数据。{{else}}<b>现在还没有演示数据，所以首页不会出现这两个入口</b>，点下面的按钮生成。{{end}}</p>
           <div class="row-actions">
             {{if $d.HasDemo}}<button class="btn" hx-post="/admin/demo" hx-vals='{"action":"reset"}'>重新生成</button>
             <button class="btn danger" hx-post="/admin/demo" hx-vals='{"action":"remove"}' hx-confirm="删除演示账号和它的数据？">删除</button>

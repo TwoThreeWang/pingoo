@@ -53,6 +53,10 @@ func groupConvs(cs []store.Conversation) []convGroup {
 }
 
 func (s *Server) chatPage(w http.ResponseWriter, r *http.Request) {
+	if currentUser(r).Demo {
+		s.demoBrief(w, r)
+		return
+	}
 	ctx := r.Context()
 	d := chatData{Q: r.URL.Query().Get("q")}
 	cs, err := s.Store.Conversations(ctx, d.Q, 100)

@@ -26,7 +26,7 @@ compose() {
 
 echo "使用编排文件：$FILE"
 echo '开始拉取最新代码'
-git pull origin main
+git pull --ff-only origin main
 echo '打包并更新容器'
 if [ "$FILE" = "docker-compose.selfhosted.yml" ]; then
   compose build pingoo

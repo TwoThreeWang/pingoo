@@ -12,6 +12,8 @@
     <li>规则引擎负责算数字、找变化；AI 只负责解释原因和给建议，推测会标注出来。</li>
     <li>AI 用的是平台配置的大模型。云端版按套餐包含的每月 AI 次数使用，自部署版不限制次数。</li>
   </ul>
+  <h2>开源与自部署</h2>
+  <p>Pingoo 采用 MIT 许可证。你可以<a class="tlink" href="https://github.com/TwoThreeWang/pingoo">查看源码与提交问题</a>，或按<a class="tlink" href="https://github.com/TwoThreeWang/pingoo/blob/main/docs/self-hosting.md">自部署教程</a>运行自己的实例。{{if .SelfHosted}}当前实例由本地管理员维护，账号和数据请联系该管理员。{{else}}使用云端服务时，由平台维护应用、数据库和模型接入。{{end}}</p>
   <h2>联系</h2>
   <p>有问题或建议，欢迎{{if $d.Contact}}发邮件到 <span class="mono">{{$d.Contact}}</span>{{else}}联系网站管理员{{end}}。</p>
 </main>

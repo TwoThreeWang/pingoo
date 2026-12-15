@@ -15,20 +15,21 @@ import (
 
 // home 是对外的首页（登录后也能看，右上角是“进入 Pingoo”）；登录后的概览在 /overview。
 func (s *Server) home(w http.ResponseWriter, r *http.Request) {
-	_, err := s.Store.DemoUserID(r.Context(), false)
-	s.page(w, r, "landing", "每天早上，读一份关于你所有网站的简报", "", map[string]any{
-		"HasDemo":    err == nil,
-		"SignupOpen": s.signupOpen(r.Context()),
-		"SelfHosted": s.Cfg != nil && s.Cfg.SelfHosted,
-		"Plans":      s.Store.Plans(r.Context()),
-		"Contact":    s.Store.SettingOr(r.Context(), store.KeySMTPFrom, ""),
+	s.page(w, r, "landing", "开源的网站数据分析助手", "", map[string]any{
+		"Cases": []struct{ ID, Title, Body, File string }{
+			{"traffic", "哪些页面的流量下降了？", "比较两期浏览量，找到变化最大的页面，再查来源。", "metrics"},
+			{"search", "哪些搜索词值得优先优化？", "把排名、曝光和点击放在一起，定位对应的落地页。", "search"},
+			{"ads", "流量在涨，为什么收入在掉？", "对照每千次浏览收入和广告展示量，找出低收益页面。", "ads"},
+			{"weekly", "这周的工作该怎么排？", "回看各站表现，把报告里的建议加入待办。", "weekly"},
+		},
+		"Plans": s.Store.Plans(r.Context()),
 	})
 }
 
 // staticPage 渲染关于、隐私政策、服务条款这类固定内容的页面。
 func (s *Server) staticPage(name, title string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		s.page(w, r, name, title, "", map[string]any{"Updated": "2026 年 11 月 15 日", "Contact": s.Store.SettingOr(r.Context(), store.KeySMTPFrom, "")})
+		s.page(w, r, name, title, "", map[string]any{"Updated": "2026 年 12 月 15 日", "Contact": s.Store.SettingOr(r.Context(), store.KeySMTPFrom, "")})
 	}
 }
 

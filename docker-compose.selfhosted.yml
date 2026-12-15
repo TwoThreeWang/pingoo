@@ -15,13 +15,14 @@ services:
       retries: 10
 
   pingoo:
+    image: ${PINGOO_IMAGE:-pingoo-selfhosted:local}
     build: .
     restart: unless-stopped
     depends_on:
       db:
         condition: service_healthy
     ports:
-      - "${SERVER_PORT:-5004}:5004"
+      - "${BIND_ADDRESS:-0.0.0.0}:${SERVER_PORT:-5004}:5004"
     environment:
       SELF_HOSTED: "true"
       SERVER_PORT: "5004"

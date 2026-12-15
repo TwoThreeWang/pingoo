@@ -102,7 +102,7 @@ func (s *Server) aiStatus(r *http.Request, _ string) aiState {
 	case u == nil:
 		return aiState{Msg: "登录后才能使用 AI 功能"}
 	case u.Demo:
-		return aiState{Msg: "演示账号不能使用 AI 功能。注册后就可以用了"}
+		return aiState{Msg: "演示账号提供示例分析，登录个人账号后可以使用 AI"}
 	case err != nil:
 		return aiState{Msg: agent.ErrNoAI.Error()}
 	}
@@ -310,48 +310,61 @@ func (s *Server) testGoogle(w http.ResponseWriter, r *http.Request) {
 	gc, err := s.Sync.Client(ctx)
 	if err != nil {
 		res = append(res, testResult{"error", "无法连接 Google", err.Error()})
-		s.part(w, "test-results", res)
+		s.part(w, "google-results", res)
 		return
 	}
-	props, err := gc.Properties(ctx)
-	if err != nil {
-		res = append(res, testResult{"error", "Google Analytics Admin API", err.Error()})
-	} else {
-		res = append(res, testResult{"ok", "Google Analytics Admin API", fmt.Sprintf("可以看到 %d 个 GA4 媒体资源", len(props))})
-	}
-	if len(props) > 0 {
-		_, err := gc.RunReport(ctx, props[0].Property, google.ReportRequest{Ranges: []google.DateRange{{StartDate: "7daysAgo", EndDate: "yesterday"}}, Metrics: []string{"activeUsers"}})
+	source := r.FormValue("source")
+	if source != "gsc" {
+		props, err := gc.Properties(ctx)
 		if err != nil {
-			res = append(res, testResult{"error", "Google Analytics Data API", err.Error()})
+			res = append(res, testResult{"error", "Google Analytics Admin API", err.Error()})
 		} else {
-			res = append(res, testResult{"ok", "Google Analytics Data API", "可以读取报表数据"})
+			res = append(res, testResult{"ok", "Google Analytics Admin API", fmt.Sprintf("可以看到 %d 个 GA4 媒体资源", len(props))})
 		}
-	} else if err == nil {
-		res = append(res, testResult{"warn", "Google Analytics Data API", "服务账号还看不到任何媒体资源：在 GA「管理 → 媒体资源访问权限管理」里把服务账号邮箱加为“查看者”"})
+		if len(props) > 0 {
+			_, err := gc.RunReport(ctx, props[0].Property, google.ReportRequest{Ranges: []google.DateRange{{StartDate: "7daysAgo", EndDate: "yesterday"}}, Metrics: []string{"activeUsers"}})
+			if err != nil {
+				res = append(res, testResult{"error", "Google Analytics Data API", err.Error()})
+			} else {
+				res = append(res, testResult{"ok", "Google Analytics Data API", "已验证首个媒体资源的报表读取权限"})
+			}
+		} else if err == nil {
+			res = append(res, testResult{"warn", "Google Analytics Data API", "服务账号还看不到任何媒体资源：在 GA「管理 → 媒体资源访问权限管理」里把服务账号邮箱加为“查看者”"})
+		}
 	}
-	gsc, err := gc.GSCSites(ctx)
-	if err != nil {
-		res = append(res, testResult{"error", "Search Console API", err.Error()})
-	} else {
-		have := map[string]bool{}
-		for _, x := range gsc {
-			have[x.SiteURL] = true
-		}
-		sites, _ := s.Store.Sites(ctx)
-		var missing []string
-		for _, x := range sites {
-			if x.GSCSite != "" && !have[x.GSCSite] {
-				missing = append(missing, x.Name+"（"+x.GSCSite+"）")
+	if source != "ga" {
+		gsc, err := gc.GSCSites(ctx)
+		if err != nil {
+			res = append(res, testResult{"error", "Search Console API", err.Error()})
+		} else {
+			have := map[string]bool{}
+			for _, x := range gsc {
+				have[x.SiteURL] = true
+			}
+			sites, _ := s.Store.Sites(ctx)
+			var missing []string
+			for _, x := range sites {
+				if x.GSCSite != "" && !have[x.GSCSite] {
+					missing = append(missing, x.Name+"（"+x.GSCSite+"）")
+				}
+			}
+			if len(gsc) == 0 && len(missing) == 0 {
+				detail := "未找到已授权的网站。请在 Search Console 的「设置 → 用户和权限」中添加服务账号邮箱，再重新测试。"
+				if source != "gsc" {
+					detail += "只使用 GA4 时可以跳过。"
+				}
+				res = append(res, testResult{"warn", "Search Console API", detail})
+			} else if len(missing) > 0 {
+				res = append(res, testResult{"warn", fmt.Sprintf("Search Console API · 可以访问 %d 个网站", len(gsc)),
+					strings.Join(missing, "、") + " 没有授权：在 Search Console 里把服务账号加为用户后，再测试一次"})
+			} else {
+				res = append(res, testResult{"ok", "Search Console API", fmt.Sprintf("可以访问 %d 个网站", len(gsc))})
 			}
 		}
-		if len(missing) > 0 {
-			res = append(res, testResult{"warn", fmt.Sprintf("Search Console API · 可以访问 %d 个网站", len(gsc)),
-				strings.Join(missing, "、") + " 没有授权：在 Search Console 里把服务账号加为用户后，再测试一次"})
-		} else {
-			res = append(res, testResult{"ok", "Search Console API", fmt.Sprintf("可以访问 %d 个网站", len(gsc))})
-		}
 	}
-	s.part(w, "test-results", res)
+	// 权限可能刚刚改变，导入列表需要重新读取。
+	s.Store.CacheDeletePrefix(ctx, listsKey(ctx))
+	s.part(w, "google-results", res)
 }
 
 // ========== 套餐与 AI ==========
@@ -372,7 +385,7 @@ func (s *Server) saveAI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if auto {
-		toast(w, "已保存。每天同步后会自动生成洞察，并按报告设置生成周报月报（计入每月 AI 次数）")
+		toast(w, "已保存。每天同步后会自动生成洞察，并按报告设置生成周报月报")
 	} else {
 		toast(w, "已保存")
 	}
@@ -428,44 +441,71 @@ func (s *Server) redeem(w http.ResponseWriter, r *http.Request) {
 // ========== 网站 ==========
 
 type siteFormView struct {
-	Site     store.Site
-	New      bool
-	Props    []google.Property
-	GSCSites []google.GSCSite
-	LoadErr  string
-	Exclude  string
+	Source          string
+	Setup           bool
+	Site            store.Site
+	New             bool
+	Props           []google.Property
+	GSCSites        []google.GSCSite
+	LoadErr, GSCErr error
+	Exclude         string
 }
 
-func (s *Server) liveLists(ctx context.Context) ([]google.Property, []google.GSCSite, error) {
-	type lists struct {
-		P []google.Property
-		G []google.GSCSite
+// 资源列表分别授权。一个 API 请求失败时，另一个 API 的结果仍然可用。
+type googleLists struct {
+	P             []google.Property
+	G             []google.GSCSite
+	GAErr, GSCErr error `json:"-"`
+}
+
+func fetchGoogleLists(ctx context.Context, gc *google.Client, source string) googleLists {
+	var l googleLists
+	if source != "gsc" {
+		l.P, l.GAErr = gc.Properties(ctx)
 	}
-	var l lists
-	if s.Store.CacheGet(ctx, listsKey(ctx), &l) {
-		return l.P, l.G, nil
+	if source != "ga" {
+		l.G, l.GSCErr = gc.GSCSites(ctx)
+	}
+	return l
+}
+
+func (s *Server) liveLists(ctx context.Context, source string) googleLists {
+	var l googleLists
+	key := listsKey(ctx)
+	if source == "ga" || source == "gsc" {
+		key += source
+	}
+	if s.Store.CacheGet(ctx, key, &l) {
+		return l
 	}
 	gc, err := s.Sync.Client(ctx)
 	if err != nil {
-		return nil, nil, err
+		if source != "gsc" {
+			l.GAErr = err
+		}
+		if source != "ga" {
+			l.GSCErr = err
+		}
+		return l
 	}
 	cctx, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
-	l.P, err = gc.Properties(cctx)
-	if err != nil {
-		return nil, nil, err
+	l = fetchGoogleLists(cctx, gc, source)
+	if l.GAErr == nil && l.GSCErr == nil {
+		s.Store.CacheSet(ctx, key, l, 10*time.Minute)
 	}
-	l.G, _ = gc.GSCSites(cctx)
-	s.Store.CacheSet(ctx, listsKey(ctx), l, 10*time.Minute)
-	return l.P, l.G, nil
+	return l
 }
 
 // listsKey 是“服务账号能看到哪些媒体资源”的缓存键：每个用户的服务账号不一样，键里必须带上用户。
-func listsKey(ctx context.Context) string { return fmt.Sprintf("google:lists:%d", store.UserID(ctx)) }
+func listsKey(ctx context.Context) string { return fmt.Sprintf("google:lists:%d:", store.UserID(ctx)) }
 
 func (s *Server) siteEditForm(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	v := siteFormView{}
+	v := siteFormView{Setup: r.URL.Query().Get("setup") == "1"}
+	if v.Setup && pathID(r) == 0 {
+		v.Source = r.URL.Query().Get("source")
+	}
 	if id := pathID(r); id > 0 {
 		site, err := s.Store.Site(ctx, id)
 		if err != nil {
@@ -478,11 +518,9 @@ func (s *Server) siteEditForm(w http.ResponseWriter, r *http.Request) {
 		v.Site.Timezone = s.Store.DefaultTZ(ctx)
 	}
 	v.Exclude = strings.Join(v.Site.ExcludePaths, ", ")
-	var err error
-	v.Props, v.GSCSites, err = s.liveLists(ctx)
-	if err != nil {
-		v.LoadErr = err.Error()
-	}
+	l := s.liveLists(ctx, v.Source)
+	v.Props, v.GSCSites = l.P, l.G
+	v.LoadErr, v.GSCErr = l.GAErr, l.GSCErr
 	s.part(w, "site-form", v)
 }
 
@@ -538,6 +576,11 @@ func (s *Server) siteSave(w http.ResponseWriter, r *http.Request) {
 				site.ExcludePaths = append(site.ExcludePaths, p)
 			}
 		}
+	}
+	if id == 0 && r.FormValue("setup") == "1" && site.GAProperty == "" && site.GSCSite == "" {
+		toast(w, "请选择 GA4 媒体资源或 Search Console 网站")
+		w.WriteHeader(http.StatusNoContent)
+		return
 	}
 	if site.Name == "" {
 		site.Name = site.Domain
@@ -624,6 +667,10 @@ func (s *Server) siteSave(w http.ResponseWriter, r *http.Request) {
 			toast(w, "网站设置已保存")
 		}
 	}
+	if r.FormValue("setup") == "1" && id == 0 {
+		redirect(w, r, "/setup?added=1#sync")
+		return
+	}
 	redirect(w, r, "/settings#sites")
 }
 
@@ -655,10 +702,14 @@ type importRow struct {
 
 func (s *Server) importForm(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	props, gsc, err := s.liveLists(ctx)
-	v := map[string]any{"Error": "", "Rows": []importRow{}, "GSC": gsc, "New": 0, "Total": len(props)}
-	if err != nil {
-		v["Error"] = err.Error()
+	source := r.FormValue("source")
+	l := s.liveLists(ctx, source)
+	v := map[string]any{
+		"Error": l.GAErr, "GSCErr": l.GSCErr, "Rows": []importRow{}, "GSC": l.G,
+		"GAOnly": source == "ga", "New": 0, "Total": len(l.P),
+		"Plan": s.planFor(r), "Setup": r.URL.Query().Get("setup") == "1",
+	}
+	if l.GAErr != nil {
 		s.part(w, "import-form", v)
 		return
 	}
@@ -669,9 +720,9 @@ func (s *Server) importForm(w http.ResponseWriter, r *http.Request) {
 	}
 	var rows []importRow
 	n := 0
-	for _, p := range props {
+	for _, p := range l.P {
 		row := importRow{P: p, Imported: have[p.Property]}
-		for _, g := range gsc {
+		for _, g := range l.G {
 			if p.Domain != "" && google.Host(g.SiteURL) == p.Domain {
 				row.Match = g.SiteURL
 				if strings.HasPrefix(g.SiteURL, "sc-domain:") {
@@ -690,14 +741,18 @@ func (s *Server) importForm(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) importSites(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	target := "/settings#sites"
+	if r.FormValue("setup") == "1" {
+		target = "/setup?added=1#sync"
+	}
 	_ = r.ParseForm()
-	props, _, err := s.liveLists(ctx)
-	if err != nil {
-		s.fail(w, r, err)
+	l := s.liveLists(ctx, r.FormValue("source"))
+	if l.GAErr != nil {
+		s.fail(w, r, l.GAErr)
 		return
 	}
 	byID := map[string]google.Property{}
-	for _, p := range props {
+	for _, p := range l.P {
 		byID[p.Property] = p
 	}
 	// 已经导入过的媒体资源不再导入（重复提交表单、或者在另一个标签页里已经导入过）
@@ -731,16 +786,23 @@ func (s *Server) importSites(w http.ResponseWriter, r *http.Request) {
 		}
 		if errors.Is(err, store.ErrSiteLimit) {
 			toast(w, fmt.Sprintf("已导入 %d 个网站。你的套餐最多 %d 个网站，其余的没有导入（升级套餐可以添加更多）", n, limit))
-			redirect(w, r, "/settings#sites")
+			redirect(w, r, target)
 			return
 		}
-		if err == nil {
-			n++
-			s.Sched.SyncNow(id)
+		if err != nil {
+			s.fail(w, r, err)
+			return
 		}
+		n++
+		s.Sched.SyncNow(id)
+	}
+	if n == 0 {
+		toast(w, "没有新增网站，请勾选尚未导入的媒体资源")
+		w.WriteHeader(http.StatusNoContent)
+		return
 	}
 	toast(w, fmt.Sprintf("已导入 %d 个网站，正在后台回填历史数据", n))
-	redirect(w, r, "/settings#sites")
+	redirect(w, r, target)
 }
 
 // ========== 报告、同步、用量 ==========

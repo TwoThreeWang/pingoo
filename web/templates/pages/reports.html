@@ -3,9 +3,10 @@
   <div class="page-head">
     <div>
       <h1>报告</h1>
-      <p>{{if $d.NextWeekly.IsZero}}自动周报已关闭，可以在设置里打开。{{else}}每周一 05:00 之后，等各网站同步完上周的数据就生成周报；每月 1 日同样生成上个月的月报。当天没生成的话，之后会补上。{{end}}也可以随时手动生成。</p>
+      {{if and .User .User.Demo}}<p>使用模拟数据生成的只读示例。打开周报，查看各站变化和下期建议。</p>{{else}}
+      <p>{{if $d.NextWeekly.IsZero}}自动周报已关闭，可以在设置里打开。{{else}}每周一 05:00 之后，等各网站同步完上周的数据就生成周报；每月 1 日同样生成上个月的月报。当天没生成的话，之后会补上。{{end}}也可以随时手动生成。</p>{{end}}
     </div>
-    <div class="gen-wrap">
+    {{if not (and .User .User.Demo)}}<div class="gen-wrap">
       <button class="btn dark" data-menu="genPop" aria-haspopup="true" aria-expanded="false" {{if not $d.AIReady}}disabled title="{{$d.AIMsg}}"{{end}}>立即生成</button>
       <form class="gen-pop" id="genPop" method="post" action="/reports" hx-post="/reports" hx-swap="none">
         <div class="field"><label for="gKind">类型</label>
@@ -19,7 +20,7 @@
         <div class="field" style="margin-bottom:14px"><span class="hint">大约需要 30～60 秒，生成过程中可以离开这个页面。</span></div>
         <button class="btn dark" type="submit" style="width:100%;justify-content:center">开始生成</button>
       </form>
-    </div>
+    </div>{{end}}
   </div>
 
   <form class="filters" method="get" action="/reports">

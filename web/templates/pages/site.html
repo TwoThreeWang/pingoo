@@ -14,13 +14,13 @@
       <div class="site-title"><span class="fav">{{$s.Initial}}</span><h1>{{$s.Name}}</h1>{{status $d.Status}}</div>
       <div class="site-desc">
         {{if $s.Description}}<span>{{$s.Description}}</span>{{else}}<span>网站备注</span>{{end}}
-        <a href="/settings?edit={{$s.ID}}#sites">编辑</a>
+        {{if not $s.Demo}}<a href="/settings?edit={{$s.ID}}#sites">编辑</a>{{end}}
       </div>
     </div>
     <div class="site-meta">
       {{if ge $d.Live 0}}<span><span class="live{{if eq $d.Live 0}} off{{end}}"></span>{{$d.Live}} 人在线</span>{{end}}
-      {{if $s.Domain}}<a class="mono" href="https://{{$s.Domain}}" target="_blank" rel="noopener noreferrer">{{$s.Domain}} ↗</a>{{end}}
-      <a class="btn" href="/chat?site={{$s.ID}}">问 AI</a>
+      {{if and $s.Domain (not $s.Demo)}}<a class="mono" href="https://{{$s.Domain}}" target="_blank" rel="noopener noreferrer">{{$s.Domain}} ↗</a>{{end}}
+      <a class="btn" href="/chat?site={{$s.ID}}">{{if $s.Demo}}演示问答{{else}}问 AI{{end}}</a>
     </div>
   </div>
   <div class="filters">
@@ -29,7 +29,7 @@
     <span class="sync mono">GA 截至 {{shortDate $d.GASync}} · <abbr title="Google Search Console 的数据通常有 2～3 天延迟">GSC 截至 {{shortDate $d.GSC}}</abbr></span>
   </div>
   {{if $d.Range.Compare}}<p class="range-note">“去年同期”用在核心指标和趋势图上。内容、来源、搜索的表格仍然和上一期比：这些明细没有一年前的数据。{{if $d.NoHistory}}<b>这个网站在 {{ymdZh $d.Range.PrevStart}} – {{md $d.Range.PrevEnd}} 还没有数据</b>，所以下面的对比是空的；刚添加的网站要等回填完成。{{end}}</p>{{end}}
-  {{if $d.Note}}<p class="range-note">{{$d.Note}}<a class="tlink" href="/help#plans">升级套餐</a>可以保留更久。</p>{{end}}
+  {{if $d.Note}}<p class="range-note">{{$d.Note}}{{if not .SelfHosted}}<a class="tlink" href="/help#plans">升级套餐</a>可以保留更久。{{end}}</p>{{end}}
   {{if not $d.DetailFrom.IsZero}}<p class="range-note">页面、来源这些明细是从 {{ymdZh $d.DetailFrom}} 开始同步的，更早的日期会留空不计入增长对比；核心指标不受影响。</p>{{end}}
 </div>
 
@@ -37,8 +37,8 @@
   <div class="wrap">
     <a href="#insight">洞察</a><a href="#metrics">指标</a><a href="#content">内容</a><a href="#sources">来源</a><a href="#search">搜索</a><a href="#audience">访客</a>{{if $d.HasAds}}<a href="#ads">广告</a>{{end}}<a href="#health">健康</a>
     <span class="sp"></span>
-    <form method="post" action="/reports" hx-post="/reports" hx-swap="none" style="display:inline"><input type="hidden" name="site" value="{{$s.ID}}"><input type="hidden" name="kind" value="weekly">
-      <button class="btn" type="submit">生成周报</button></form>
+    {{if $s.Demo}}<a class="btn" href="/demo/brief#weekly">示例周报</a>{{else}}<form method="post" action="/reports" hx-post="/reports" hx-swap="none" style="display:inline"><input type="hidden" name="site" value="{{$s.ID}}"><input type="hidden" name="kind" value="weekly">
+      <button class="btn" type="submit">生成周报</button></form>{{end}}
   </div>
 </nav>
 

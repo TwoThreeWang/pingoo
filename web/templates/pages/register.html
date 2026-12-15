@@ -1,6 +1,6 @@
 {{define "main"}}{{$d := .D}}
 <main class="login">
-  {{template "auth-pitch"}}
+  {{template "auth-pitch" .}}
   <section>
     {{if $d.SignupClosed}}
     <div class="form">
@@ -11,7 +11,7 @@
     {{else}}
     <form class="form" method="post" action="/register" data-pow>
       {{template "pow-fields" $d}}
-      <h2>免费注册</h2>
+      <h2>{{if .SelfHosted}}创建实例账号{{else}}免费注册{{end}}</h2><p>登录后可按<a class="tlink" href="/guide">图文教程</a>连接已有的 GA4 或 Search Console，也可以<a class="tlink" href="/tour">先练习导入</a>。</p>
       <p>只需要一个邮箱。我们会把<b>初始密码</b>发到这个邮箱，请填写你能收到邮件的真实地址。</p>
       <div class="field"><label for="em">邮箱</label>
         <input class="input{{if $d.Error}} invalid{{end}}" id="em" name="email" type="email" autocomplete="email" value="{{$d.Email}}" autofocus required></div>

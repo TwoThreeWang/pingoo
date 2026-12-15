@@ -185,6 +185,7 @@ func (s *Server) loc() *time.Location {
 }
 
 type insightView struct {
+	Demo        bool
 	SiteID      int64
 	Range       period.Range
 	Insight     *store.Insight
@@ -203,7 +204,7 @@ type insightView struct {
 
 func (s *Server) loadInsight(r *http.Request, site *store.Site, rg period.Range) insightView {
 	ctx := r.Context()
-	v := insightView{Range: rg}
+	v := insightView{Range: rg, Demo: currentUser(r) != nil && currentUser(r).Demo}
 	var sid *int64
 	key := agent.InsightKey(store.UserID(ctx), site, rg.Key)
 	if site != nil {
@@ -789,7 +790,7 @@ func (s *Server) diagnoseStart(w http.ResponseWriter, r *http.Request) {
 		// 演示账号不能调用 AI：给它看这个网站预先写好的示例诊断
 		d, err := s.Store.LatestDiagnosis(ctx, site.ID)
 		if err != nil {
-			s.part(w, "diagnosis", diagnosisView{NoAI: true, Error: "演示账号不能调用 AI。这个网站没有示例诊断，可以去「JSON 工具箱」或「技术博客」点图上的异常点看看。注册后就能诊断自己的网站了。"})
+			s.part(w, "diagnosis", diagnosisView{NoAI: true, Error: "演示账号不能调用 AI。这个网站没有示例诊断，可以去「JSON 工具箱」或「技术博客」点图上的异常点看看。登录个人账号后可以诊断自己的网站。"})
 			return
 		}
 		v := diagnosisView{D: d, Done: true, Example: true}
@@ -841,7 +842,7 @@ func (s *Server) diagnosePoll(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	v := diagnosisView{D: d, Done: d.Status != "running", Error: d.Error}
+	v := diagnosisView{D: d, Example: currentUser(r).Demo, Done: d.Status != "running", Error: d.Error}
 	if d.Status == "running" && time.Since(d.CreatedAt) > 8*time.Minute {
 		v.Done, v.Error = true, "诊断超时了，请重试"
 	}

@@ -1,0 +1,6 @@
+{{define "main"}}
+{{template "guide-flow" .}}
+<div class="scrim" id="scrim"></div>
+<aside class="drawer" id="drawer" role="dialog" aria-modal="true" aria-label="添加网站"><div id="drawer-body" style="display:flex;flex-direction:column;height:100%"></div></aside>
+<div class="modal" id="modal" role="dialog" aria-modal="true" aria-label="导入网站"><div id="modal-body" style="display:flex;flex-direction:column;min-height:0;max-height:calc(100vh - 64px)"></div></div>
+{{end}}

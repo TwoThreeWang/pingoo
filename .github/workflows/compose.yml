@@ -1,0 +1,34 @@
+name: Self-hosted smoke test
+on:
+  workflow_call:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  compose:
+    runs-on: ubuntu-latest
+    env:
+      COMPOSE_FILE: docker-compose.selfhosted.yml
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install and verify first boot
+        run: |
+          printf 'admin@example.test\n' | sh scripts/init-selfhosted.sh
+          docker compose config --quiet
+          docker compose up -d --build
+          curl --retry 25 --retry-all-errors --retry-delay 2 -fsS http://127.0.0.1:5004/healthz | grep -qx ok
+          curl -fsS http://127.0.0.1:5004/ | grep '登录当前实例' > /dev/null
+          docker compose exec -T pingoo /pingoo demo
+          curl -fsS http://127.0.0.1:5004/demo | grep '进入演示概览' > /dev/null
+      - name: Verify database backup
+        run: |
+          docker compose exec -T db sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > test.dump
+          docker compose exec -T db sh -c 'createdb -U "$POSTGRES_USER" restore_test'
+          docker compose exec -T db sh -c 'pg_restore -U "$POSTGRES_USER" -d restore_test --no-owner --no-acl --exit-on-error' < test.dump
+          docker compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d restore_test -Atc "SELECT count(*) FROM sites"' | grep -qx 6
+      - if: always()
+        run: docker compose down --volumes

@@ -5,6 +5,17 @@ import (
 	"time"
 )
 
+// LatestDemoDay 返回当前账号演示站点已写入的最新 GA 自然日。日期不做时区换算。
+func (s *Store) LatestDemoDay(ctx context.Context) (time.Time, error) {
+	var day *time.Time
+	err := s.Pool.QueryRow(ctx, `SELECT max(d.date) FROM ga_daily d
+		JOIN sites s ON s.id=d.site_id WHERE s.user_id=$1 AND s.demo`, UserID(ctx)).Scan(&day)
+	if err != nil || day == nil {
+		return time.Time{}, err
+	}
+	return *day, nil
+}
+
 // DigestStats 的两个来源分别与各自统计日的七天前比较。nil 表示没有日记录，0 表示已记录为零。
 type DigestStats struct {
 	Visitors, PreviousVisitors, Views, PreviousViews         *int

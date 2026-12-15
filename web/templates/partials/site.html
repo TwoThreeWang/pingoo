@@ -6,7 +6,7 @@
 {{else if and .NoAI (not .Content.Headline)}}
   <div class="kicker mono"><span class="dia"></span>{{.Range.Kicker}}洞察</div>
   <h2 class="headline">AI 洞察会告诉你发生了什么、为什么，以及下一步做什么。</h2>
-  <p class="say" style="margin-top:0">{{.AIMsg}} 下面的指标、内容、来源、搜索数据都不依赖 AI，已经可以用了。{{if not (contains .AIMsg "演示")}}<a class="tlink" href="/settings#ai">套餐与 AI →</a>{{end}}</p>
+  <p class="say" style="margin-top:0">{{.AIMsg}} 下面的指标、内容、来源、搜索数据都不依赖 AI，已经可以用了。{{if not (contains .AIMsg "演示")}}<a class="tlink" href="/settings#ai">AI 设置 →</a>{{end}}</p>
 {{else if .Content.Headline}}
   {{template "insight-meta" .}}
   {{$range := printf "%s_%s" (ymd .Insight.PeriodStart) (ymd .Insight.PeriodEnd)}}
@@ -34,7 +34,7 @@
     <div class="sec-h" style="border-bottom-color:var(--line)"><h2 style="font-size:15px">建议优先做的事</h2></div>
     <ol>
       {{range .Todos}}
-      <li><input type="checkbox" name="done" {{if eq .Status "done"}}checked{{end}} hx-post="/todos/{{.ID}}" hx-trigger="change" hx-swap="none" aria-label="标记完成">
+      <li><input type="checkbox" name="done" {{if eq .Status "done"}}checked{{end}} {{if $.Demo}}disabled{{else}}hx-post="/todos/{{.ID}}" hx-trigger="change" hx-swap="none"{{end}} aria-label="标记完成">
         <span><span class="tx">{{.Text}}</span><span class="why">{{.Why}}</span></span></li>
       {{end}}
     </ol>
@@ -276,9 +276,9 @@
   <button class="close" data-close aria-label="关闭">×</button>
 </div>
 <div class="dr-b" {{if and .D.ID (not .Done) (not .NoAI) (not .Error)}}data-running="{{.D.ID}}" hx-get="/diagnoses/{{.D.ID}}" hx-trigger="every 1.5s" hx-target="#drawer-body" hx-swap="innerHTML"{{end}}>
-  {{if .Example}}<div class="notice" style="margin-bottom:14px">{{icon "info14"}}<span>演示示例：演示账号不能调用 AI，这是预先写好的一份诊断，让你看看诊断是什么样子。<a class="tlink" href="/register">注册</a>后就能诊断自己的网站。</span></div>{{end}}
+  {{if .Example}}<div class="notice" style="margin-bottom:14px">{{icon "info14"}}<span>演示示例：演示账号不能调用 AI，这是预先写好的一份诊断，让你看看诊断是什么样子。<a class="tlink" href="/login">登录个人账号</a>后就能诊断自己的网站。</span></div>{{end}}
   {{if .NoAI}}
-    <p class="say">{{.Error}}{{if not (contains .Error "演示")}} <a class="tlink" href="/settings#ai">套餐与 AI →</a>{{end}}</p>
+    <p class="say">{{.Error}}{{if not (contains .Error "演示")}} <a class="tlink" href="/settings#ai">AI 设置 →</a>{{end}}</p>
   {{else if and .Error (not .Result.Conclusion)}}
     {{range .D.Steps}}<div class="step"><div class="ic">{{icon "ok"}}</div><div><div class="s1">{{.Title}}</div>{{if .Detail}}<div class="s2 mono">{{.Detail}}</div>{{end}}</div></div>{{end}}
     <p class="err">{{.Error}}</p>
@@ -296,8 +296,8 @@
   {{end}}
 </div>
 <div class="dr-f">
-  {{if .Result.Conclusion}}<button class="btn" type="button" hx-post="/diagnoses/{{.D.ID}}/save" hx-swap="outerHTML">保存到报告</button>{{end}}
-  <a class="btn" href="/chat{{if .D.SiteID}}?site={{.D.SiteID}}{{end}}">继续追问</a>
+  {{if and .Result.Conclusion (not .Example)}}<button class="btn" type="button" hx-post="/diagnoses/{{.D.ID}}/save" hx-swap="outerHTML">保存到报告</button>{{end}}
+  <a class="btn" href="/chat{{if .D.SiteID}}?site={{.D.SiteID}}{{end}}">{{if .Example}}演示问答{{else}}继续追问{{end}}</a>
   <button class="btn dark" data-close>{{if and .D.ID (not .Done) (not .NoAI) (not .Error)}}停止并关闭{{else}}关闭{{end}}</button>
 </div>
 {{end}}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -474,5 +475,56 @@ func TestSiteFormPreservesBoundSourcesAbsentFromLists(t *testing.T) {
 	html := buf.String()
 	if !strings.Contains(html, `value="properties/999" selected`) || !strings.Contains(html, `value="sc-domain:missing.example" selected`) {
 		t.Fatalf("site-form must keep currently bound GA/GSC selected even when omitted from live lists: %s", html)
+	}
+}
+
+func TestSearchConsoleListFailure(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sites":
+			http.Error(w, "GSC disabled <test>", http.StatusForbidden)
+		case "/accountSummaries":
+			w.Write([]byte(`{"accountSummaries":[{"propertySummaries":[{"property":"properties/123","displayName":"GA example"}]}]}`))
+		default:
+			w.Write([]byte(`{}`))
+		}
+	}))
+	defer api.Close()
+	gc := google.NewWithHTTP(api.Client(), google.Endpoints{Admin: api.URL, GSC: api.URL})
+	s := &Server{}
+	if err := s.loadTemplates(); err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range []string{"gsc", "both", "", "ga"} {
+		t.Run("source="+source, func(t *testing.T) {
+			l := fetchGoogleLists(context.Background(), gc, source)
+			if l.GAErr != nil || (len(l.P) > 0) != (source != "gsc") || (l.GSCErr != nil) != (source != "ga") {
+				t.Fatalf("unexpected lists: %+v", l)
+			}
+			if source == "ga" {
+				return
+			}
+			check := func(name string, v any) string {
+				t.Helper()
+				r := httptest.NewRecorder()
+				s.part(r, name, v)
+				body := r.Body.String()
+				if r.Code != 200 || !strings.Contains(body, "GSC disabled &lt;test&gt;") || !strings.Contains(body, "无法列出 Search Console") {
+					t.Fatalf("%s missed escaped error: %s", name, body)
+				}
+				return body
+			}
+			body := check("site-form", siteFormView{New: true, Source: source, Props: l.P, GSCErr: l.GSCErr})
+			if source == "gsc" {
+				if strings.Contains(body, "ga_property") {
+					t.Error("unexpected GA field")
+				}
+				return
+			}
+			body = check("import-form", map[string]any{"GSCErr": l.GSCErr, "Rows": []importRow{{P: l.P[0]}}, "New": 1, "Total": 1})
+			if !strings.Contains(body, "GA example") || strings.Contains(body, "不连接 Search Console") || strings.Contains(body, `form="importForm" disabled`) {
+				t.Error("GSC failure should leave GA available without suggesting search has no sites")
+			}
+		})
 	}
 }

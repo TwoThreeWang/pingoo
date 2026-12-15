@@ -1,0 +1,99 @@
+{{define "demo-intro"}}
+<aside class="demo-intro" data-demo-intro>
+  <div><strong>用模拟数据体验 Pingoo</strong> <span>只读体验，不会调用 AI 或发送邮件。</span></div>
+  <div class="start-links"><a href="/demo/brief#traffic">流量诊断</a><a href="/demo/brief#search">搜索机会</a><a href="/demo/brief#ads">广告收益</a><a href="/demo/brief#weekly">示例周报</a><a href="/demo/mail" target="_blank" rel="noopener">邮件预览 ↗</a><a href="/tour">练习导入网站</a></div>
+  <button type="button" class="close" aria-label="关闭演示引导" data-dismiss-tour>×</button>
+</aside>
+{{end}}
+
+{{define "google-results"}}
+<div class="results" role="status" data-checks>
+  {{range .}}<div data-check="{{.Status}}">{{checkIcon .Status}}<span>{{.Title}}<small>{{.Detail}}</small>
+  {{if ne .Status "ok"}}<a class="tlink" target="_blank" rel="noopener" href="/guide#{{if contains .Title "Search Console"}}gsc{{else if contains .Title "Analytics"}}ga{{else}}key{{end}}">查看解决步骤 ↗</a>{{end}}</span></div>{{end}}
+</div>
+{{end}}
+
+{{define "guide-shot"}}
+<figure class="walk-shot">
+  <a href="/static/learn/{{.File}}?v={{.V}}" data-zoom target="_blank" rel="noopener" aria-label="放大查看{{.Text}}"><img src="/static/learn/{{.File}}?v={{.V}}" loading="lazy" alt="{{.Text}}"></a>
+  <figcaption><b>{{.N}}</b>{{.Text}} <span>点图放大</span></figcaption>
+</figure>
+{{end}}
+
+{{define "guide-flow"}}{{$setup := eq .Page "setup"}}
+<main class="wrap walk" data-walk {{if $setup}}data-progress="pingoo.setup.{{.User.ID}}" data-credentials="{{.D.Google.Connected}}" data-sites="{{.D.HasSites}}"{{end}}>
+<header><a class="tlink" href="/help">帮助中心</a> / 连接 Google
+<h1 class="headline">{{if $setup}}连接你的网站{{else}}从 Google 到第一份网站简报{{end}}</h1>
+<p>{{if $setup}}本浏览器会记住当前步骤。{{else}}这是公开图文教程，使用示例数据。<a class="tlink" href="/tour">先练习导入</a> · {{if and .User .User.Demo}}<a class="tlink" href="/login">登录个人账号</a>{{else}}<a class="tlink" href="/setup">进入实际设置</a>{{end}}{{end}} 使用电脑操作更方便。</p></header>
+<div class="walk-layout">
+<nav aria-label="连接进度" class="walk-index"><progress max="10" value="1"></progress><span aria-live="polite"></span><div></div></nav>
+<div class="walk-book">
+<section id="ready" data-step="准备工作"><h2>你已经在用哪些工具？</h2>
+<p>Pingoo 读取已有统计。请确认你能管理目标网站的访问权限。</p>
+<div class="walk-choices">
+<label><input type="radio" name="source" value="both" checked><b>两个都有</b> 同时看访客、页面和搜索词</label>
+<label><input type="radio" name="source" value="ga"><b>仅 Google Analytics 4</b> 看访客、页面和流量来源</label>
+<label><input type="radio" name="source" value="gsc"><b>仅 Search Console</b> 看 Google 搜索点击、曝光和排名</label>
+<label><input type="radio" name="source" value="none"><b>都没有或不确定</b> 先了解需要准备什么</label></div>
+<div data-prep><p>先<a class="tlink" target="_blank" rel="noopener" href="https://support.google.com/analytics/answer/14183469?hl=zh-Hans">为网站设置 GA4</a>，或<a class="tlink" target="_blank" rel="noopener" href="https://support.google.com/webmasters/answer/9008080?hl=zh-Hans">在 Search Console 验证网站</a>。完成其中一项即可回来选择对应入口。</p><a class="btn" href="/tour">无需账号，练习一次</a></div>
+{{if $setup}}{{if .D.Google.Connected}}<p>已保存服务账号。<a href="#upload" class="tlink">现在测试连接 →</a></p>{{else}}<p>已有授权好的 JSON 密钥？<a class="tlink" href="#upload">直接上传</a></p>{{end}}{{end}}
+</section>
+<section id="project" data-step="选择项目"><h2>新建或选择 Google Cloud 项目</h2>
+<p>打开 <a class="tlink" href="https://console.cloud.google.com/projectcreate" target="_blank" rel="noopener">Google Cloud ↗</a>，选择「新建项目 / New Project」，名称可填 pingoo。已有专用项目也可以直接选择。</p>
+{{template "guide-shot" (dict "File" "project2.png" "V" .Asset "N" "01" "Text" "点右上角 NEW PROJECT，新建项目。")}}
+{{template "guide-shot" (dict "File" "project1.png" "V" .Asset "N" "02" "Text" "回到顶部项目选择器，确认当前项目名称。")}}
+</section>
+<section id="apis" data-step="启用 API"><h2>允许项目读取所需数据</h2>
+<p>进入「API 和服务 → 库 / API Library」，逐个打开下面的链接。确认项目名称后点击「启用 / Enable」。已启用的页面通常显示「管理 / Manage」。</p>
+{{template "guide-shot" (dict "File" "enable.png" "V" .Asset "N" "03" "Text" "从 APIs & Services 进入 API 库。")}}
+<ul class="api-list">
+<li data-source="ga"><a target="_blank" rel="noopener" href="https://console.cloud.google.com/apis/library/analyticsadmin.googleapis.com">Google Analytics Admin API ↗</a>列出 GA4 媒体资源</li>
+<li data-source="ga"><a target="_blank" rel="noopener" href="https://console.cloud.google.com/apis/library/analyticsdata.googleapis.com">Google Analytics Data API ↗</a>读取访问报表</li>
+<li data-source="gsc"><a target="_blank" rel="noopener" href="https://console.cloud.google.com/apis/library/searchconsole.googleapis.com">Google Search Console API ↗</a>读取搜索表现</li>
+</ul></section>
+<section id="account" data-step="创建服务账号"><h2>给 Pingoo 创建专用账号</h2>
+<p>打开 <a class="tlink" href="https://console.cloud.google.com/iam-admin/serviceaccounts" target="_blank" rel="noopener">IAM 和管理 → 服务账号 ↗</a>，选择「创建服务账号 / Create service account」。名称填 pingoo。点击「创建并继续」。</p>
+{{template "guide-shot" (dict "File" "create.png" "V" .Asset "N" "04" "Text" "填写账号名称，图中名称仅为 Google 公开示例。")}}
+<p><b>不授予项目角色。</b>「向此服务账号授予对项目的访问权限」及后面的可选授权都留空，点「完成 / Done」。稍后在统计工具中单独授予读取权限。</p>
+{{template "guide-shot" (dict "File" "skip.png" "V" .Asset "N" "05" "Text" "复制 Email 列中自己的服务账号邮箱，后缀为 iam.gserviceaccount.com。")}}
+</section>
+<section id="key" data-step="下载密钥"><h2>下载 JSON 密钥文件</h2>
+<p>点进服务账号，在「密钥 / Keys」下点「添加密钥 → 创建新密钥」。选择 JSON，然后点「创建」。文件会下载到电脑。</p>
+{{template "guide-shot" (dict "File" "key.png" "V" .Asset "N" "06" "Text" "确认 JSON 已选中。保管好下载的文件。")}}
+<p class="walk-tip">文件包含私钥。只在你信任的 Pingoo 实例上传，不要发给客服或提交到仓库。组织禁止创建密钥时，请联系管理员确认允许的接入方式。</p>
+<details><summary>提示密钥格式不对？</summary>检查是否下载了服务账号 JSON。GA 衡量 ID、API Key 和 OAuth 客户端文件均不可用。<a href="https://docs.cloud.google.com/iam/docs/keys-create-delete?hl=zh-cn" target="_blank" rel="noopener" class="tlink">Google 密钥说明</a></details></section>
+<section id="ga" data-step="授权 GA4" data-source="ga"><h2>只授权要分析的 GA4 网站</h2>
+<p>打开 <a class="tlink" target="_blank" rel="noopener" href="https://analytics.google.com/">Google Analytics ↗</a>，选目标媒体资源，点左下角「管理 / Admin」。</p>
+<div class="path-map"><b>07 · GA4 菜单路径</b><span>媒体资源访问权限管理 / Property access management</span><span>＋ 添加用户 / Add users</span><span>服务账号邮箱 → 查看者 / Viewer → 添加</span></div>
+<p>取消邮件通知。需要多个网站时逐个添加，只有希望共享账号下全部媒体资源时才使用账号级授权。</p>
+<details><summary>看不到资源，或报表读取失败？</summary>检查所选媒体资源、服务账号邮箱及查看者角色。若错误包含 API disabled，回到<a href="#apis" class="tlink">启用 API</a>，核对项目。<a href="https://support.google.com/analytics/answer/9305788?hl=zh-Hans" class="tlink" target="_blank" rel="noopener">Google 官方说明</a></details></section>
+<section id="gsc" data-step="授权搜索数据" data-source="gsc"><h2>授权 Search Console 资源</h2>
+<p>打开 <a class="tlink" href="https://search.google.com/search-console" target="_blank" rel="noopener">Search Console ↗</a>，在左上角选择网站，核对网域或网址前缀。</p>
+<div class="path-map"><b>08 · Search Console 菜单路径</b><span>设置 / Settings → 用户和权限 / Users and permissions</span><span>添加用户 / Add user → 同一个服务账号邮箱</span><span>受限 / Restricted → 添加</span></div>
+<p>对每个网站重复操作。<code>sc-domain:example.com</code> 代表网域资源，<code>https://example.com/blog/</code> 表示指定的网址前缀。</p>
+<details><summary>没有添加用户按钮或看不到网站？</summary>请让资源所有者添加邮箱，核实选中的网址前缀、协议和路径。<a class="tlink" target="_blank" rel="noopener" href="https://support.google.com/webmasters/answer/7687615?hl=zh-Hans">查看 Google 权限说明</a>。</details></section>
+<section id="upload" data-step="保存并测试"><h2>保存密钥，验证读取权限</h2>
+<p>{{if $setup}}在下方上传刚下载的 JSON，点「保存」后会自动测试所选数据源。修改权限后请再点「测试连接」。{{else}}在接入向导或「设置 → 连接」上传刚下载的 JSON，保存后测试连接。仅连接一个数据源时可跳过另一项提示。{{end}}</p>
+{{if $setup}}<div id="google-box">{{template "settings-google" .D.Google}}</div>{{else}}
+{{template "guide-shot" (dict "File" "upload.png" "V" .Asset "N" "09" "Text" "选择 JSON 文件后点保存。")}}
+{{template "guide-shot" (dict "File" "check.png" "V" .Asset "N" "10" "Text" "点击测试连接，逐项检查可读取的资源。")}}
+<a class="btn dark" href="/setup#upload">进入实际设置</a>{{end}}
+<p>{{if not $setup}}以上截图使用模拟的测试账号和权限结果。{{end}}看到资源数量后，确认报表能读取。<span data-source="ga">报表测试只验证第一个 GA4 资源，其他网站请在首次同步后核对。</span></p></section>
+<section id="import" data-step="添加网站"><h2>选择要导入的网站</h2>
+<p data-source="ga">点「导入网站」，只勾选你需要的媒体资源。检查自动匹配的域名与路径，没有 Search Console 就选「不连接」。</p>
+<p data-source="gsc">仅有 Search Console 时点「手动添加」，填写名称和域名，选择或输入已授权的 Search Console 资源。</p>
+{{if $setup}}<div class="start-links"><button class="btn dark" data-source="ga" hx-get="/settings/import?setup=1" hx-target="#modal-body" data-open="modal" data-needs-key>导入网站</button><button class="btn" hx-get="/settings/sites/0?setup=1" hx-target="#drawer-body" data-open="drawer" data-needs-key>手动添加</button></div><p data-no-key>请先<a class="tlink" href="#upload">保存服务账号密钥</a>。</p>
+{{else}}
+<div data-source="ga">{{template "guide-shot" (dict "File" "import.png" "V" .Asset "N" "11A" "Text" "核对每行的 GA4 网站与 Search Console 资源。")}}</div>
+<div data-source="gsc">{{template "guide-shot" (dict "File" "manual.png" "V" .Asset "N" "11B" "Text" "仅接入搜索时，在手动添加表单中选择已授权的网站。")}}</div>
+{{end}}</section>
+<section id="sync" data-step="首次同步"><h2>查看首次同步</h2>
+<p>导入后会在后台下载历史数据，关掉页面也会继续。数据保留时长以当前实例设置为准。搜索数据通常晚到几天。</p>
+{{if $setup}}<template data-sync-template><div hx-get="/settings/sync/table" hx-trigger="load" hx-swap="outerHTML"></div></template>
+<div data-sync></div>
+<div class="start-links"><a class="btn dark" href="/overview">查看我的网站概览</a><a href="/settings#sync">完整同步记录</a></div>
+{{else}}{{template "guide-shot" (dict "File" "sync.png" "V" .Asset "N" "12" "Text" "在设置 → 同步中确认日期和状态。")}}{{end}}
+<p>遇到失败？<a class="tlink" href="/help#troubleshoot">查看常见错误</a>。首次使用建议先看过去 7 天，点开一条“涨流量与收入机会”。</p></section>
+<div class="walk-controls" hidden><button class="btn" data-prev>上一步</button><button class="btn dark" data-next>已完成，下一步</button></div>
+<p class="note">Google Cloud 操作截图来自 Google Codelabs，采用 CC BY 4.0。<a class="tlink" href="/help#credits">查看来源</a> · 菜单位置可能因界面语言而异。</p>
+</div></div></main>{{end}}

@@ -31,9 +31,12 @@ type seoPage struct {
 const seoKeywords = "Pingoo,网站数据分析,Google Analytics,GA4,Search Console,SEO,网站流量,AI 分析,网站周报,独立开发者"
 
 var seoPages = map[string]seoPage{
-	"landing": {Title: "Pingoo · 用 AI 读懂 Google Analytics 和 Search Console 的网站数据简报",
-		Desc:     "Pingoo 每天同步 Google Analytics 和 Search Console 的数据，自动找出流量上涨、下滑、新搜索词和统计代码失效等变化，再让 AI 用大白话讲清原因和下一步。适合同时运营多个网站的独立开发者，免费注册。",
+	"landing": {Title: "Pingoo · 开源的网站数据分析助手",
+		Desc:     "Pingoo 每天同步 Google Analytics 和 Search Console 的数据，自动找出流量上涨、下滑、新搜索词和统计代码失效等变化，再让 AI 用大白话讲清原因和下一步。支持云端使用和开源自部署。",
 		Keywords: seoKeywords + ",网站简报,流量异常提醒,多网站管理", Sitemap: true},
+	"demo":  {Desc: "使用模拟网站查看 Pingoo 的数据分析、AI 问答和早报示例。", Sitemap: true},
+	"guide": {Desc: "从新建 Google Cloud 项目到导入网站，分步连接 GA4 和 Search Console。", Sitemap: true},
+	"tour":  {Desc: "使用示例数据练习连接 Google 和导入网站，无需密钥。", Sitemap: true},
 	"help": {Desc: "Pingoo 使用帮助：怎么连接 Google Analytics 和 Search Console 服务账号、各项指标和提醒是什么意思、套餐与每月 AI 次数、常见问题。",
 		Keywords: seoKeywords + ",GA 服务账号,Search Console API,使用帮助", Sitemap: true},
 	"about": {Desc: "关于 Pingoo：一个给独立开发者的网站数据简报工具，把 GA 和 Search Console 的数据变成每天能看懂的结论和建议。",
@@ -67,13 +70,13 @@ func (s *Server) seoFor(w http.ResponseWriter, r *http.Request, name, title, lay
 	ctx := r.Context()
 	base := s.siteURL(ctx)
 	selfHosted := s.Cfg != nil && s.Cfg.SelfHosted
-	// 重置密码的地址里带着一次性的链接令牌，不能让统计代码把它发出去；自部署模式、本机调试、还没在后台填站点地址时也不加载第三方统计
-	if !selfHosted && name != "reset" && !isLocalURL(base) {
+	// 只统计云端匿名访问。带参数的地址可能含邮箱、令牌或登录前访问的站点路径。
+	if !selfHosted && currentUser(r) == nil && name != "reset" && r.URL.RawQuery == "" && !isLocalURL(base) {
 		v.GTM = gtmID
 		w.Header().Set("Content-Security-Policy", publicCSP)
 	}
 	p, ok := seoPages[name]
-	if !ok {
+	if !ok || (name == "register" && !s.signupOpen(ctx)) {
 		w.Header().Set("X-Robots-Tag", "noindex")
 		return v
 	}
@@ -81,8 +84,11 @@ func (s *Server) seoFor(w http.ResponseWriter, r *http.Request, name, title, lay
 	if p.Title != "" {
 		v.Title = p.Title
 	}
+	if selfHosted && (name == "landing" || name == "help" || name == "register" || name == "terms" || name == "privacy") {
+		v.Desc = "Pingoo 自部署版。登录当前实例，查看网站流量、搜索表现和优化建议。"
+	}
 	if name == "landing" {
-		v.LD = s.landingLD(ctx, base, p.Desc, selfHosted)
+		v.LD = s.landingLD(ctx, base, v.Desc, selfHosted)
 	}
 	return v
 }
@@ -131,7 +137,7 @@ func (s *Server) robots(w http.ResponseWriter, r *http.Request) {
 	var b strings.Builder
 	b.WriteString("User-agent: *\nAllow: /\n")
 	for _, p := range []string{"/overview", "/sites/", "/reports", "/chat", "/messages/", "/diagnoses/", "/todos", "/part/",
-		"/settings", "/admin", "/forgot", "/reset"} {
+		"/settings", "/setup", "/demo/", "/admin", "/forgot", "/reset"} {
 		b.WriteString("Disallow: " + p + "\n")
 	}
 	b.WriteString("\nSitemap: " + s.siteURL(r.Context()) + "/sitemap.xml\n")
@@ -144,6 +150,9 @@ func (s *Server) robots(w http.ResponseWriter, r *http.Request) {
 var sitemapPaths = []struct{ Path, Page, Freq, Priority string }{
 	{"/", "landing", "weekly", "1.0"},
 	{"/help", "help", "weekly", "0.8"},
+	{"/demo", "demo", "monthly", "0.7"},
+	{"/guide", "guide", "monthly", "0.8"},
+	{"/tour", "tour", "monthly", "0.6"},
 	{"/register", "register", "monthly", "0.6"},
 	{"/about", "about", "monthly", "0.5"},
 	{"/changelog", "changelog", "weekly", "0.4"},
@@ -156,6 +165,9 @@ func (s *Server) sitemap(w http.ResponseWriter, r *http.Request) {
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n" + `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">` + "\n")
 	for _, p := range sitemapPaths {
+		if p.Page == "register" && !s.signupOpen(r.Context()) {
+			continue
+		}
 		b.WriteString("  <url><loc>" + xmlEscape(base+p.Path) + "</loc><changefreq>" + p.Freq + "</changefreq><priority>" + p.Priority + "</priority></url>\n")
 	}
 	b.WriteString("</urlset>\n")

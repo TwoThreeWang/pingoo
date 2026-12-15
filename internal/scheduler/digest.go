@@ -155,6 +155,18 @@ func searchItem(d digestSite, base string) mail.DigestItem {
 }
 
 func (s *Scheduler) digest(ctx context.Context, u store.User, now time.Time) (mail.Msg, bool) {
+	return s.buildDigest(ctx, u, now, false)
+}
+
+// DemoDigest 使用只读演示数据渲染真实邮件模板，不进入投递队列。
+func (s *Scheduler) DemoDigest(ctx context.Context, u store.User, now time.Time) (mail.Msg, bool) {
+	if !u.Demo || u.ID != store.UserID(ctx) {
+		return mail.Msg{}, false
+	}
+	return s.buildDigest(ctx, u, now, true)
+}
+
+func (s *Scheduler) buildDigest(ctx context.Context, u store.User, now time.Time, demo bool) (mail.Msg, bool) {
 	sites, err := s.Store.Sites(ctx)
 	if err != nil {
 		return mail.Msg{}, false
@@ -162,16 +174,26 @@ func (s *Scheduler) digest(ctx context.Context, u store.User, now time.Time) (ma
 	plan := s.Store.PlanOf(ctx, u.ID)
 	base := s.siteURL(ctx)
 	reportDay := now.AddDate(0, 0, -1)
+	if demo {
+		// 演示数据按上海日期批量生成，实例的夜间刷新可能尚未执行。
+		reportDay, err = s.Store.LatestDemoDay(ctx)
+		if err != nil || reportDay.IsZero() {
+			return mail.Msg{}, false
+		}
+	}
 	d := new(mail.Digest)
 	var traffic, search digestSite
 	var maxTraffic, maxSearch, gaCount, searchCount int
 	var hasData bool
 	eligible := map[int64]time.Time{}
 	for _, site := range sites {
-		if site.Demo || plan.Paused(site) {
+		if site.Demo != demo || (!demo && plan.Paused(site)) {
 			continue
 		}
-		day := now.In(site.Location()).AddDate(0, 0, -1)
+		day := reportDay
+		if !demo {
+			day = now.In(site.Location()).AddDate(0, 0, -1)
+		}
 		stats, err := s.Store.DigestStats(ctx, site.ID, day)
 		if err != nil {
 			s.Log.Warn("读取早报数据失败", "site", site.ID, "err", err)
@@ -197,7 +219,11 @@ func (s *Scheduler) digest(ctx context.Context, u store.User, now time.Time) (ma
 	if !hasData {
 		return mail.Msg{}, false
 	}
-	d.Intro = fmt.Sprintf("按各站当地日期统计昨天（%s，跨时区的网站另标日期）。%d 个网站中，%d 个有当天的访客与浏览量，%d 个有当天的 Google 搜索数据。", period.MD(reportDay), len(d.Sites), gaCount, searchCount)
+	intro := fmt.Sprintf("按各站当地日期统计昨天（%s，跨时区的网站另标日期）。", period.MD(reportDay))
+	if demo {
+		intro = fmt.Sprintf("演示数据统计至 %s，搜索数据另标实际日期。", period.MD(reportDay))
+	}
+	d.Intro = intro + fmt.Sprintf("%d 个网站中，%d 个有当天的访客与浏览量，%d 个有当天的 Google 搜索数据。", len(d.Sites), gaCount, searchCount)
 	if maxTraffic > 0 {
 		item, err := s.trafficItem(ctx, traffic, base)
 		if err != nil {
@@ -248,6 +274,9 @@ func (s *Scheduler) digest(ctx context.Context, u store.User, now time.Time) (ma
 		d.Reports = append(d.Reports, l)
 	}
 	title := fmt.Sprintf("每日早报 · %s", period.MD(now))
+	if demo {
+		title = fmt.Sprintf("每日早报 · %s 演示数据", period.MD(reportDay))
+	}
 	subject := title + fmt.Sprintf(" · %d 个网站的数据概览", len(d.Sites))
 	if critical != "" {
 		subject = critical

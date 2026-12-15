@@ -1,6 +1,6 @@
 {{define "main"}}{{$d := .D}}
 <main class="wrap">
-  <div class="page-head"><div><h1>设置</h1><p>连接 Google、管理网站，查看套餐和 AI 用量，修改账号。</p></div></div>
+  <div class="page-head"><div><h1>设置</h1><p>连接 Google、管理网站，查看{{if not .SelfHosted}}套餐和{{end}} AI 用量，修改账号。</p></div></div>
   <div class="layout">
     <nav class="subnav">
       <a href="#connections">连接</a><a href="#sites">网站</a><a href="#ai">{{if .SelfHosted}}AI 设置{{else}}套餐与 AI{{end}}</a><a href="#reports">报告</a><a href="#sync">同步</a><a href="#account">账号</a>
@@ -10,7 +10,7 @@
       <section class="spanel" id="p-connections">
         <div class="sblk">
           <div class="sec-h"><h2>Google 服务账号<small>用来读取 GA 和 Search Console，只读</small></h2></div>
-          <div id="google-box">{{template "settings-google" $d.Google}}</div>
+          <p class="note"><a class="tlink" href="/setup">跟着向导连接网站 →</a></p><div id="google-box">{{template "settings-google" $d.Google}}</div>
         </div>
       </section>
 

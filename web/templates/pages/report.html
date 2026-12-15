@@ -9,14 +9,14 @@
   {{else if eq $v.R.Status "error"}}
     <h1 class="headline">这份报告没能生成。</h1>
     <p class="lede">{{$v.R.Error}}</p>
-    <div class="tools"><form method="post" action="/reports" hx-post="/reports" hx-swap="none"><input type="hidden" name="kind" value="{{$v.R.Kind}}"><input type="hidden" name="site" value="{{deref $v.R.SiteID}}"><button class="act main" type="submit">重新生成 <span class="arr">→</span></button></form></div>
+    <div class="tools">{{if not (and $.User $.User.Demo)}}<form method="post" action="/reports" hx-post="/reports" hx-swap="none"><input type="hidden" name="kind" value="{{$v.R.Kind}}"><input type="hidden" name="site" value="{{deref $v.R.SiteID}}"><button class="act main" type="submit">重新生成 <span class="arr">→</span></button></form>{{end}}</div>
   {{else}}
   <h1 class="headline">{{$v.C.Title}}</h1>
   <p class="lede stat-lines">{{bold $v.C.Lede}}</p>
   <div class="tools">
     <button class="act main" type="button" data-print>打印 / 导出 PDF <span class="arr">→</span></button>
-    <a class="act" href="/chat{{if $v.R.SiteID}}?site={{deref $v.R.SiteID}}{{end}}">问 AI <span class="arr">→</span></a>
-    <form method="post" action="/reports" hx-post="/reports" hx-swap="none" style="display:inline"><input type="hidden" name="kind" value="{{$v.R.Kind}}"><input type="hidden" name="site" value="{{deref $v.R.SiteID}}"><button class="act" type="submit">重新生成 <span class="arr">→</span></button></form>
+    <a class="act" href="/chat{{if $v.R.SiteID}}?site={{deref $v.R.SiteID}}{{end}}">{{if and .User .User.Demo}}演示问答{{else}}问 AI{{end}} <span class="arr">→</span></a>
+    {{if not (and $.User $.User.Demo)}}<form method="post" action="/reports" hx-post="/reports" hx-swap="none" style="display:inline"><input type="hidden" name="kind" value="{{$v.R.Kind}}"><input type="hidden" name="site" value="{{deref $v.R.SiteID}}"><button class="act" type="submit">重新生成 <span class="arr">→</span></button></form>{{end}}
   </div>
 
   <section>
@@ -92,7 +92,7 @@
     <ol class="next">
       {{range $v.C.Next}}
       <li><span class="tx">{{if .Site}}{{.Site}}：{{end}}{{.Text}}<small>{{.Why}}</small></span>
-        <form hx-post="/todos" hx-swap="outerHTML"><input type="hidden" name="text" value="{{.Text}}"><input type="hidden" name="why" value="{{.Why}}"><input type="hidden" name="report_id" value="{{$v.R.ID}}"><input type="hidden" name="site_id" value="{{or (deref $v.R.SiteID) .SiteID (index $v.SiteNames .Site)}}"><button class="btn sm" type="submit">加入待办</button></form></li>
+        {{if not (and $.User $.User.Demo)}}<form hx-post="/todos" hx-swap="outerHTML"><input type="hidden" name="text" value="{{.Text}}"><input type="hidden" name="why" value="{{.Why}}"><input type="hidden" name="report_id" value="{{$v.R.ID}}"><input type="hidden" name="site_id" value="{{or (deref $v.R.SiteID) .SiteID (index $v.SiteNames .Site)}}"><button class="btn sm" type="submit">加入待办</button></form>{{end}}</li>
       {{end}}
     </ol>
   </section>

@@ -1,6 +1,6 @@
 {{define "main"}}{{$d := .D}}
 <main class="login">
-  {{template "auth-pitch"}}
+  {{template "auth-pitch" .}}
   <section>
     {{if $d.Invalid}}
     <div class="form">

@@ -4,7 +4,7 @@
     <div class="blank">
       <h2>还没有报告。</h2>
       <p>{{if .AIReady}}第一份周报会在下周一自动生成；也可以点右上角“立即生成”马上看一份。{{else}}报告由 AI 撰写。{{.AIMsg}}{{end}}</p>
-      {{if and (not .AIReady) (not (contains .AIMsg "演示"))}}<div class="acts"><a class="btn dark" href="/settings#ai">套餐与 AI</a></div>{{end}}
+      {{if and (not .AIReady) (not (contains .AIMsg "演示"))}}<div class="acts"><a class="btn dark" href="/settings#ai">AI 设置</a></div>{{end}}
     </div>
   {{end}}
   {{$month := ""}}

@@ -309,8 +309,12 @@ const demoPerIPHour = 20
 
 // demoEnter 让访客进入共享的只读演示账号。
 func (s *Server) demoEnter(w http.ResponseWriter, r *http.Request) {
-	if u := currentUser(r); u != nil && u.Demo { // 已经在演示里了，不用再建会话
-		http.Redirect(w, r, homeApp, http.StatusSeeOther)
+	if u := currentUser(r); u != nil {
+		target := homeApp
+		if u.Demo {
+			target = demoTarget(r.FormValue("scene"))
+		}
+		http.Redirect(w, r, target, http.StatusSeeOther)
 		return
 	}
 	key := rateKey(s.clientIP(r))
@@ -343,7 +347,7 @@ func (s *Server) demoEnter(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	http.Redirect(w, r, homeApp, http.StatusSeeOther)
+	http.Redirect(w, r, demoTarget(r.FormValue("scene")), http.StatusSeeOther)
 }
 
 // ========== 注册 ==========

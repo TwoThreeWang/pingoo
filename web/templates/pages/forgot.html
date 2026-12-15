@@ -1,6 +1,6 @@
 {{define "main"}}{{$d := .D}}
 <main class="login">
-  {{template "auth-pitch"}}
+  {{template "auth-pitch" .}}
   <section>
     <form class="form" method="post" action="/forgot" data-pow>
       {{template "pow-fields" $d}}

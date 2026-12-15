@@ -401,7 +401,7 @@ func TestE2ESettingsAndAI(t *testing.T) {
 		P []map[string]string
 		G []map[string]string
 	}
-	e.st.CacheSet(ctx, "google:lists:1", lists{P: []map[string]string{{"Property": "properties/111", "DisplayName": "站点甲", "Domain": "a.example", "TimeZone": "America/Los_Angeles"}}}, time.Hour)
+	e.st.CacheSet(ctx, listsKey(ctx), lists{P: []map[string]string{{"Property": "properties/111", "DisplayName": "站点甲", "Domain": "a.example", "TimeZone": "America/Los_Angeles"}}}, time.Hour)
 	e.do("POST", "/settings/import", url.Values{"ga": {"properties/111", "properties/111"}, "gsc_111": {"sc-domain:a.example"}})
 	e.do("POST", "/settings/import", url.Values{"ga": {"properties/111"}, "gsc_111": {"-"}})
 	sites, _ := e.st.Sites(ctx)
@@ -1327,7 +1327,15 @@ func TestE2ESEO(t *testing.T) {
 		}
 	}
 
+	for _, path := range []string{"/login?email=user%40example.com", "/login?next=%2Fsites%2F1"} {
+		if strings.Contains(e.do("GET", path, nil).Body.String(), "googletagmanager") {
+			t.Errorf("含参数的页面不应加载第三方统计: %s", path)
+		}
+	}
 	e.newUser("seo@example.com")
+	if strings.Contains(e.do("GET", "/help", nil).Body.String(), "googletagmanager") {
+		t.Error("已登录用户的帮助页面不应加载第三方统计")
+	}
 	rec = e.do("GET", "/overview", nil)
 	if body := rec.Body.String(); rec.Code != http.StatusOK || strings.Contains(body, "googletagmanager") || strings.Contains(body, "canonical") ||
 		!strings.Contains(body, `content="noindex, nofollow"`) || rec.Header().Get("X-Robots-Tag") != "noindex, nofollow" {

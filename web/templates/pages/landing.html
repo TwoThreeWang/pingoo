@@ -1,38 +1,58 @@
+{{define "start-actions"}}
+<div class="start-links">
+{{if and .User (not .User.Demo)}}<a class="btn dark" href="/overview">进入 Pingoo →</a>
+{{else}}
+{{if .SelfHosted}}<a class="btn dark" href="/login">登录当前实例 →</a>{{if .SignupOpen}}<a class="btn" href="/register">创建账号</a>{{end}}
+{{else if .SignupOpen}}<a class="btn dark" href="/register">免费注册 →</a>{{else}}<a class="btn dark" href="/login">登录</a>{{end}}
+{{if and .User .User.Demo}}<a class="btn" href="/overview">继续演示</a>{{else if .HasDemo}}<form method="post" action="/demo"><button class="btn" type="submit">查看在线演示</button></form>{{end}}
+{{end}}</div>{{end}}
+
 {{define "main"}}{{$d := .D}}
 <main>
-  <section class="wrap hero">
-    <div class="kicker mono"><span class="dia"></span>给独立开发者的网站数据简报</div>
-    <h1 class="headline">每天早上，读一份关于你所有网站的简报。</h1>
-    <p class="lede">Google Analytics 太复杂、Search Console 看不懂？Pingoo 每天帮你同步这两边的数据，用规则找出值得注意的变化——哪篇文章突然火了、哪个搜索词带来了流量、哪里在下滑——再让 AI 用大白话讲清楚原因和下一步。</p>
-    <div class="hero-acts">
-      {{if and .User (not .User.Demo)}}<a class="btn dark" href="/overview">进入 Pingoo</a>
-      {{else}}{{if $d.SignupOpen}}<a class="btn dark" href="/register">免费注册</a>{{end}}
-      {{if $d.HasDemo}}<form method="post" action="/demo"><button class="btn" type="submit">先看看演示</button></form>{{end}}
-      <a class="act" href="/login">已有账号？登录 <span class="arr">→</span></a>{{end}}
-    </div>
-    {{if not $d.SelfHosted}}<p class="note">免费版即可接入 {{($d.Plans.Get "free").Sites}} 个网站，包含每日邮件简报和每月 {{($d.Plans.Get "free").MonthlyCalls}} 次 AI 分析。</p>{{end}}
-  </section>
-
-  <section class="wrap pub-sec" id="features">
-    <div class="sec-h"><h2>它会告诉你什么</h2></div>
-    <div class="feat">
-      <article><h3>所有网站，一页看完</h3><p>访客、搜索点击、在线人数，每个网站一张小图，图上直接标出“为什么”：哪天飙升、哪天下滑、Google 哪次算法更新。</p></article>
-      <article><h3>值得注意的变化，自动找出来</h3><p>文章突然走红、老页面在衰退、新外链、差一点上首页的搜索词、高曝光低点击、统计代码失效……规则引擎每天检查一遍。</p></article>
-      <article><h3>AI 讲清原因和下一步</h3><p>AI 会自己去查 GA 和 Search Console，拆到渠道、页面、搜索词，给出结论、证据和能直接做的建议。推测的地方会标出来。</p></article>
-      <article><h3>诊断、问答、周报月报</h3><p>点任意一个异常让 AI 一步步诊断；有问题直接问；每周一份周报，可查看上期待办的完成情况。</p></article>
-    </div>
-  </section>
-
-  <section class="wrap pub-sec">
-    <div class="sec-h"><h2>三步开始</h2></div>
-    <ol class="steps">
-      <li><b>注册</b><span>只要一个邮箱，初始密码会发到你的邮箱。</span></li>
-      <li><b>连接 Google</b><span>在 Google Cloud 建一个只读的服务账号，把它加进 GA 和 Search Console。<a class="tlink" href="/help#google">帮助页</a>有一步步的图文说明，大约 10 分钟。</span></li>
-      <li><b>导入网站</b><span>自动列出服务账号能看到的所有网站，并按域名配好 Search Console。几分钟后就能看到数据。</span></li>
-    </ol>
-  </section>
-
-  {{if not $d.SelfHosted}}
+{{if .SelfHosted}}
+<section class="wrap instance">
+<div class="story-kicker">PINGOO　/　自部署完整版</div>
+<h1 class="headline">欢迎回到你的网站数据中心</h1>
+<p>这里由实例管理员独立运行。网站数据和密钥保存在本实例，使用 AI 时会向管理员配置的模型发送分析所需的脱敏信息。</p>
+{{template "start-actions" .}}
+{{if and (not .SignupOpen) (not .User)}}<p class="note">本实例未开放公开注册。如需账号，请联系管理员。</p>{{end}}
+<div class="instance-grid"><a href="/guide"><b>连接我的网站 →</b>设置 GA4 或 Search Console 权限，导入网站。</a><a href="/help#hosting"><b>管理自部署实例 →</b>设置邮件和模型，查看备份与升级指南。</a></div>
+</section>
+{{else}}
+<section class="wrap launch">
+  <div class="launch-text">
+    <div class="story-kicker">PINGOO　/　开源 · 支持自部署</div>
+    <h1 class="headline">网站发生了什么？<br>下一步<span>做什么？</span></h1>
+    <p>把 Google Analytics 和 Search Console 放在一起看。每天找出流量下滑的页面、值得优化的搜索词和广告收入变化，让 AI 帮你排出轻重缓急。</p>
+    {{template "start-actions" .}}
+    <div class="allowance">免费版可连接 {{($d.Plans.Get "free").Sites}} 个网站 · 每月 {{($d.Plans.Get "free").MonthlyCalls}} 次 AI 分析{{if ($d.Plans.Get "free").Digest}} · 每日邮件简报{{end}}</div>
+    <a class="tlink" href="#self-host">在自己的服务器上运行 ↘</a>
+  </div>
+  <div class="product-frame">
+    <div class="window-label"><span>●　●　●</span> 全部网站概览 · 模拟数据</div>
+    <a data-zoom href="/static/learn/overview.jpg?v={{.Asset}}"><img src="/static/learn/overview.jpg?v={{.Asset}}" alt="Pingoo 演示概览，展示多个网站的访客、趋势和增长机会" fetchpriority="high" width="1290" height="890"></a>
+  </div>
+</section>
+<section class="wrap landing-story" id="features"><div class="story-kicker">01　/　网站分析</div><h2>从发现变化，到找到具体页面</h2>
+<div class="story-cases">
+{{range $item := $d.Cases}}<details name="cases" {{if eq $item.ID "traffic"}}open{{end}}>
+<summary><strong>{{$item.Title}}</strong><span>{{$item.Body}}</span></summary>
+<div class="case-picture"><a href="/static/learn/{{$item.File}}.jpg?v={{$.Asset}}" data-zoom><img src="/static/learn/{{$item.File}}.jpg?v={{$.Asset}}" loading="lazy" alt="{{$item.Title}} 演示数据截图"></a>
+{{if or $.HasDemo (and $.User $.User.Demo)}}<form action="/demo" method="post"><input type="hidden" name="scene" value="{{$item.ID}}"><button class="tlink">体验这个场景 →</button></form>{{else}}<a class="tlink" href="/guide">了解如何连接网站 →</a>{{end}}</div>
+</details>{{end}}</div>
+</section>
+<section class="wrap landing-story story-pair"><div><div class="story-kicker">02　/　AI 洞察</div><h2>知道先改什么，也能查看依据</h2><p>从一条提醒进入诊断，查看涉及的网站、页面、搜索词和统计日期。点开证据核对数字，再把要做的事情记进待办。</p>
+{{if or .HasDemo (and .User .User.Demo)}}<form action="/demo" method="post"><button name="scene" value="chat" class="btn">打开示例问答 →</button></form>{{end}}</div>
+<a data-zoom class="paper" href="/static/learn/insight.jpg?v={{.Asset}}"><img loading="lazy" src="/static/learn/insight.jpg?v={{.Asset}}" alt="单站洞察与建议，使用模拟数据"></a></section>
+<section class="wrap landing-story story-pair reverse"><div><div class="story-kicker">03　/　每日早报</div><h2>早上打开邮箱，先看变化最大的站</h2><p>把昨天与上周同一天对照，列出相关页面、搜索点击和已有提醒。数据还没到时会标出日期。每日邮件简报不占 AI 次数。</p>
+<a class="tlink" href="/static/learn/mail.jpg?v={{.Asset}}" target="_blank" rel="noopener">放大阅读整封示例邮件 ↗</a></div>
+<a class="paper letter" data-zoom href="/static/learn/mail.jpg?v={{.Asset}}"><img loading="lazy" src="/static/learn/mail.jpg?v={{.Asset}}" alt="按演示站点数据生成的每日早报"></a></section>
+<section class="wrap landing-story"><div class="story-kicker">04　/　三步开始</div><h2>连接第一个网站</h2>
+<ol class="steps"><li><b>用邮箱登录</b><span>{{if .SignupOpen}}注册后，用邮件里的初始密码登录。{{else}}已暂停公开注册，请使用已有账号。{{end}}</span></li>
+<li><b>授予读取权限</b><span>按<a class="tlink" href="/guide">图文教程</a>连接已有 GA4 或 Search Console。可先接其中一个。</span></li>
+<li><b>导入网站</b><span>核对网站，后台同步历史数据。想先熟悉操作？<a class="tlink" href="/tour">练习一次 →</a></span></li></ol></section>
+<section class="wrap landing-story" id="self-host"><div class="host-band"><div><div class="story-kicker">MIT LICENSE　/　开源自部署</div><h2>在你自己的服务器上运行</h2><p>自己管理数据、密钥和模型。Pingoo 不限制网站数量和每月 AI 次数。服务器、邮件及外部模型费用由你承担。</p></div>
+<div class="start-links"><a class="btn dark" href="https://github.com/TwoThreeWang/pingoo/blob/main/docs/self-hosting.md">Docker 部署教程 ↗</a><a href="https://github.com/TwoThreeWang/pingoo">GitHub 源码 ↗</a></div></div></section>
   <section class="wrap pub-sec" id="pricing">
     <div class="sec-h"><h2>价格</h2></div>
     {{$cfg := $d.Plans}}{{$u := .User}}
@@ -46,9 +66,9 @@
           {{else if gt .Price 0.0}}<span class="cur">{{$cfg.Currency}}</span><span class="num">{{trimFloat .Price}}</span><span class="per">/ 月</span>
           {{else}}<span class="num sm">付费套餐</span>{{end}}
         </div>
-        {{if not .Paid}}{{if and $u (not $u.Demo)}}<a class="btn" href="/overview">进入 Pingoo</a>{{else if $d.SignupOpen}}<a class="btn" href="/register">免费注册</a>{{else}}<a class="btn" href="/login">登录</a>{{end}}
+        {{if not .Paid}}{{if and $u (not $u.Demo)}}<a class="btn" href="/overview">进入 Pingoo</a>{{else if $.SignupOpen}}<a class="btn" href="/register">免费注册</a>{{else}}<a class="btn" href="/login">登录</a>{{end}}
         {{else if .BuyURL}}<a class="btn {{if eq .ID "basic"}}dark{{end}}" href="{{.BuyURL}}" target="_blank" rel="noopener">购买{{.Name}}</a>
-        {{else}}<a class="btn {{if eq .ID "basic"}}dark{{end}}" href="{{if and $u (not $u.Demo)}}/settings#ai{{else}}/register{{end}}">{{if and $u (not $u.Demo)}}在设置里升级{{else}}注册后升级{{end}}</a>{{end}}
+        {{else if or $.SignupOpen (and $u (not $u.Demo))}}<a class="btn {{if eq .ID "basic"}}dark{{end}}" href="{{if and $u (not $u.Demo)}}/settings#ai{{else}}/register{{end}}">{{if and $u (not $u.Demo)}}在设置里升级{{else}}注册后升级{{end}}</a>{{else}}<a class="btn" href="/login">登录</a>{{end}}
         <ul class="price-feats">
           <li>{{.Sites}} 个网站</li>
           <li>页面、来源、搜索词明细保留 {{keepText .DetailDays}}</li>
@@ -62,16 +82,12 @@
     </div>
     <p class="note" style="margin-top:16px">每个套餐都包含：每天自动同步 GA 和 Search Console、涨流量与收入机会清单、异常提醒、健康检查与每日邮件简报。AI 次数按自然月重置，任务未成功不会扣减次数。</p>
   </section>
-  {{else}}
-  <section class="wrap pub-sec">
-    <div class="sec-h"><h2>自部署完整版</h2></div>
-    <p class="say" style="margin-top:14px">当前实例运行在自部署模式下，不限接入网站数量，也不限制 AI 分析次数；数据与密钥完全保存在你自己的服务器中。</p>
-  </section>
-  {{end}}
 
-  <section class="wrap pub-sec">
-    <div class="sec-h"><h2>你的数据</h2></div>
-    <p class="say" style="margin-top:14px">Pingoo 只通过你提供的<b>只读</b>服务账号读取数据，改不了你 GA 和 Search Console 里的任何东西。密钥加密保存；注销账号时，所有数据一并删除。详见<a class="tlink" href="/privacy">隐私政策</a>。</p>
-  </section>
-</main>
+<section class="wrap landing-story"><div class="story-kicker">05　/　隐私与常见问题</div><h2>连接之前，你可能想知道</h2>
+<details><summary>需要把 Google 密码交给 Pingoo 吗？</summary><p>不需要。你可以为专用服务账号授予指定网站的读取权限，上传的密钥会加密保存。<a class="tlink" href="/guide">查看图文教程</a></p></details>
+<details><summary>AI 能看到什么？</summary><p>分析使用日期、统计数字和临时编号。网站名、页面路径和搜索词在 Pingoo 内还原。<a class="tlink" href="/privacy">查看隐私政策</a></p></details>
+<details><summary>还没使用 GA4，可以先看搜索数据吗？</summary><p>可以。只要有 Search Console 访问权限，按向导选择“仅 Search Console”，手动添加网站即可。</p></details>
+<details><summary>云端和自部署怎么选？</summary><p>云端包含应用维护和按月分配的 AI 额度。想自己保管数据、选择模型且能维护服务器，可以选择自部署。</p></details>
+{{template "start-actions" .}}</section>
 {{end}}
+</main>{{end}}

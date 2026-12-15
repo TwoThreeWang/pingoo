@@ -119,7 +119,7 @@ type view struct {
 }
 
 // publicPages 用对外的页面布局（顶部是“首页 / 关于 / 登录 / 注册”），其余用应用里的布局。
-var publicPages = map[string]bool{"landing": true, "help": true, "about": true, "privacy": true, "terms": true,
+var publicPages = map[string]bool{"demo": true, "guide": true, "tour": true, "landing": true, "help": true, "about": true, "privacy": true, "terms": true,
 	"login": true, "register": true, "forgot": true, "reset": true, "notice": true, "changelog": true}
 
 func (s *Server) page(w http.ResponseWriter, r *http.Request, name, title, nav string, d any) {
@@ -230,11 +230,17 @@ func (s *Server) Handler() (http.Handler, error) {
 	// 对外的页面
 	mux.HandleFunc("GET /{$}", s.home)
 	mux.HandleFunc("GET /help", s.helpPage)
+	mux.HandleFunc("GET /guide", s.guide)
+	mux.HandleFunc("GET /setup", s.setup)
+	mux.HandleFunc("GET /tour", s.tour)
+	mux.HandleFunc("GET /demo/brief", s.demoBrief)
+	mux.HandleFunc("GET /demo/mail", s.demoMail)
 	mux.HandleFunc("POST /feedback", s.feedback)
 	mux.HandleFunc("GET /about", s.staticPage("about", "关于 Pingoo"))
 	mux.HandleFunc("GET /privacy", s.staticPage("privacy", "隐私政策"))
 	mux.HandleFunc("GET /terms", s.staticPage("terms", "服务条款"))
 	mux.HandleFunc("GET /changelog", s.changelogPage)
+	mux.HandleFunc("GET /demo", s.staticPage("demo", "在线演示"))
 	mux.HandleFunc("POST /demo", s.demoEnter)
 	mux.HandleFunc("GET /login", s.loginPage)
 	mux.HandleFunc("POST /login", s.loginPost)
@@ -337,7 +343,7 @@ const (
 )
 
 // publicPaths 不登录也能访问。
-var publicPaths = map[string]bool{"/": true, "/help": true, "/about": true, "/privacy": true, "/terms": true, "/demo": true, "/healthz": true,
+var publicPaths = map[string]bool{"/guide": true, "/tour": true, "/": true, "/help": true, "/about": true, "/privacy": true, "/terms": true, "/demo": true, "/healthz": true,
 	"/robots.txt": true, "/sitemap.xml": true, "/changelog": true,
 	"/login": true, "/register": true, "/forgot": true, "/reset": true, "/logout": true}
 
@@ -363,6 +369,15 @@ func (s *Server) auth(next http.Handler) http.Handler {
 			id := hashToken(c.Value)
 			if uid, renewed, _ := s.Store.TouchSession(ctx, id); uid > 0 {
 				if u, err := s.Store.User(ctx, uid); err == nil && !u.Disabled {
+					// 切换到个人账号时按访客处理，避免对共享演示账号执行任何账号操作。
+					if u.Demo && (p == "/login" || p == "/register" || p == "/forgot" || p == "/reset") {
+						if r.Method == http.MethodPost {
+							_ = s.Store.DeleteSession(ctx, id)
+							http.SetCookie(w, &http.Cookie{Name: cookieName, Path: "/", MaxAge: -1, HttpOnly: true})
+						}
+						next.ServeHTTP(w, r)
+						return
+					}
 					if renewed > 0 {
 						// 会话续期了：cookie 也要跟着延长，不然浏览器会按登录时的期限把它丢掉
 						s.setSessionCookie(w, r, c.Value, renewed)
@@ -387,13 +402,13 @@ func (s *Server) auth(next http.Handler) http.Handler {
 			http.Redirect(w, r, "/login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
 			return
 		case u != nil && u.Demo && r.Method != http.MethodGet && r.Method != http.MethodHead && p != "/logout" && p != "/demo" && !demoReadable(p):
-			toast(w, "演示账号只能浏览。注册一个账号就能连接自己的网站了")
+			toast(w, "演示账号只能浏览。请离开演示，用自己的账号登录")
 			w.WriteHeader(http.StatusForbidden)
 			return
 		case u != nil && u.Demo && (p == "/settings" || strings.HasPrefix(p, "/settings/")):
 			// 演示账号是大家共用的：设置页里有“已登录的设备”（其他访客的 IP），导入网站会去调 Google 接口，都不能给看
 			if isHX(r) {
-				toast(w, "演示账号没有设置页。注册一个账号就能连接自己的网站了")
+				toast(w, "演示账号没有设置页。可以在接入演练中体验导入网站")
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}

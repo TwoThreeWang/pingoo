@@ -1,0 +1,16 @@
+{{define "main"}}
+<main class="wrap walk">
+<header><div class="kicker mono">接入演练 · 仅在本页模拟</div><h1 class="headline">练习导入第一个网站</h1><p>无需账号和密钥。不会连接 Google、写入数据库或更改任何网站。</p></header>
+<div class="practice" data-practice>
+<section><h2>1. 选择示例服务账号</h2><p>正式连接时，你会在这里上传 Google Cloud 下载的 JSON 文件。</p>
+<label class="mock-account"><input type="radio" checked name="mock"> pingoo-reader@example.test</label>
+<button class="btn dark" data-test>测试连接</button></section>
+<section hidden aria-live="polite"><h2>2. 确认权限和网站</h2>
+<p class="demo-pass">✓ 可以读取 GA4 报表　✓ 可以访问 6 个搜索资源</p>
+<p>勾选想查看的网站，再核对旁边自动匹配的搜索资源。</p>
+{{range .D}}<label class="mock-account"><input type="checkbox" name="practice-site" value="{{.Name}}" checked> <b>{{.Name}}</b><span>sc-domain:{{.Domain}}</span></label>{{end}}
+<button class="btn dark" data-import>模拟导入</button> <button class="btn" data-again>重新开始</button></section>
+<section hidden role="status"><h2>3. 查看同步结果</h2><p data-imported></p><p>正式导入后，可在「设置 → 同步」查看每个网站的进度及错误信息。</p>
+<div class="start-links">{{if or .HasDemo (and .User .User.Demo)}}<form method="post" action="/demo"><button class="btn dark">打开完整演示</button></form>{{end}}<a class="btn" href="/guide">查看实际操作教程</a><button class="tlink" data-again>再练一次</button></div></section>
+<noscript>练习需要启用 JavaScript。你也可以直接<a href="/guide">阅读完整图文教程</a>。</noscript>
+</div></main>{{end}}

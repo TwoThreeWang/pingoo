@@ -1,0 +1,11 @@
+{{define "main"}}
+<main class="wrap walk">
+<header><div class="kicker mono">演示问答 · 模拟网站</div>
+<h1 class="headline">从一个问题读懂数据</h1>
+<p>选择问题查看统计结果和建议。答案根据当前演示数据计算，不会调用模型。<a class="tlink" href="/overview">回到概览</a></p></header>
+<div class="brief-grid">
+<nav>{{range .D}}<a href="#{{.ID}}">{{.Question}}</a>{{end}}<a href="/demo/mail" target="_blank" rel="noopener">预览每日早报 ↗</a></nav>
+<div>{{range .D}}<article id="{{.ID}}" class="brief-card"><div class="kicker mono">演示示例</div><h2>{{.Question}}</h2><p class="brief-answer">{{.Answer}}</p><p>{{.Evidence}}</p>
+<div class="start-links"><a class="btn dark" href="{{.Link}}">{{.Label}} →</a>{{if .Diagnose}}<button type="button" class="btn" data-diagnose="/sites/{{.Diagnose}}/diagnose">查看该站示例诊断</button>{{end}}</div></article>{{else}}<p>演示数据还没有准备好。</p>{{end}}</div></div></main>
+{{template "drawer"}}
+{{end}}

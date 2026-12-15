@@ -1,0 +1,13 @@
+{{define "main"}}
+<main class="wrap walk">
+<header><div class="story-kicker">PINGOO　/　在线演示</div><h1 class="headline">先用模拟网站体验一次</h1>
+<p>从概览进入单个网站，切换时间、查看搜索表现和优化建议。演示为共享只读账号，不会调用模型或向你发邮件。</p></header>
+{{if and .User (not .User.Demo)}}<p>你已登录个人账号。为了保留当前会话，请在隐私窗口中打开演示。</p><a class="btn" href="/overview">返回我的概览</a>
+{{else if or .HasDemo .User}}
+<div class="start-links"><form method="post" action="/demo"><button class="btn dark">进入演示概览 →</button></form>
+<form method="post" action="/demo"><button class="btn" name="scene" value="chat">体验示例问答</button></form>
+<form method="post" action="/demo"><button class="btn" name="scene" value="mail">查看早报</button></form></div>
+{{else}}<p>此实例尚未启用演示数据，可以先练习导入网站。</p>{{end}}
+<p><a class="tlink" href="/tour">无需密钥，练习一次导入 →</a></p>
+{{template "guide-shot" (dict "File" "overview.jpg" "V" .Asset "N" "01" "Text" "演示环境中的多站点概览")}}</main>
+{{end}}

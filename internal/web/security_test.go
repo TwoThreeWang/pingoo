@@ -187,17 +187,29 @@ func TestLoginLockoutConcurrent(t *testing.T) {
 func TestLoginGlobalThrottle(t *testing.T) {
 	// 换着来源爆破：全站每分钟的失败次数有上限
 	s, h := testServer(t, "")
-	checked := 0
-	for i := 0; i < loginGlobalMax+10; i++ {
-		if code, _ := login(h, fmt.Sprintf("198.51.%d.%d:1000", i/200, i%200+1), "", "wrong"); code == http.StatusUnauthorized {
-			checked++
+	// 固定前面的尝试时间，避免慢机器上数百次密码哈希跨过一分钟窗口。
+	now := time.Now()
+	for i := 0; i < loginGlobalMax-1; i++ {
+		key := fmt.Sprintf("198.51.%d.%d", i/200, i%200+1)
+		if v, _, _ := s.loginBegin(key, now); v != loginOK {
+			t.Fatalf("第 %d 次尝试被提前拦截: %v", i+1, v)
 		}
 	}
-	if checked != loginGlobalMax {
-		t.Fatalf("全站每分钟最多校验 %d 次失败的密码，实际 %d 次", loginGlobalMax, checked)
+	// 用实际登录请求检查临界值和超限后的 HTTP 响应。
+	if code, _ := login(h, "203.0.113.2:1000", "", "wrong"); code != http.StatusUnauthorized {
+		t.Fatalf("第 %d 次应允许校验密码，实际状态码 %d", loginGlobalMax, code)
 	}
-	// 一分钟之后恢复；很久没再输错的记录会被清掉
-	later := time.Now().Add(loginWindow + 2*time.Minute)
+	if code, _ := login(h, "203.0.113.3:1000", "", "wrong"); code != http.StatusTooManyRequests {
+		t.Fatalf("超过全站上限应返回 429，实际状态码 %d", code)
+	}
+	if v, wait, _ := s.loginBegin("203.0.113.4", now.Add(time.Minute-time.Nanosecond)); v != loginThrottled || wait != time.Nanosecond {
+		t.Fatalf("窗口结束前应继续限流: %v, %v", v, wait)
+	}
+	if v, _, _ := s.loginBegin("203.0.113.4", now.Add(time.Minute)); v != loginOK {
+		t.Fatalf("满一分钟时应恢复，得到 %v", v)
+	}
+	// 很久没再输错的记录会被清掉。
+	later := now.Add(loginWindow + 2*time.Minute)
 	if v, _, _ := s.loginBegin("203.0.113.1", later); v != loginOK {
 		t.Fatalf("过了时间窗口应该恢复，得到 %v", v)
 	}

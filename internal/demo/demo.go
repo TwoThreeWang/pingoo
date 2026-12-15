@@ -135,9 +135,11 @@ func Refresh(ctx context.Context, st *store.Store, det *signals.Detector) (bool,
 	loc, _ := time.LoadLocation("Asia/Shanghai")
 	now := time.Now().In(loc)
 	yesterday := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc).AddDate(0, 0, -1)
-	var latest *time.Time
-	_ = st.Pool.QueryRow(ctx, `SELECT max(d.date) FROM ga_daily d JOIN sites s ON s.id = d.site_id WHERE s.user_id = $1`, uid).Scan(&latest)
-	if latest != nil && latest.Format("2006-01-02") >= yesterday.Format("2006-01-02") {
+	latest, err := st.LatestDemoDay(store.WithUser(ctx, uid))
+	if err != nil {
+		return false, err
+	}
+	if latest.Format(time.DateOnly) >= yesterday.Format(time.DateOnly) {
 		return false, nil
 	}
 	// 全部网站的洞察、全站周报不挂在某个网站下，要单独删；其余的跟着网站一起删
@@ -545,4 +547,13 @@ func ctrFor(pos float64) float64 {
 		return 0.012
 	}
 	return 0.004
+}
+
+// SampleSites 只返回演练所需的虚构名称和域名，不读取任何实例中的用户数据。
+func SampleSites() []store.Site {
+	sites := make([]store.Site, 0, len(specs))
+	for _, sp := range specs {
+		sites = append(sites, store.Site{Name: sp.name, Domain: sp.domain})
+	}
+	return sites
 }

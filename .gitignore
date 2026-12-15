@@ -3,6 +3,8 @@ bin/
 .env
 .env.*
 !.env.example
+!.env.selfhosted.example
+*.dump
 service-account*.json
 *.test
 coverage.*
