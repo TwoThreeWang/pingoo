@@ -276,7 +276,7 @@ func (f factLines) lookup(ref string) *briefFact {
 	return &f[n-1]
 }
 
-func brief[T any](ctx context.Context, c *llm.Client, lines factLines, task string, invalidReason func(T) string) (T, llm.Usage, bool, error) {
+func brief[T any](ctx context.Context, c *llm.Client, lines factLines, task string, validate func(*T) string) (T, llm.Usage, bool, error) {
 	var out T
 	var req strings.Builder
 	for i, line := range lines {
@@ -296,7 +296,7 @@ func brief[T any](ctx context.Context, c *llm.Client, lines factLines, task stri
 		}
 	}
 	if err == nil {
-		out, ok = parseOrRepairWith(ctx, c, &res, task, facts, invalidReason)
+		out, ok = parseOrRepairWith(ctx, c, &res, task, facts, validate)
 	}
 	if errors.Is(err, llm.ErrContentFilter) {
 		if c != nil && c.Log != nil {
@@ -317,15 +317,15 @@ func logClip(s string, maxRunes int) string {
 
 // Malformed output gets one retry using the allowlisted evidence and schema.
 func parseOrRepair[T any](ctx context.Context, c *llm.Client, res *llm.RunResult, format, facts string, valid func(T) bool) (T, bool) {
-	return parseOrRepairWith(ctx, c, res, format, facts, func(x T) string {
-		if valid(x) {
+	return parseOrRepairWith(ctx, c, res, format, facts, func(x *T) string {
+		if valid(*x) {
 			return ""
 		}
 		return "未通过校验"
 	})
 }
 
-func parseOrRepairWith[T any](ctx context.Context, c *llm.Client, res *llm.RunResult, format, facts string, invalidReason func(T) string) (T, bool) {
+func parseOrRepairWith[T any](ctx context.Context, c *llm.Client, res *llm.RunResult, format, facts string, validate func(*T) string) (T, bool) {
 	warn := func(stage, reason, finish, raw string, err error) {
 		if c == nil || c.Log == nil {
 			return
@@ -340,14 +340,20 @@ func parseOrRepairWith[T any](ctx context.Context, c *llm.Client, res *llm.RunRe
 		args = append(args, "raw", logClip(raw, 400))
 		c.Log.Warn("AI 输出未通过解析或校验", args...)
 	}
+	// 只给出固定的纠错指令，不把原文、校验日志或本地还原的对象发回模型。
+	hint := "上次回答不是可解析的 JSON。请只输出一个符合格式的 JSON 对象。"
 	check := func(stage, raw, finish string) (T, bool) {
 		var out T
 		if err := llm.ExtractJSON(raw, &out); err != nil {
 			warn(stage, "json", finish, raw, err)
 			return out, false
 		}
-		if reason := invalidReason(out); reason != "" {
+		if reason := validate(&out); reason != "" {
 			warn(stage, "valid", finish, raw, errors.New(reason))
+			hint = "上次回答缺少必填内容或格式不合规。请按要求重新生成。"
+			if _, insight := any(out).(InsightContent); insight {
+				hint = insightRepairHint(reason)
+			}
 			return out, false
 		}
 		return out, true
@@ -360,8 +366,8 @@ func parseOrRepairWith[T any](ctx context.Context, c *llm.Client, res *llm.RunRe
 		facts += "\n补充查询：\n" + strings.Join(res.ToolResults, "\n")
 	}
 	resp, err := c.Chat(ctx, llm.Request{Thinking: c.Light, MaxTokens: maxOutput, Messages: []llm.Message{
-		{Role: "system", Content: "把给定的统计证据整理成指定的 JSON 格式。严格保留 [[S1]]、[[P1]]、[[Q1]]、[[D1]] 等编号及原数字和百分比，不得编造数据或改写编号，区分事实和推测。只输出 JSON。"},
-		{Role: "user", Content: "格式要求：\n" + format + "\n\n已核实的证据：\n" + facts},
+		{Role: "system", Content: "把给定的统计证据整理成指定的 JSON 格式。只选择必要的指标，引用时保留原数值、单位和完整的 [[S1]]、[[P1]]、[[Q1]]、[[D1]] 等编号。不得编造数据或改写编号，区分事实和推测。只输出 JSON。"},
+		{Role: "user", Content: "格式要求：\n" + format + "\n\n已核实的证据：\n" + facts + "\n" + hint},
 	}})
 	if resp != nil {
 		res.Usage.Add(resp.Usage)

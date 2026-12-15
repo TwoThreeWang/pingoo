@@ -114,11 +114,11 @@ func (a *Agent) GenerateInsight(ctx context.Context, site *store.Site, r period.
 		b.finish(usage, true) // 正常落库结算后不会重复；异常、取消或失败时退回次数并记下真实 token 成本
 	}()
 	data := e.briefFacts(ctx, r)
-	task := insightPrompt
+	task := siteInsightPrompt
 	if site == nil {
-		task += "只写 headline 和 lede，点出最值得关注的网站及下一步，不写卡片和待办。"
+		task = overviewInsightPrompt
 	}
-	draft, u, ok, callErr := brief(ctx, c, data.lines, task, e.insightInvalidReason)
+	draft, u, ok, callErr := brief(ctx, c, data.lines, task, e.checkInsight(data, site == nil))
 	usage = u
 	fctx, fcancel := finishCtx(ctx)
 	defer fcancel()
@@ -311,7 +311,7 @@ func (a *Agent) StartDiagnosis(ctx context.Context, site store.Site, title, ques
 		var out DiagnosisResult
 		parsed := false
 		if err == nil {
-			out, parsed = parseOrRepairWith(ctx, c, res, diagnosisFormat, facts, func(x DiagnosisResult) string {
+			out, parsed = parseOrRepairWith(ctx, c, res, diagnosisFormat, facts, func(x *DiagnosisResult) string {
 				if x.Conclusion == "" {
 					return "conclusion 为空"
 				}

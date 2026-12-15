@@ -100,6 +100,66 @@ func TestInsightCopyValidation(t *testing.T) {
 	}
 }
 
+func TestOverviewCompactsLengthFailures(t *testing.T) {
+	e := toolEnv{sites: []store.Site{{Name: "主站"}, {Name: "分站"}}}
+	d := briefing{comparableSites: 2}
+	d.add("[[S1]] 和 [[S2]]")
+	x := InsightContent{
+		Headline: "2 个可比网站合计浏览量增长，[[S1]]贡献最大",
+		Lede:     "2 个可比网站合计浏览量增长，其中[[S1]]" + strings.Repeat("增长明显，", 20) + "贡献最大；[[S2]]浏览量下降，请核对来源。",
+	}
+	if reason := e.insightInvalidReason(x); !strings.Contains(reason, "字 > 100") || strings.Contains(reason, "数字超过") {
+		t.Fatalf("expected a length-only failure: %s", reason)
+	}
+	single := x
+	if reason := e.checkInsight(d, false)(&single); reason == "" || single.Lede != x.Lede {
+		t.Fatal("single-site content must not be compacted")
+	}
+	if reason := e.checkInsight(d, true)(&x); reason != "" || x.Lede != "[[S2]]浏览量下降，请核对来源。" {
+		t.Fatalf("length-only overview was not compacted: %+v %s", x, reason)
+	}
+	x.Headline = "2 个可比网站合计浏览量增长，[[S1]]" + strings.Repeat("甲", 14)
+	if reason := e.insightInvalidReason(x); !strings.Contains(reason, "字 > 30") {
+		t.Fatalf("expected an overlong headline: %s", reason)
+	}
+	if reason := e.checkInsight(d, true)(&x); reason != "" || !strings.HasPrefix(x.Headline, "可比网站合计") {
+		t.Fatalf("overlong headline was not compacted: %+v %s", x, reason)
+	}
+	x.Lede = strings.Repeat("长", 101)
+	if reason := e.checkInsight(d, true)(&x); !strings.Contains(reason, "字 > 100") {
+		t.Fatal("irreducible introduction bypassed validation")
+	}
+}
+
+func TestInsightPeriodAndTodoReferences(t *testing.T) {
+	e := toolEnv{sites: []store.Site{{Name: "S3 数据站"}}, labels: map[string]string{"[[P1]]": "首页", "[[P2]]": "未授权页面"}}
+	d := briefing{next: "核对来源"}
+	d.add("[[S1]] [[P1]]")
+	check := e.checkInsight(d, false)
+	for _, title := range []string{"今年 Q4 访客增长 8%", "Q1同比下降 4%", "D7 留存增长 3%", "[[S1]]流量上升"} {
+		if reason := check(&InsightContent{Headline: title, Lede: "对比访问来源。"}); reason != "" {
+			t.Errorf("%s: %s", title, reason)
+		}
+	}
+	for _, bad := range []string{"核查P1", "查看 S1", "核查Q1", "分析D7", "核查[[P2]]", "检查[[P1"} {
+		if reason := check(&InsightContent{Headline: bad, Lede: "查看来源。"}); !strings.Contains(reason, "对象编号") {
+			t.Errorf("accepted invalid title: %s", bad)
+		}
+		x := InsightContent{Headline: "流量上升", Lede: "查看来源。", Todos: []InsightTodo{{Text: bad}, {Text: "核查[[P1]]", Why: bad}}}
+		out := e.presentInsight(d, x, true)
+		if len(out.Todos) != 1 || out.Todos[0].Text != "核查首页" || out.Todos[0].Why != "" {
+			t.Errorf("unexpected todo for %q: %+v", bad, out.Todos)
+		}
+		x.Todos = x.Todos[:1]
+		if out := e.presentInsight(d, x, true); len(out.Todos) != 0 || out.Next != d.next {
+			t.Errorf("invalid todo should use the local suggestion: %+v", out)
+		}
+	}
+	if hint := insightRepairHint("未知规则：敏感内容"); hint == "" || strings.Contains(hint, "敏感内容") {
+		t.Errorf("unsafe or empty fallback hint: %q", hint)
+	}
+}
+
 func TestInsightPortfolio(t *testing.T) {
 	r := period.Resolve("today", time.Now(), time.UTC)
 	rows := []siteStats{{n: 1, r: r, c: 1, p: 1}, {n: 2, r: r, c: 1, p: 1}}
