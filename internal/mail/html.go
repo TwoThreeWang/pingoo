@@ -14,6 +14,7 @@ const siteName = "Pingoo"
 
 var tpl = template.Must(template.New("mail").Parse(digestTemplate + `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>{{.Title}} - {{.SiteName}}</title></head>` +
 	`<body style="font-family: sans-serif; line-height: 1.6; color: #333;"><div style="max-width: 600px; margin: 0 auto; padding: 20px;">` +
+	`{{if .Digest}}{{if .Digest.Preview}}<div style="display:none;max-height:0;overflow:hidden;mso-hide:all">{{.Digest.Preview}}</div>{{end}}{{end}}` +
 	`<h2 style="margin-top: 0; margin-bottom: 16px;">{{.Title}}</h2>` +
 	`<div>{{if .Digest}}{{template "digest" .Digest}}{{else}}{{.Content}}{{end}}</div>` +
 	`{{if .ActionURL}}<p><a href="{{.ActionURL}}" style="` + linkStyle + `">{{.ActionText}}</a></p>{{end}}` +

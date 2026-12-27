@@ -104,3 +104,22 @@ func TestReportRowStatusAndTotalAggregationWithGap(t *testing.T) {
 		t.Fatalf("duplicate GSCSite clicks should only be counted once: got clicks=%d prev=%d, want 190/95", totDup.Clicks, totDup.PrevClicks)
 	}
 }
+
+func TestReportNamesAndCitations(t *testing.T) {
+	rows := make([]ReportRow, 6)
+	rows[5].Name = "Moovie"
+	c := ReportContent{Title: "S6 拉动增长", Lede: "S6（（未知对象））", Stories: []Story{{Title: "[S6] 的变化", Body: "《走马上任》(S01E01) - 在线播放免费高清线路 - Moovie 影牛（E13、E14），/search 增长"}}, Next: []NextItem{{Text: "检查 S6", Why: "核对 E2"}}}
+	c.FormatLegacy(rows)
+	if c.Title != "Moovie 拉动增长" || c.Lede != "Moovie" || c.Stories[0].Body != "《走马上任》，站内搜索页 增长" || c.Next[0].Text != "检查 Moovie" {
+		t.Fatalf("旧报告还原失败 %+v", c)
+	}
+	fresh := ReportContent{Title: "S6 拉动增长", Stories: []Story{{Body: "[P1]和P2（E13、E14）", Basis: "E13"}}, Next: []NextItem{{Text: "检查 S6"}}}
+	refs := insightRefs{"[[S6]]": true, "[[P1]]": true, "[[P2]]": true}
+	if err := fresh.normalize(refs); err != "" || fresh.Title != "[[S6]] 拉动增长" || fresh.Stories[0].Body != "[[P1]]和[[P2]]" || fresh.Stories[0].Basis != "E13" || fresh.Next[0].Text != "检查 [[S6]]" {
+		t.Fatalf("生成报告还原失败 %+v", fresh)
+	}
+	fresh.Next[0].Why = "检查 S7"
+	if fresh.normalize(refs) == "" {
+		t.Fatal("应拒绝没有证据的编号")
+	}
+}

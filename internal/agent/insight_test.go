@@ -215,3 +215,29 @@ func TestInsightLocalPriority(t *testing.T) {
 		}
 	}
 }
+
+func TestInsightPageNames(t *testing.T) {
+	e := toolEnv{sites: []store.Site{{ID: 1, Name: "Moovie"}}, refs: map[entity]string{}, values: map[string]entity{}, labels: map[string]string{}}
+	home := e.member(1, "pages", "/")
+	search := e.member(1, "pages", "/search")
+	const title = "Moovie 影牛 - 发现你的下一部电影"
+	e.labels[home] = title
+	var d briefing
+	d.finding(home+" 浏览量增长 156%", home+" 浏览量增长 156%", InsightItem{Path: "/", Title: home}, 10)
+	d.finding(search+" 浏览量增长 78%", search+" 浏览量增长 78%", InsightItem{Path: "/search", Title: search}, 9)
+	out := e.presentInsight(d, InsightContent{
+		Headline: "浏览量增长", Lede: home + "和" + search + "贡献了六成增量。",
+		Items: []InsightItem{{Evidence: "E1"}, {Evidence: "E2"}},
+	}, true)
+	if out.Lede != "首页和站内搜索页贡献了六成增量。" || len(out.Items) != 2 || out.Items[0].Title != title || out.Items[0].PageName != "首页" || !strings.Contains(out.Details[0], title) {
+		t.Fatalf("unexpected page labels: %+v", out)
+	}
+	out.Lede = title + "和/search贡献了六成增量。"
+	for i := range out.Items {
+		out.Items[i].PageName = ""
+	}
+	out.FormatPageNames()
+	if out.Lede != "首页和站内搜索页贡献了六成增量。" {
+		t.Fatal(out.Lede)
+	}
+}

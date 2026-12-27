@@ -22,8 +22,8 @@
 <section class="wrap launch">
   <div class="launch-text">
     <div class="story-kicker">PINGOO　/　开源 · 支持自部署</div>
-    <h1 class="headline">网站发生了什么？<br>下一步<span>做什么？</span></h1>
-    <p>把 Google Analytics 和 Search Console 放在一起看。每天找出流量下滑的页面、值得优化的搜索词和广告收入变化，让 AI 帮你排出轻重缓急。</p>
+    <h1 class="headline">每天一封早报，<br><span>看住所有网站</span></h1>
+    <p>一个人维护多个网站，先看哪个站的流量变了、哪些页面值得改。点开早报，直接对照上周同一天的数据。接入 Google Analytics 或 Search Console 就能开始。</p>
     {{template "start-actions" .}}
     <div class="allowance">{{$free := $d.Plans.Get "free"}}{{$free.Name}}可连接 {{$free.Sites}} 个网站 · {{aiAllowance $free.MonthlyCalls}}{{if $free.Digest}} · 每日邮件简报{{end}}</div>
     <a class="tlink" href="#self-host">在自己的服务器上运行 ↘</a>
@@ -41,10 +41,10 @@
 {{if or $.HasDemo (and $.User $.User.Demo)}}<form action="/demo" method="post"><input type="hidden" name="scene" value="{{$item.ID}}"><button class="tlink">体验这个场景 →</button></form>{{else}}<a class="tlink" href="/guide">了解如何连接网站 →</a>{{end}}</div>
 </details>{{end}}</div>
 </section>
-<section class="wrap landing-story story-pair"><div><div class="story-kicker">02　/　AI 洞察</div><h2>知道先改什么，也能查看依据</h2><p>从一条提醒进入诊断，查看涉及的网站、页面、搜索词和统计日期。点开证据核对数字，再把要做的事情记进待办。</p>
+<section class="wrap landing-story story-pair"><div><div class="story-kicker">02　/　AI 洞察</div><h2>知道先改什么，也能查看依据</h2><p>从提醒进入诊断，核对页面、搜索词和日期。把报告里的建议加入待办，回到概览就能继续处理。</p>
 {{if or .HasDemo (and .User .User.Demo)}}<form action="/demo" method="post"><button name="scene" value="chat" class="btn">打开示例问答 →</button></form>{{end}}</div>
 <a data-zoom class="paper" href="/static/learn/insight.jpg?v={{.Asset}}"><img loading="lazy" src="/static/learn/insight.jpg?v={{.Asset}}" alt="单站洞察与建议，使用模拟数据"></a></section>
-<section class="wrap landing-story story-pair reverse"><div><div class="story-kicker">03　/　每日早报</div><h2>早上打开邮箱，先看变化最大的站</h2><p>把昨天与上周同一天对照，列出相关页面、搜索点击和已有提醒。数据还没到时会标出日期。每日邮件简报不占 AI 次数。</p>
+<section class="wrap landing-story story-pair reverse"><div><div class="story-kicker">03　/　每日早报</div><h2>早上打开邮箱，先看哪个站值得查</h2><p>把昨天与上周同一天对照，列出相关页面、搜索点击和已有提醒。数据还没到时会标出日期。每日邮件简报不占 AI 次数。</p>
 <a class="tlink" href="/static/learn/mail.jpg?v={{.Asset}}" target="_blank" rel="noopener">放大阅读整封示例邮件 ↗</a></div>
 <a class="paper letter" data-zoom href="/static/learn/mail.jpg?v={{.Asset}}"><img loading="lazy" src="/static/learn/mail.jpg?v={{.Asset}}" alt="按演示站点数据生成的每日早报"></a></section>
 <section class="wrap landing-story"><div class="story-kicker">04　/　三步开始</div><h2>连接第一个网站</h2>

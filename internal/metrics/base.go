@@ -557,9 +557,13 @@ func (m *Svc) VisitorSeries(ctx context.Context, site store.Site, r period.Range
 			n = r.NowHour + 1
 		}
 		s := Series{}
+		prevLabel := "昨天"
+		if !r.Live {
+			prevLabel = period.MD(r.PrevStart)
+		}
 		for h := 0; h < n; h++ {
 			s.Labels = append(s.Labels, fmt.Sprintf("%s %02d:00", r.Label, h))
-			s.PrevLabels = append(s.PrevLabels, fmt.Sprintf("%s %02d:00", map[bool]string{true: "昨天", false: "前天"}[r.Live], h))
+			s.PrevLabels = append(s.PrevLabels, fmt.Sprintf("%s %02d:00", prevLabel, h))
 		}
 		if r.Live {
 			s.Cur = m.liveTodayHours(ctx, site, n)

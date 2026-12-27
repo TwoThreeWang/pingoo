@@ -67,7 +67,7 @@
       {{range .Models}}<option value="{{.ID}}" {{if eq .ID $.ModelID}}selected{{end}}>{{.Name}}{{if .IsDefault}}（默认）{{end}}</option>{{end}}
     </select>
     <span class="hint">洞察、诊断、问答和报告都用这个模型。</span></div>
-  <label class="toggle"><input type="checkbox" class="sw" name="auto_ai" {{if .AutoAI}}checked{{end}}><span class="tx"><b>每天自动生成 AI 内容</b><span>每天同步完自动给每个网站写“近 7 天”的洞察，并按「报告」里的设置生成周报、月报{{if not .Unlimited}}（会计入每月 AI 次数）{{end}}。关掉后只在你点“生成”时才使用。超过 3 天没打开 Pingoo 时洞察先不提前写，你回来打开页面时当场生成；报告不受影响。</span></span></label>
+  <label class="toggle"><input type="checkbox" class="sw" name="auto_ai" {{if .AutoAI}}checked{{end}}><span class="tx"><b>每天自动生成 AI 内容</b><span>每天同步完自动给每个网站写“昨天”的洞察，并按「报告」里的设置生成周报、月报{{if not .Unlimited}}（会计入每月 AI 次数）{{end}}。关掉后只在你点“生成”时才使用。超过 3 天没打开 Pingoo 时洞察先不提前写，你回来打开页面时当场生成；报告不受影响。</span></span></label>
   <div class="foot-save" style="border:0;padding-top:4px;justify-content:flex-start"><button class="btn dark" type="submit">保存</button></div>
 </form>
 {{else}}<p class="note">平台还没有可用的 AI 模型，等管理员配置好就能用了。</p>{{end}}
@@ -92,6 +92,7 @@
 {{else if eq .GSC.Status "error"}}<span class="st">{{icon "warn"}}Search Console 同步失败</span>
 {{else if or (and .Site.GAProperty (eq .GA.Status "pending")) (and .Site.GSCSite (eq .GSC.Status "pending"))}}<span class="st">{{icon "pending"}}等待首次同步</span>
 {{else if not .Site.GSCSite}}<span class="st">{{icon "good"}}GA 已同步 · 未连接 Search Console</span>
+{{else if not .Site.GAProperty}}<span class="st">{{icon "good"}}Search Console 已同步</span>
 {{else}}<span class="st">{{icon "good"}}正常</span>{{end}}
 {{end}}
 
@@ -254,11 +255,13 @@
 
 {{define "admin-activity"}}{{$a := .A}}
 <div>
+  {{if $a.SyncErrors}}<p class="notice" role="status">当前有 {{$a.SyncErrors}} 个网站同步失败，涉及 {{$a.SyncUsers}} 个账号。</p>{{end}}
   <div class="big3">
     <div><div class="k">活跃用户 · 24 小时</div><div class="n">{{num (index $a.Active 0)}}</div><div class="note" style="margin:2px 0 0">7 天 {{num (index $a.Active 1)}} · 30 天 {{num (index $a.Active 2)}}</div></div>
     <div><div class="k">新注册 · 24 小时</div><div class="n">{{num (index $a.Signups 0)}}</div><div class="note" style="margin:2px 0 0">7 天 {{num (index $a.Signups 1)}} · 30 天 {{num (index $a.Signups 2)}}</div></div>
     <div><div class="k">付费用户</div><div class="n">{{num $a.Paid}}</div><div class="note" style="margin:2px 0 0">套餐还在有效期内</div></div>
   </div>
+  <p class="note">过去 30 天注册的 {{num (index $a.Signups 2)}} 位用户中，{{num $a.Connected}} 位已同步至少一个网站。</p>
   <div class="tbl-wrap"><table class="tbl">
     <tr><th class="l">AI 功能</th><th>24 小时</th><th>7 天</th><th>30 天</th><th>30 天用过的人</th></tr>
     {{range $a.AI}}<tr><td class="l">{{ledgerKind .Kind}}</td><td class="tnum">{{num (index .Count 0)}}</td><td class="tnum">{{num (index .Count 1)}}</td><td class="tnum">{{num (index .Count 2)}}</td><td class="tnum">{{num .Users}}</td></tr>{{end}}

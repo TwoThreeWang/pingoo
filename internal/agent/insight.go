@@ -18,18 +18,18 @@ import (
 const insightPrompt = `给站长写中文洞察。标题和正文引用对象时都要原样复制证据里的完整编号（包括双层方括号，如 [[S1]]）。区分事实和推测。数据覆盖不全、同步滞后或低基数会影响判断时要说明。访客增量不等于新增用户，搜索点击不等于访客，峰值日不能代表整周。没有明显变化时说明依据，不凑数字或建议。`
 
 const overviewInsightPrompt = insightPrompt + `
-这是首页概览。让站长一眼看出整体变化、哪个站影响最大、下一步先查什么。
-标题约 20～30 字，用一句话说最重要的变化。若整体增长但个别站点下滑明显，可以点出这一反差。把具体总量、各站贡献和操作建议留给正文。
-正文通常约 120～180 字，分两段，用 JSON 的 \n\n 分隔。第一段概括可比网站的整体趋势，点出对增减贡献最大的站点及依据。第二段聚焦最值得关注的异常，说明影响，给出一项优先核查的动作和判断方法。若只有一个站点或没有明显异常，按实际情况简写。
-通常选 4～6 个有判断价值的数字，按需增减。同一指标一般选变化幅度或前后值，避免重复标题或逐站罗列。注明指标属于合计还是单站。日期已在页面显示，比较时用“较上期”等简短表述，统计窗口不同时再说明日期。
-用网站编号指明站点。具体页面和搜索词留在“查看详细数据依据”，正文概括为“浏览量下滑的页面”“排名下降的搜索词”等有证据支持的描述，避免列出页面和搜索词编号。
-只输出以下两个字段的 JSON：
-{"headline":"最重要的变化","lede":"整体趋势与主要贡献\n\n重点异常与核查建议"}`
+你在给每天看自己网站的站长写首页简报。旁边的图表已经展示了日期、访客总数和涨跌幅，下面可以展开看每个数字。站长想听你说，什么变化值得留意，为什么，接下来怎么看。
+先在心里选一件事。优先看可比站点的访客变化，辨别整体升降主要来自哪个站，或是否掩盖了某个站的明显下滑。浏览量、搜索或收入有更值得关注的变化时，直接点明指标。别把浏览量当成访客。
+标题用一句自然的话给出判断，点明站点和变化。正文先解释影响，再说怎么核实。需要说明核查方法时分两段，段落之间用 JSON 的 \n\n 分隔。情况简单时一段就够。像给熟悉网站的同事留言。省掉日期、总量、前后数值和逐站对比。只有数字能改变判断时才写，比如“这几篇文章此前带来了近一半的搜索点击”。同一个数字只说一次。
+有疑点时给一个有针对性的检查方法，说清不同结果意味着什么。数据平稳时简短交代依据即可。数据缺失影响判断时说明缺什么、哪些结论要等数据齐了再下。不同时间窗口要说清楚。单期数据不能证明趋势，没有逐日证据就别说持续下滑。具体页面和搜索词留在展开的依据里。
+写法示例，假设某个站贡献了几乎全部访客降幅：
+{"headline":"这次访客下滑主要集中在[[S1]]","lede":"其他站的变化对整体影响很小。\n\n先对比[[S1]]的流量来源，看看是某个渠道少了人，还是各渠道都在下滑。"}
+示例只示范写法。根据本次证据独立判断，使用本次的站点编号。只输出 headline 和 lede 两个字段的 JSON。`
 
 const siteInsightPrompt = insightPrompt + `
-标题用一句话点明最重要的变化，可以带上关键数字。正文讲清影响、证据和下一步。数据丰富时通常写两三段、约 150～250 字，段落之间用 JSON 的 \n 分隔。篇幅随证据调整，情况简单就短写，多个变化相互影响时可以展开。
-用数字说明变化的方向和规模。重要变化可以同时给出本期值、对比期值和增减幅度，必要时补充影响范围。避免逐行复述报表。核查建议要说明查看什么、怎么判断。
-结合来源、页面、搜索词或广告数据说明哪些变化影响了这个网站，以及还有哪些原因需要核实。只输出 JSON：
+这是单站页面，站名、日期、对比期和详细数字已经单独展示。标题用一句话点明最重要的变化，省略站名、日期和页面名称。正文先说变化集中在哪些渠道或页面，再说为什么值得留意、怎么核实。需要分段时用 JSON 的 \n\n 分隔。
+保留能说明影响大小的数字，例如“新增浏览有六成集中在两个页面”。详细数值留给卡片和数据依据。渠道带来的访问和页面浏览量分开说。只说明会影响本次判断的数据限制，省略通用统计注意事项。
+结合来源、页面、搜索词或广告数据说明哪些变化影响了这个网站，以及还有哪些原因需要核实。正文提到的重点页面优先选入 items，方便站长查看完整标题和路径。只输出 JSON：
 {"headline":"本期最重要的结论","lede":"关键变化、影响和核查建议","items":[{"title":"值得关注的变化","evidence":"E3"}],"todos":[{"text":"优先核查的事","why":"用哪些指标验证"}]}。items 选最有用的几条，只引用标为可展开的证据编号，系统会自动附上对应说明。待办只选最优先的一件。`
 
 type briefing struct {
@@ -137,9 +137,9 @@ func (d *briefing) describeTraffic(cur, prev metrics.Totals, live bool) {
 	} else if views && !visits {
 		d.lede = "浏览量" + changeText(cur.PV, prev.PV, "次") + "。"
 	}
-	if !live && cur.Users > 0 && prev.Users > 0 && !cur.Approx && !prev.Approx {
-		now, was := float64(cur.PV)/float64(cur.Users), float64(prev.PV)/float64(prev.Users)
-		if math.Abs(now-was) >= 0.1 {
+	if !live {
+		now, was, ok := d.browsingDepth(cur, prev)
+		if ok && math.Abs(now-was) >= 0.1 {
 			change := "多"
 			if now < was {
 				change = "少"
@@ -154,12 +154,22 @@ func (d *briefing) describeTraffic(cur, prev metrics.Totals, live bool) {
 				d.headline = "访客减少了，但平均每人浏览的页面更多了"
 			}
 			d.lede += fmt.Sprintf("平均每位访客%s看了约 %.1f 页。", change, math.Abs(now-was))
-			d.add(fmt.Sprintf("人均浏览页数：%.2f，上期 %.2f", now, was))
 		}
 	}
 	if visits || views {
 		d.next, d.section = "对比各渠道的访问次数，看看流量变化主要来自哪里。", "sources"
 	}
+}
+
+func (d *briefing) browsingDepth(cur, prev metrics.Totals) (float64, float64, bool) {
+	if cur.Users <= 0 || prev.Users <= 0 || cur.Approx || prev.Approx {
+		return 0, 0, false
+	}
+	now, was := float64(cur.PV)/float64(cur.Users), float64(prev.PV)/float64(prev.Users)
+	if math.Abs(now-was) >= 0.1 {
+		d.add(fmt.Sprintf("人均浏览页数：%.2f，上期 %.2f", now, was))
+	}
+	return now, was, true
 }
 
 // rows is sorted by absolute impact. Live comparisons use visitors per
@@ -223,6 +233,10 @@ func (d *briefing) portfolio(rows []siteStats) {
 }
 
 func (e *toolEnv) briefFacts(ctx context.Context, r period.Range) briefing {
+	return e.collectFacts(ctx, r, false)
+}
+
+func (e *toolEnv) collectFacts(ctx context.Context, r period.Range, report bool) briefing {
 	d := briefing{headline: "暂无可分析的网站", lede: "连接网站并同步数据后即可查看变化。"}
 	var rows []siteStats
 	for i, s := range e.sites {
@@ -243,8 +257,15 @@ func (e *toolEnv) briefFacts(ctx context.Context, r period.Range) briefing {
 		}
 		d.add(header)
 		if !x.gscOnly {
-			for _, line := range trafficLines(x.r, x.cur, x.prev, x.c, x.p, nil) {
+			var topics []string
+			if report {
+				topics = []string{"visitors", "pages", "sessions", "engagement"}
+			}
+			for _, line := range trafficLines(x.r, x.cur, x.prev, x.c, x.p, topics) {
 				d.add(line)
+			}
+			if report && len(rows) > 1 && x.comparable() {
+				d.browsingDepth(x.cur, x.prev)
 			}
 			if len(rows) == 1 {
 				d.summary(x)
@@ -257,21 +278,23 @@ func (e *toolEnv) briefFacts(ctx context.Context, r period.Range) briefing {
 			d.lede = "下方是 Search Console 搜索表现。接入 Google Analytics 后可查看访客和浏览量分析。"
 		}
 		if !x.r.Hourly {
-			e.searchEvidence(ctx, &d, s, x.r, rank < 2)
+			e.searchEvidence(ctx, &d, s, x.r, rank < 2, report)
+			if len(rows) == 1 || report {
+				e.channelEvidence(ctx, &d, s, x.r, report)
+			}
 			if len(rows) == 1 {
-				e.channelEvidence(ctx, &d, s, x.r)
 				e.searchOpportunities(ctx, &d, s, x.r)
 			}
 		}
-		if rank < 2 {
-			e.highlights(ctx, &d, x)
+		if rank < 2 || report {
+			e.collectHighlights(ctx, &d, x, report)
 		}
 	}
 	return d
 }
 
 // channelEvidence 为单站洞察补充渠道结构与对比变化（只包含标准渠道名称，不含站点和路径隐私；对比期不完整时不作增长比较）。
-func (e *toolEnv) channelEvidence(ctx context.Context, d *briefing, s store.Site, r period.Range) {
+func (e *toolEnv) channelEvidence(ctx context.Context, d *briefing, s store.Site, r period.Range, report bool) {
 	if e.a == nil || e.a.M == nil {
 		return
 	}
@@ -285,6 +308,11 @@ func (e *toolEnv) channelEvidence(ctx context.Context, d *briefing, s store.Site
 	}
 	pd := period.DaysBetween(r.PrevStart, r.PrevEnd) + 1
 	comparable := c >= r.Days && p >= pd
+	if report && comparable {
+		slices.SortStableFunc(rows, func(a, b metrics.SourceRow) int {
+			return absDelta(b.Sessions, b.Prev) - absDelta(a.Sessions, a.Prev)
+		})
+	}
 	for _, x := range topN(rows, 3) {
 		if x.Sessions < 20 && (!comparable || x.Prev < 20) {
 			continue
@@ -296,10 +324,14 @@ func (e *toolEnv) channelEvidence(ctx context.Context, d *briefing, s store.Site
 			line = fmt.Sprintf("渠道 %s：本期会话 %s（覆盖 %d/%d 天，对比期覆盖 %d/%d 天，无法完整比较）",
 				x.Name, amount(x.Sessions, "次"), c, r.Days, p, pd)
 		}
-		if x.EngRate > 0 {
+		if x.EngRate > 0 || (report && x.Sessions > 0) {
 			line += fmt.Sprintf("，认真阅读 %.0f%%", x.EngRate*100)
 		}
-		d.add(line)
+		if report {
+			d.finding(line, line, InsightItem{Section: "sources"}, 0)
+		} else {
+			d.add(line)
+		}
 	}
 }
 
@@ -336,16 +368,22 @@ func (e *toolEnv) searchOpportunities(ctx context.Context, d *briefing, s store.
 
 const maxSearchPriority = 80
 
-func (e *toolEnv) searchEvidence(ctx context.Context, d *briefing, s store.Site, r period.Range, detail bool) {
+func (e *toolEnv) searchEvidence(ctx context.Context, d *briefing, s store.Site, r period.Range, detail, report bool) {
 	cr, latest, ok := e.a.M.SearchRange(ctx, s, r)
 	if !ok {
+		if r.Compare == period.CompareWeek && s.GSCSite != "" {
+			d.add("本期搜索数据尚未同步，无法比较搜索点击")
+		}
 		return
 	}
 	through := r.ClampEnd(latest).End
-	cur, prev := e.a.M.ExactSearchTotals(ctx, s.ID, cr)
+	if report {
+		cr = r
+	}
+	cur, prev, imp, prevImp := e.a.M.ExactSearchCounts(ctx, s.ID, cr)
 	c, p := e.coverage(ctx, s.ID, "gsc_daily", cr)
 	pd := period.DaysBetween(cr.PrevStart, cr.PrevEnd) + 1
-	if !through.Equal(r.End) {
+	if !report && !through.Equal(r.End) {
 		d.add(fmt.Sprintf("搜索数据仅同步至 %s（%s）", period.MD(through), rangeText(cr)))
 	}
 	line := measured("Google 搜索点击", float64(cur), float64(prev), c, p, cr, "count")
@@ -353,13 +391,19 @@ func (e *toolEnv) searchEvidence(ctx context.Context, d *briefing, s store.Site,
 		d.add(line)
 		return
 	}
+	if report {
+		line += "，" + measured("曝光", float64(imp), float64(prevImp), c, p, cr, "count")
+		if imp > 0 && prevImp > 0 {
+			line += fmt.Sprintf("，点击率 %.2f%%，上期 %.2f%%", 100*float64(cur)/float64(imp), 100*float64(prev)/float64(prevImp))
+		}
+	}
 	if significant(cur, prev) {
 		title := "Google 搜索带来的点击增加了"
 		if cur < prev {
 			title = "Google 搜索点击有所回落"
 		}
 		body := "搜索点击" + changeText(cur, prev, "次") + "。"
-		if !through.Equal(r.End) {
+		if !report && !through.Equal(r.End) {
 			body = "截至 " + period.MD(through) + "，" + body
 		}
 		d.finding(line, line, InsightItem{Type: itemType2(float64(cur), float64(prev)), Section: "search", Title: title, Evidence: body}, min(maxSearchPriority, absDelta(cur, prev)))
@@ -401,11 +445,15 @@ func alertPriority(kind string) int {
 }
 
 func (e *toolEnv) highlights(ctx context.Context, d *briefing, x siteStats) {
+	e.collectHighlights(ctx, d, x, false)
+}
+
+func (e *toolEnv) collectHighlights(ctx context.Context, d *briefing, x siteStats, report bool) {
 	s := e.sites[x.n-1]
 	r := x.r
 	var pages []metrics.PageChange
 	var paths []string
-	if !r.Hourly && x.comparable() && r.Compare == "" && e.a.M.Comparable(ctx, s.ID, "ga_daily_pages", r) {
+	if !r.Hourly && x.comparable() && (r.Compare == "" || r.Compare == period.CompareWeek) && e.a.M.Comparable(ctx, s.ID, "ga_daily_pages", r) {
 		rows, _ := e.a.M.PageChanges(ctx, s, r)
 		for _, row := range rows {
 			// Tiny swings on a large site are rarely useful, even at 100%.
@@ -425,6 +473,9 @@ func (e *toolEnv) highlights(ctx context.Context, d *briefing, x siteStats) {
 	})
 	var alerts []store.Signal
 	for _, sig := range sigs {
+		if report && r.Days == 1 && strings.HasPrefix(sig.Kind, "page_") {
+			continue
+		}
 		if path, _ := sig.Evidence["path"].(string); path != "" {
 			if strings.HasPrefix(sig.Kind, "page_") && slices.Contains(paths, path) {
 				continue
@@ -620,6 +671,52 @@ func insightRepairHint(reason string) string {
 	return strings.Join(hints, "")
 }
 
+// InsightPageName 用于叙述和卡片标题。详细依据保留原始页面标题。
+func InsightPageName(path, title string) string {
+	switch path {
+	case "/":
+		return "首页"
+	case "/search", "/search/":
+		return "站内搜索页"
+	case "/discover", "/discover/":
+		return "发现页"
+	}
+	if strings.HasPrefix(title, "《") {
+		if name, _, ok := strings.Cut(title, "》"); ok {
+			return name + "》"
+		}
+	}
+	if title == "" {
+		return path
+	}
+	return title
+}
+
+func (e *toolEnv) insightCopy(text string) string {
+	return refPattern.ReplaceAllStringFunc(text, func(ref string) string {
+		label := e.display(ref)
+		if x, ok := e.values[ref]; ok && x.kind == "P" {
+			return InsightPageName(x.value, label)
+		}
+		return label
+	})
+}
+
+// 老缓存中正文已还原为完整标题，只替换能从卡片确认的页面名称。
+func (c *InsightContent) FormatPageNames() {
+	for i := range c.Items {
+		item := &c.Items[i]
+		if item.Path == "" || item.PageName != "" {
+			continue
+		}
+		item.PageName = InsightPageName(item.Path, item.Title)
+		if item.Title != "" && item.Title != "/" && item.Title != item.PageName {
+			c.Headline = strings.ReplaceAll(c.Headline, item.Title, item.PageName)
+			c.Lede = strings.ReplaceAll(c.Lede, item.Title, item.PageName)
+		}
+	}
+}
+
 // 卡片的证据、链接和诊断目标始终来自本地统计。
 func (e *toolEnv) presentInsight(d briefing, draft InsightContent, single bool) InsightContent {
 	out := InsightContent{Headline: d.headline, Lede: d.lede}
@@ -627,8 +724,8 @@ func (e *toolEnv) presentInsight(d briefing, draft InsightContent, single bool) 
 	if refs.validate(&draft) == "" {
 		out.Headline, out.Lede = draft.Headline, draft.Lede
 	}
-	out.Headline = e.display(out.Headline)
-	out.Lede = e.display(out.Lede)
+	out.Headline = e.insightCopy(out.Headline)
+	out.Lede = e.insightCopy(out.Lede)
 	for _, f := range d.lines {
 		detail := f.detail
 		if f.card.SignalID == 0 {
@@ -652,6 +749,9 @@ func (e *toolEnv) presentInsight(d briefing, draft InsightContent, single bool) 
 			}
 		}
 		card.Title = e.display(card.Title)
+		if card.Path != "" {
+			card.PageName = InsightPageName(card.Path, card.Title)
+		}
 		out.Items = append(out.Items, card)
 	}
 	for i := range d.lines {

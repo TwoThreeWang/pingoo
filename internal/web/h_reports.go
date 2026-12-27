@@ -26,6 +26,8 @@ type reportsData struct {
 	Scope      string
 	Kind       string
 	NextWeekly time.Time
+	AutoAI     bool
+	MonthlyOn  bool
 	AIReady    bool
 	AIMsg      string
 	Weekly     [2]time.Time
@@ -37,6 +39,7 @@ func toItem(rp store.Report) reportItem {
 	it := reportItem{R: rp, Month: rp.PeriodEnd.Format("2006 年 1 月"), Running: rp.Status == "running"}
 	_ = json.Unmarshal(rp.Content, &it.C)
 	_ = json.Unmarshal(rp.Snapshot, &it.Snap)
+	it.C.FormatLegacy(it.Snap.Rows)
 	switch rp.Kind {
 	case "weekly":
 		_, w := rp.PeriodStart.ISOWeek()
@@ -65,7 +68,7 @@ func (s *Server) reportsPage(w http.ResponseWriter, r *http.Request) {
 	default:
 		filter, _ = strconv.ParseInt(d.Scope, 10, 64)
 	}
-	if d.Kind != "weekly" && d.Kind != "monthly" {
+	if d.Kind != "weekly" && d.Kind != "monthly" && d.Kind != "custom" {
 		d.Kind = ""
 	}
 	reps, err := s.Store.Reports(ctx, filter, d.Kind, 200)
@@ -91,7 +94,9 @@ func (s *Server) reportsPage(w http.ResponseWriter, r *http.Request) {
 	d.Monthly = [2]time.Time{a, b}
 	_, sunday := agent.WeeklyPeriod(now.AddDate(0, 0, 7))
 	d.ThisWeek = [2]time.Time{sunday.AddDate(0, 0, -6), time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc).AddDate(0, 0, -1)}
-	if rs.Weekly {
+	d.AutoAI = currentUser(r) != nil && currentUser(r).AutoAI
+	d.MonthlyOn = d.AutoAI && rs.Monthly
+	if d.AutoAI && rs.Weekly {
 		d.NextWeekly = d.Weekly[1].AddDate(0, 0, 8).Add(5 * time.Hour)
 	}
 	if isHX(r) && r.URL.Query().Get("partial") == "list" {
@@ -99,6 +104,26 @@ func (s *Server) reportsPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.page(w, r, "reports", "报告", "reports", d)
+}
+
+func (s *Server) reportFromInsight(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	start, end, err := s.Store.OverviewInsightPeriod(ctx, pathID(r))
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	id, err := s.Agent.StartOverviewReport(ctx, start, end, s.Store.ReportSettings(ctx).Detail)
+	if err != nil {
+		if isHX(r) {
+			toast(w, "没能开始生成："+err.Error())
+			w.WriteHeader(http.StatusNoContent)
+		} else {
+			http.Error(w, "没能开始生成："+err.Error(), http.StatusConflict)
+		}
+		return
+	}
+	redirect(w, r, "/reports/"+strconv.FormatInt(id, 10))
 }
 
 func (s *Server) reportGenerate(w http.ResponseWriter, r *http.Request) {
@@ -110,11 +135,30 @@ func (s *Server) reportGenerate(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().In(loc)
 	kind := r.FormValue("kind")
+	retryID := formID(r, "report_id")
+	var sid *int64
+	if id := formID(r, "site"); id > 0 {
+		sid = &id
+	}
 	var start, end time.Time
 	switch kind {
 	case "monthly":
 		start, end = agent.MonthlyPeriod(now)
 	case "custom":
+		if retryID > 0 {
+			rp, err := s.Store.Report(ctx, retryID)
+			if err != nil {
+				s.fail(w, r, err)
+				return
+			}
+			if rp.Kind != "custom" {
+				s.notFound(w, r)
+				return
+			}
+			sid = rp.SiteID
+			start, end = rp.PeriodStart, rp.PeriodEnd
+			break
+		}
 		_, sunday := agent.WeeklyPeriod(now.AddDate(0, 0, 7))
 		start = sunday.AddDate(0, 0, -6)
 		end = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc).AddDate(0, 0, -1)
@@ -126,17 +170,18 @@ func (s *Server) reportGenerate(w http.ResponseWriter, r *http.Request) {
 		kind = "weekly"
 		start, end = agent.WeeklyPeriod(now)
 	}
-	var sid *int64
-	if id := formID(r, "site"); id > 0 {
-		sid = &id
-	}
-	if _, err := s.Agent.StartReport(ctx, sid, kind, start, end, rs.Detail); err != nil {
+	id, err := s.Agent.StartReport(ctx, sid, kind, start, end, rs.Detail)
+	if err != nil {
 		if !isHX(r) { // 普通表单提交（没有 JS）：至少回到报告列表，不留一张空白页
 			redirect(w, r, "/reports")
 			return
 		}
 		toast(w, "没能开始生成："+err.Error())
 		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if kind == "custom" && retryID > 0 {
+		redirect(w, r, "/reports/"+strconv.FormatInt(id, 10))
 		return
 	}
 	toast(w, "开始生成，大约需要 30 秒")
@@ -157,6 +202,11 @@ func (s *Server) reportPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	v := reportView{reportItem: toItem(rp), Range: period.Custom(rp.PeriodStart, rp.PeriodEnd)}
+	v.Range.Key = period.CustomKey(rp.PeriodStart, rp.PeriodEnd)
+	v.Range.IsCustom = true
+	if v.Range.Days == 1 && v.Snap.PrevStart == period.D(rp.PeriodStart.AddDate(0, 0, -7)) {
+		v.Range = v.Range.WithCompare(period.CompareWeek)
+	}
 	v.Total = v.Snap.Total
 	v.SiteNames = map[string]int64{}
 	for _, row := range v.Snap.Rows {

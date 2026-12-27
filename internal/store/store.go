@@ -599,7 +599,8 @@ func (s *Store) SyncState(ctx context.Context, siteID int64, source string) (Syn
 }
 
 func (s *Store) SyncStates(ctx context.Context) (map[int64]map[string]SyncState, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT site_id,source,backfilled_from,last_synced_date,status,progress,last_error,updated_at FROM sync_state`)
+	rows, err := s.Pool.Query(ctx, `SELECT site_id,source,backfilled_from,last_synced_date,status,progress,last_error,updated_at
+		FROM sync_state WHERE $1=0 OR site_id IN (SELECT id FROM sites WHERE user_id=$1)`, UserID(ctx))
 	if err != nil {
 		return nil, err
 	}

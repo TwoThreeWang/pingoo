@@ -16,6 +16,7 @@ import (
 // ========== 洞察 ==========
 
 type InsightItem struct {
+	PageName string `json:"page_name,omitempty"`
 	Type     string `json:"type"` // good / warn / chance
 	Title    string `json:"title"`
 	Evidence string `json:"evidence"`
@@ -51,10 +52,10 @@ const InsightTTL = 20 * time.Hour
 // 不设上限就会每天白跑；避免重复请求。
 const InsightMaxFails = 3
 
-// DefaultInsightRange 返回会自动生成洞察的时间范围：全部网站和网站详情都是近 7 天（页面默认打开的范围）。
+// DefaultInsightRange 返回概览和网站详情默认自动生成洞察的时间范围。
 // 其他时间范围只在站长点“生成洞察”时生成，避免切换范围就花 token。
 func DefaultInsightRange(site *store.Site) string {
-	return "d7"
+	return "yesterday"
 }
 
 // InsightKey 是“这份洞察正在生成”的标记：网站洞察按网站区分，全部网站的简报按用户区分。
@@ -113,7 +114,7 @@ func (a *Agent) GenerateInsight(ctx context.Context, site *store.Site, r period.
 		}
 		b.finish(usage, true) // 正常落库结算后不会重复；异常、取消或失败时退回次数并记下真实 token 成本
 	}()
-	data := e.briefFacts(ctx, r)
+	data := e.briefFacts(ctx, r.Daily())
 	task := siteInsightPrompt
 	if site == nil {
 		task = overviewInsightPrompt

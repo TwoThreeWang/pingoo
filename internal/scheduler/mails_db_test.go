@@ -71,7 +71,7 @@ func TestDigestAndReminders(t *testing.T) {
 	s.mails(ctx)
 	s.mails(ctx)
 	n, m := byKind("digest", "paid@example.com")
-	if n != 1 || !strings.Contains(m.Text(), "访客 120（比上周 +20）") || !strings.Contains(m.Text(), "流量下滑了") {
+	if n != 1 || !strings.HasPrefix(m.Subject, "Pingoo｜") || !strings.Contains(m.Text(), "流量下滑了") {
 		t.Fatalf("付费用户应该收到一封简报: n=%d\n%s", n, m.Text())
 	}
 	if n, _ := byKind("digest", "free@example.com"); n != 1 {
@@ -140,7 +140,7 @@ func TestDigestEvidence(t *testing.T) {
 		t.Fatal("未生成简报")
 	}
 	text, html := msg.Text(), msg.HTML()
-	for _, want := range []string{"增加 100 次", "75%", "/a&b", "点击从 60 变为 20", "曝光从 600 变为 200", "10.00% → 10.00%", "20（11月12日）", "西岸站（11月13日） · 访客 —（比上周 —）", "新站 · 访客 0（比上周 —）· 浏览量 0 · 搜索点击 0", "4 个网站中，2 个有当天的访客与浏览量，1 个有当天的 Google 搜索数据"} {
+	for _, want := range []string{"电影 <站>", "搜索站", "11月12日", "比上周同一天", "西岸站", "11月13日", "查看全部 4 个网站的数据"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("缺少 %q: %s", want, text)
 		}
@@ -150,7 +150,66 @@ func TestDigestEvidence(t *testing.T) {
 			t.Errorf("简报出现 %q", bad)
 		}
 	}
-	if !strings.Contains(msg.Subject, "75%") || !strings.Contains(html, "<table") || !strings.Contains(html, "电影 &lt;站&gt;") || !strings.Contains(html, "path=%2Fa%26b") || !strings.Contains(html, "range=2026-11-12_2026-11-12#search") {
+	if !strings.HasPrefix(msg.Subject, "Pingoo｜") || strings.Contains(html, "<table") || !strings.Contains(html, "电影 &lt;站&gt;") || !strings.Contains(html, "range=2026-11-14_2026-11-14&amp;cmp=week#sources") || !strings.Contains(html, "range=2026-11-12_2026-11-12&amp;cmp=week#search") {
 		t.Errorf("主题或 HTML 不对：%s\n%s", msg.Subject, html)
+	}
+}
+
+func TestDigestMorningBrief(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := store.WithUser(context.Background(), testdb.User(t, pool, "brief@example.com"))
+	st := store.New(pool, secret.New("0123456789abcdef0123456789abcdef"))
+	if err := st.SetPlan(ctx, store.UserID(ctx), store.PlanPro, 30); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSetting(ctx, store.KeySiteURL, "https://pingoo.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var ids []int64
+	for i, name := range []string{"福利门web", "Moovie", "Pingoo", "Pockoo", "Zhulink", "BtGoogle", "福利导航", "C2V2 Tools", "王国思睿"} {
+		id, err := st.CreateSite(ctx, store.Site{Name: name, Timezone: "UTC", GAProperty: fmt.Sprintf("properties/%d", i+1), GSCSite: "sc-domain:" + fmt.Sprint(i) + ".test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+		if i != 2 {
+			exec("INSERT INTO ga_daily(site_id,date,active_users,page_views) VALUES ($1,'2026-12-26',20,30),($1,'2026-12-19',20,30)", id)
+		}
+		if i != 3 {
+			exec("INSERT INTO gsc_daily(site_id,date,clicks,impressions) VALUES ($1,'2026-12-26',0,10),($1,'2026-12-19',0,10)", id)
+		}
+	}
+	exec("UPDATE ga_daily SET active_users=CASE WHEN date='2026-12-26' THEN 275 ELSE 478 END WHERE site_id=$1", ids[0])
+	exec("UPDATE gsc_daily SET clicks=CASE WHEN date='2026-12-26' THEN 39 ELSE 97 END, impressions=CASE WHEN date='2026-12-26' THEN 271 ELSE 790 END WHERE site_id=$1", ids[0])
+	exec("UPDATE ga_daily SET active_users=CASE WHEN date='2026-12-26' THEN 29105 ELSE 20737 END, page_views=CASE WHEN date='2026-12-26' THEN 150583 ELSE 87070 END WHERE site_id=$1", ids[1])
+	exec(`INSERT INTO ga_daily_pages(site_id,date,path,page_views) VALUES
+		($1,'2026-12-26','/',44381),($1,'2026-12-19','/',17330),
+		($1,'2026-12-26','/search',27611),($1,'2026-12-19','/search',15517)`, ids[1])
+	for _, name := range []string{"《梦响年代》", "《哈利·波特与魔法石》"} {
+		exec("INSERT INTO signals(site_id,kind,severity,title,event_date,dedupe_key) VALUES($1,'page_surge','good',$2,'2026-12-26',$3)", ids[1], name+" – Moovie近 7 天浏览 407（上期 3，+13467%），主要来自 直接访问 92%", name)
+	}
+	s := Scheduler{Store: st, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	msg, ok := s.digest(ctx, store.User{ID: store.UserID(ctx)}, time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC))
+	if !ok || msg.Subject != "Pingoo｜福利门web搜索曝光明显减少，今天先查这个站" {
+		t.Fatalf("unexpected subject: %s", msg.Subject)
+	}
+	t.Log(msg.Text())
+	for _, body := range []string{msg.Text(), msg.HTML()} {
+		for _, want := range []string{"福利门web的访客比上周同一天少了四成", "点击率从 12% 升到了 14%", "Moovie的访客则多了四成", "六成来自首页和站内搜索页", "《梦响年代》", "《哈利·波特与魔法石》", "直接访问", "Pingoo暂无昨天的访客记录", "Pockoo暂无昨天的搜索记录", "查看全部 9 个网站的数据", "cmp=week#search", "cmp=week#sources"} {
+			if !strings.Contains(body, want) {
+				t.Errorf("missing %q", want)
+			}
+		}
+		for _, bad := range []string{"各站一览", "<table", "13467%", "63,513"} {
+			if strings.Contains(body, bad) {
+				t.Errorf("unexpected %q", bad)
+			}
+		}
 	}
 }

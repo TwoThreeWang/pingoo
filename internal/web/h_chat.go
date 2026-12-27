@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"pingoo/internal/agent"
+	"pingoo/internal/period"
 	"pingoo/internal/store"
 )
 
@@ -27,6 +28,7 @@ type chatData struct {
 	AIReady, CanAsk bool
 	AIMsg           string
 	Suggest         [][2]string
+	Period          string
 }
 
 func groupConvs(cs []store.Conversation) []convGroup {
@@ -84,6 +86,24 @@ func (s *Server) chatPage(w http.ResponseWriter, r *http.Request) {
 		d.ScopeID = sid
 	}
 	d.Suggest = s.suggestions(d.Sites, d.ScopeID)
+	if d.Conv == nil {
+		start, end, ok := period.ParseCustomKey(rangeKey(r), s.loc())
+		if ok {
+			d.Period = period.D(start)
+			if !start.Equal(end) {
+				d.Period += " 至 " + period.D(end)
+			}
+			d.Suggest = [][2]string{
+				{d.Period + "，哪些网站的访客变化最值得关注？", "访客变化"},
+				{d.Period + "，哪些页面的浏览量下降最多？", "内容表现"},
+				{d.Period + "，哪些渠道带来的访问变化最大？", "流量来源"},
+				{d.Period + "，哪些搜索词的点击量下降了？", "搜索表现"},
+			}
+			if d.ScopeID > 0 {
+				d.Suggest[0][0] = d.Period + "，这个网站的访客变化主要集中在哪几天？"
+			}
+		}
+	}
 	if isHX(r) && r.URL.Query().Get("partial") == "list" {
 		s.part(w, "chat-list", d)
 		return

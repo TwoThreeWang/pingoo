@@ -1,7 +1,7 @@
 {{define "main"}}{{$d := .D}}{{$s := $d.Site}}
 <div class="wrap">
   <div class="crumb">
-    <a href="/overview">全部网站</a><span>/</span>
+    <a href="/overview?range={{$d.Range.Key}}{{if eq $d.Range.Compare "yoy"}}&cmp=yoy{{end}}">全部网站</a><span>/</span>
     <div class="switch">
       <button data-menu="switchMenu" aria-haspopup="true" aria-expanded="false">{{$s.Name}} <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg></button>
       <div class="menu" id="switchMenu">
@@ -20,7 +20,7 @@
     <div class="site-meta">
       {{if ge $d.Live 0}}<span><span class="live{{if eq $d.Live 0}} off{{end}}"></span>{{$d.Live}} 人在线</span>{{end}}
       {{if and $s.Domain (not $s.Demo)}}<a class="mono" href="https://{{$s.Domain}}" target="_blank" rel="noopener noreferrer">{{$s.Domain}} ↗</a>{{end}}
-      <a class="btn" href="/chat?site={{$s.ID}}">{{if $s.Demo}}演示问答{{else}}问 AI{{end}}</a>
+      <a class="btn" href="/chat?site={{$s.ID}}&range={{ymd $d.Range.Start}}_{{ymd $d.Range.End}}">{{if $s.Demo}}演示问答{{else}}问 AI{{end}}</a>
     </div>
   </div>
   <div class="filters">
@@ -28,7 +28,7 @@
     <span class="period">{{$d.Range.Describe}}</span>
     <span class="sync mono">GA 截至 {{shortDate $d.GASync}} · <abbr title="Google Search Console 的数据通常有 2～3 天延迟">GSC 截至 {{shortDate $d.GSC}}</abbr></span>
   </div>
-  {{if $d.Range.Compare}}<p class="range-note">“去年同期”用在核心指标和趋势图上。内容、来源、搜索的表格仍然和上一期比：这些明细没有一年前的数据。{{if $d.NoHistory}}<b>这个网站在 {{ymdZh $d.Range.PrevStart}} – {{md $d.Range.PrevEnd}} 还没有数据</b>，所以下面的对比是空的；刚添加的网站要等回填完成。{{end}}</p>{{end}}
+  {{if eq $d.Range.Compare "yoy"}}<p class="range-note">核心指标和趋势图对比去年同期。内容、来源和搜索明细对比上一期（{{md $d.Range.Sequential.PrevStart}} – {{md $d.Range.Sequential.PrevEnd}}）。{{if $d.NoHistory}}<b>这个网站在 {{ymdZh $d.Range.PrevStart}} – {{md $d.Range.PrevEnd}} 还没有数据</b>，所以下面的对比是空的；刚添加的网站要等回填完成。{{end}}</p>{{end}}
   {{if $d.Note}}<p class="range-note">{{$d.Note}}{{if not .SelfHosted}}<a class="tlink" href="/help#plans">升级套餐</a>可以保留更久。{{end}}</p>{{end}}
   {{if not $d.DetailFrom.IsZero}}<p class="range-note">页面、来源这些明细是从 {{ymdZh $d.DetailFrom}} 开始同步的，更早的日期会留空不计入增长对比；核心指标不受影响。</p>{{end}}
 </div>
@@ -69,28 +69,28 @@
 
   <section class="blk" id="content">
     <div class="sec-h"><h2>内容表现<small>哪些页面在起势、在衰退、在长期带流量</small></h2></div>
-    <div hx-get="/sites/{{$s.ID}}/part/content?range={{$d.Range.Key}}" hx-trigger="revealed" hx-swap="outerHTML">{{template "insight-wait"}}</div>
+    <div hx-get="/sites/{{$s.ID}}/part/content?range={{$d.Range.DetailQuery}}" hx-trigger="revealed" hx-swap="outerHTML">{{template "insight-wait"}}</div>
   </section>
 
   <section class="blk" id="sources">
     <div class="sec-h"><h2>流量来源<small>人从哪来，哪里来的人更愿意读</small></h2></div>
-    <div hx-get="/sites/{{$s.ID}}/part/sources?range={{$d.Range.Key}}" hx-trigger="revealed" hx-swap="outerHTML">{{template "insight-wait"}}</div>
+    <div hx-get="/sites/{{$s.ID}}/part/sources?range={{$d.Range.DetailQuery}}" hx-trigger="revealed" hx-swap="outerHTML">{{template "insight-wait"}}</div>
   </section>
 
   <section class="blk" id="search">
     <div class="sec-h"><h2>搜索表现<small>来自 Google Search Console{{if not $d.GSC.IsZero}} · 数据截至 {{md $d.GSC}}{{end}}</small></h2></div>
-    <div hx-get="/sites/{{$s.ID}}/part/search?range={{$d.Range.Key}}" hx-trigger="revealed" hx-swap="outerHTML">{{template "insight-wait"}}</div>
+    <div hx-get="/sites/{{$s.ID}}/part/search?range={{$d.Range.DetailQuery}}{{if $d.SearchTab}}&tab={{$d.SearchTab}}{{end}}" hx-trigger="revealed" hx-swap="outerHTML">{{template "insight-wait"}}</div>
   </section>
 
   <section class="blk" id="audience">
     <div class="sec-h"><h2>访客画像<small>谁在看、用什么看、什么时候看</small></h2></div>
-    <div hx-get="/sites/{{$s.ID}}/part/audience?range={{$d.Range.Key}}" hx-trigger="revealed" hx-swap="outerHTML">{{template "insight-wait"}}</div>
+    <div hx-get="/sites/{{$s.ID}}/part/audience?range={{$d.Range.DetailQuery}}" hx-trigger="revealed" hx-swap="outerHTML">{{template "insight-wait"}}</div>
   </section>
 
   {{if $d.HasAds}}
   <section class="blk" id="ads">
     <div class="sec-h"><h2>广告收益<small>网站上展示的广告（AdSense 等）赚了多少、哪些页面最赚钱</small></h2></div>
-    <div hx-get="/sites/{{$s.ID}}/part/ads?range={{$d.Range.Key}}" hx-trigger="revealed" hx-swap="outerHTML">{{template "insight-wait"}}</div>
+    <div hx-get="/sites/{{$s.ID}}/part/ads?range={{$d.Range.DetailQuery}}" hx-trigger="revealed" hx-swap="outerHTML">{{template "insight-wait"}}</div>
   </section>
   {{else if $d.AdNote}}
   <section class="blk" id="ads">

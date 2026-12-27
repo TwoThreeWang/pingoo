@@ -154,6 +154,14 @@ func scanInsight(row pgx.Row) (Insight, error) {
 	return x, notFound(err)
 }
 
+// OverviewInsightPeriod 只允许用当前用户可阅读的全站简报生成报告。
+func (s *Store) OverviewInsightPeriod(ctx context.Context, id int64) (start, end time.Time, err error) {
+	err = s.Pool.QueryRow(ctx, `SELECT period_start,period_end FROM insights
+		WHERE user_id=$1 AND id=$2 AND site_id IS NULL AND status IN ('done','error') AND content IS NOT NULL`,
+		UserID(ctx), id).Scan(&start, &end)
+	return start, end, notFound(err)
+}
+
 // LatestInsight 返回某个网站（nil 表示全部网站）某个日期范围最新的一条洞察。
 func (s *Store) LatestInsight(ctx context.Context, siteID *int64, rangeKey string) (Insight, error) {
 	return scanInsight(s.Pool.QueryRow(ctx, `SELECT `+insightCols+`
@@ -325,6 +333,19 @@ func (s *Store) Report(ctx context.Context, id int64) (Report, error) {
 }
 
 // Reports 列出报告；siteFilter: -1 全部，0 只看全站汇总，>0 某个网站；kind 为空表示全部类型。
+// OverviewReportID 优先打开最新的已完成报告，其次复用仍在生成的报告。
+func (s *Store) OverviewReportID(ctx context.Context, start, end time.Time) (id int64, running bool, err error) {
+	err = s.Pool.QueryRow(ctx, `SELECT id,status='running' FROM reports
+		WHERE user_id=$1 AND site_id IS NULL AND period_start=$2 AND period_end=$3
+		  AND (status='done' OR (status='running' AND created_at >= now()-interval '10 minutes'))
+		ORDER BY (status='done') DESC, created_at DESC, id DESC LIMIT 1`,
+		UserID(ctx), start, end).Scan(&id, &running)
+	if err == pgx.ErrNoRows {
+		return 0, false, nil
+	}
+	return id, running, err
+}
+
 func (s *Store) Reports(ctx context.Context, siteFilter int64, kind string, limit int) ([]Report, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT `+reportCols+` FROM reports r LEFT JOIN sites st ON st.id=r.site_id
 		WHERE r.user_id=$4 AND ($1=-1 OR ($1=0 AND r.site_id IS NULL) OR r.site_id=$1) AND ($2='' OR r.kind=$2)
@@ -383,7 +404,19 @@ func (s *Store) SetTodoDone(ctx context.Context, id int64, done bool) error {
 	return err
 }
 
-// Todos 列出待办。siteID 为 0 表示全部；sinceDays>0 时只返回这段时间内创建或完成的。
+// OverviewTodos 保留未完成的事项，近期完成的事项也能撤销。
+func (s *Store) OverviewTodos(ctx context.Context) ([]Todo, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT t.id,t.site_id,coalesce(st.name,''),t.source,t.source_id,t.text,t.why,t.status,t.done_at,t.created_at
+		FROM todos t LEFT JOIN sites st ON st.id=t.site_id AND st.user_id=t.user_id
+		WHERE t.user_id=$1 AND (t.status='open' OR t.done_at >= now()-interval '7 days')
+		ORDER BY (t.status='open') DESC, coalesce(t.done_at,t.created_at) DESC, t.id DESC`, UserID(ctx))
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, scanTodo)
+}
+
+// Todos 按网站和来源列出待办。siteID 为 0 表示全部。
 func (s *Store) Todos(ctx context.Context, siteID int64, source string, sourceID int64) ([]Todo, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT t.id,t.site_id,coalesce(st.name,''),t.source,t.source_id,t.text,t.why,t.status,t.done_at,t.created_at
 		FROM todos t LEFT JOIN sites st ON st.id=t.site_id

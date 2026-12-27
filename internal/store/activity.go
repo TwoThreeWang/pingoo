@@ -9,10 +9,13 @@ import (
 // Activity 是后台概况里的使用情况，按“过去 24 小时 / 7 天 / 30 天”滚动统计。
 // 不算管理员和演示账号：管理员自己测试、访客看演示都不是真实用户的使用。
 type Activity struct {
-	Active  [3]int // 有访问的用户
-	Signups [3]int // 新注册
-	Paid    int    // 付费套餐还在有效期内的用户
-	AI      []ActivityAI
+	Active     [3]int // 有访问的用户
+	Signups    [3]int // 新注册
+	Paid       int    // 付费套餐还在有效期内的用户
+	Connected  int    // 最近 30 天注册且已有成功同步记录的用户
+	SyncErrors int    // 当前同步失败的网站
+	SyncUsers  int
+	AI         []ActivityAI
 }
 
 // ActivityAI 是一类 AI 任务的发起次数（含失败退回的、自动生成的）和 30 天里用过的人数。
@@ -27,7 +30,7 @@ var activityKinds = []string{"insight", "diagnose", "chat", "report"}
 
 // Activity 统计全站的使用情况。“有访问”取最近一次登录和所有会话里最近一次访问中较晚的那个：
 // 会话的访问时间每 5 分钟才更新一次，退出登录会删掉会话，所以再参考登录时间，不会漏掉刚退出的人。
-// 两条查询各扫一遍用户表、会话表和 ledger 最近 30 天（有 created_at 索引）；后台再缓存几分钟，见 web.adminActivity。
+// 后台缓存几分钟，见 web.adminActivity。
 func (s *Store) Activity(ctx context.Context) (Activity, error) {
 	var a Activity
 	// 会话先按用户汇总一次再连接（sessions 上没有 user_id 索引，逐个用户去查会把整张表扫很多遍）
@@ -43,6 +46,15 @@ func (s *Store) Activity(ctx context.Context) (Activity, error) {
 		       count(*) FILTER (WHERE created_at >= now() - interval '30 days'),
 		       count(*) FILTER (WHERE plan <> $1 AND plan_expires_at > now())
 		FROM u`, PlanFree).Scan(&a.Active[0], &a.Active[1], &a.Active[2], &a.Signups[0], &a.Signups[1], &a.Signups[2], &a.Paid)
+	if err != nil {
+		return a, err
+	}
+	err = s.Pool.QueryRow(ctx, `SELECT
+		count(DISTINCT u.id) FILTER (WHERE u.created_at >= now()-interval '30 days' AND st.last_synced_date IS NOT NULL),
+		count(DISTINCT s.id) FILTER (WHERE st.status='error'),
+		count(DISTINCT u.id) FILTER (WHERE st.status='error')
+		FROM sync_state st JOIN sites s ON s.id=st.site_id JOIN users u ON u.id=s.user_id
+		WHERE NOT u.demo AND NOT u.is_admin AND NOT u.disabled`).Scan(&a.Connected, &a.SyncErrors, &a.SyncUsers)
 	if err != nil {
 		return a, err
 	}

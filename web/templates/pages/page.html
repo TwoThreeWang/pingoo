@@ -1,7 +1,7 @@
 {{define "main"}}{{$v := .D}}{{$p := $v.P}}
 <div class="wrap">
   <div class="crumb">
-    <a href="/overview">全部网站</a><span>/</span><a href="/sites/{{$v.Site.ID}}?range={{$v.Range.Key}}#content">{{$v.Site.Name}}</a><span>/</span><span>单页分析</span>
+    <a href="/overview?range={{$v.Range.Key}}">全部网站</a><span>/</span><a href="/sites/{{$v.Site.ID}}?range={{$v.Range.DetailQuery}}#content">{{$v.Site.Name}}</a><span>/</span><span>单页分析</span>
   </div>
   <div class="site-head">
     <div style="min-width:0">
@@ -25,13 +25,13 @@
       {{range $v.Tiles}}
       <div class="tile static">
         <span class="k">{{.Label}}<span class="qm" title="{{.Tip}}">?</span></span>
-        {{if .HasVal}}<div class="n">{{fmtTile .Kind .Cur}}</div>{{if .NoCompare}}<div class="m">{{tileDelta .}}</div>{{else}}<div class="m">{{tileDelta .}}<span>上期 {{fmtTile .Kind .Prev}}</span></div>{{end}}
+        {{if .HasVal}}<div class="n">{{fmtTile .Kind .Cur}}</div>{{if .NoCompare}}<div class="m">{{tileDelta .}}</div>{{else}}<div class="m">{{tileDelta .}}<span>{{$v.Range.PrevName}} {{fmtTile .Kind .Prev}}</span></div>{{end}}
         {{else}}<div class="n na">—</div><div class="m"><span>{{.Note}}</span></div>{{end}}
       </div>
       {{end}}
     </div>
     <div class="chart-box">
-      <div class="chart-head"><h3>每日浏览</h3><div class="legend"><span><i style="background:var(--accent)"></i>本期</span>{{if $v.Chart.Prev}}<span><i style="background:var(--prev)"></i>上期</span>{{end}}</div></div>
+      <div class="chart-head"><h3>每日浏览</h3><div class="legend"><span><i style="background:var(--accent)"></i>本期</span>{{if $v.Chart.Prev}}<span><i style="background:var(--prev)"></i>{{$v.Range.PrevName}}</span>{{end}}</div></div>
       <div class="main-chart chart" tabindex="0" aria-label="这个页面每日浏览的趋势" data-chart="{{json $v.Chart}}"></div>
     </div>
   </section>
@@ -44,7 +44,7 @@
         <table class="cmp"><tr><th>来源</th><th>进入次数</th><th>占比</th><th>认真阅读</th></tr>
           {{range $p.Sources}}<tr><td>{{.Label}}</td><td>{{num .Sessions}}</td><td><span class="bar"><span>{{pct0 .Share}}</span><span class="track" style="width:80px"><span class="fill" style="width:{{widthPct .Share 1}}"></span></span></span></td><td>{{pct0 .EngRate}}</td></tr>{{end}}
         </table>
-        {{else}}<p class="empty">这个页面很少作为入口页，没有来源数据。读者大多是从网站的其他页面点过来的。</p>{{end}}
+        {{else}}<p class="empty">这段时间没有该页面的入口来源记录。</p>{{end}}
       </div>
       <div>
         <div class="sec-h"><h2>带来点击的搜索词<small>{{if $p.HasSearch}}截至 {{md $p.SearchThrough}}{{else}}Search Console{{end}}</small></h2></div>

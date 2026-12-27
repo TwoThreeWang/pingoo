@@ -279,6 +279,7 @@ func (s *Server) Handler() (http.Handler, error) {
 
 	mux.HandleFunc("GET /reports", s.reportsPage)
 	mux.HandleFunc("POST /reports", s.reportGenerate)
+	mux.HandleFunc("POST /reports/from-insight/{id}", s.reportFromInsight)
 	mux.HandleFunc("GET /reports/{id}", s.reportPage)
 	mux.HandleFunc("GET /reports/{id}/status", s.reportStatus)
 

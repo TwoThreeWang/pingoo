@@ -178,6 +178,10 @@ func (s *Server) aiView(r *http.Request) aiView {
 
 func (s *Server) siteRows(ctx context.Context) []siteRow {
 	sites, _ := s.Store.Sites(ctx)
+	return s.syncRows(ctx, sites)
+}
+
+func (s *Server) syncRows(ctx context.Context, sites []store.Site) []siteRow {
 	states, _ := s.Store.SyncStates(ctx)
 	plan := s.Store.PlanOf(ctx, store.UserID(ctx))
 	var out []siteRow

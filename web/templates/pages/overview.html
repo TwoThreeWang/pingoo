@@ -1,25 +1,39 @@
 {{define "main"}}{{$d := .D}}
 <main class="wrap">
   {{if and .User .User.Demo}}{{template "demo-intro" .}}{{end}}
+  {{if $d.NoSites}}
+  <div class="blank">
+    {{if $d.NoGoogle}}
+    <h2>先连接一个网站，看看昨天发生了什么</h2>
+    <p>用只读服务账号连接 Google Analytics 或 Search Console，任选一个就能开始。Pingoo 会自动同步数据，找出值得关注的变化。</p>
+    <div class="acts"><a class="btn dark" href="/setup">开始设置</a><a class="btn" href="/settings#connections">已有密钥，直接连接</a><a class="tlink" href="/tour">先练习导入</a></div>
+    {{else}}
+    <h2>Google 已连接，下一步是添加网站</h2>
+    <p>选出你想跟踪的网站。导入后会自动开始同步，完成后就能看到第一份数据概览。</p>
+    <div class="acts"><a class="btn dark" href="/setup#import">添加网站</a><a class="tlink" href="/settings#connections">检查连接</a></div>
+    {{end}}
+  </div>
+  {{else}}
   <div class="filters">
     {{template "range-bar" (dict "Base" "/overview" "Ranges" $d.Ranges "Range" $d.Range "Today" $d.Today "Sort" $d.Sort "YoY" $d.CanYoY)}}
     <span class="period">{{$d.Range.Describe}}</span>
-    <span class="sync mono">GA 截至 {{shortDate $d.O.GALatest}} · <abbr title="Google Search Console 的数据通常有 2～3 天延迟">GSC 截至 {{shortDate $d.O.GSCLatest}}</abbr></span>
+    <span class="sync mono">{{if $d.O.HasGA}}GA {{if $d.O.GALatest.IsZero}}待同步{{else}}截至 {{shortDate $d.O.GALatest}}{{end}}{{end}}{{if $d.HasGSC}}{{if $d.O.HasGA}} · {{end}}<abbr title="Google Search Console 的数据通常有 2～3 天延迟">GSC {{if $d.O.GSCLatest.IsZero}}待同步{{else}}截至 {{shortDate $d.O.GSCLatest}}{{end}}</abbr>{{end}}</span>
   </div>
   {{if $d.Note}}<p class="range-note">{{$d.Note}}{{if not .SelfHosted}}<a class="tlink" href="/help#plans">升级套餐</a>可以保留更久。{{end}}</p>{{end}}
 
-  {{if $d.NoSites}}
+  {{if $d.SyncIssues}}
+  <div class="notice sync-issues" role="status"><div>
+    {{range $d.SyncIssues}}<p><b>{{.Site.Name}}</b> · {{if .Paused}}超出套餐网站数，已暂停同步{{else}}{{if eq .GA.Status "error"}}GA 同步失败{{end}}{{if and (eq .GA.Status "error") (eq .GSC.Status "error")}} · {{end}}{{if eq .GSC.Status "error"}}Search Console 同步失败{{end}}{{end}}</p>{{end}}
+    </div><a href="/settings#sync">查看同步记录 →</a>
+  </div>
+  {{end}}
+  {{if $d.Waiting}}
   <div class="blank">
-    <div class="kicker mono" style="margin-bottom:14px"><span class="dia"></span>开始使用</div>
-    <h2>还没有网站。连接 Google 之后，导入你的网站就能看到简报。</h2>
-    <p>Pingoo 用一个只读的 Google 服务账号读取 Google Analytics 和 Search Console 的数据，每天同步一次，再让 AI 把变化讲清楚。{{if $d.NoGoogle}}先到设置里连接 Google。{{else}}服务账号已经连好了，下一步是导入网站。{{end}}</p>
-    <div class="acts">
-      <a class="btn dark" href="/setup">开始设置</a> <a class="btn" href="/tour">先练习导入</a>
-      {{if $d.NoGoogle}}<a class="tlink" href="/settings#connections">已有密钥，直接连接</a>{{else}}<a class="btn dark" href="/settings#sites">导入网站</a>{{end}}
-    </div>
+    <h2>{{if $d.SyncIssues}}还没有可用数据{{else}}等待首次同步完成{{end}}</h2>
+    <p>同步完成后，这里会显示网站的变化。可以先查看每个网站的进度和连接状态。</p>
+    <a class="btn dark" href="/settings#sync">查看同步状态</a>
   </div>
   {{else}}
-
   <section class="lead">
     <div id="ov-insight" hx-get="/part/overview-insight?range={{$d.Range.Key}}" hx-trigger="load" hx-swap="innerHTML">
       <div class="kicker mono"><span class="dia"></span>{{$d.Range.Kicker}}摘要</div>
@@ -27,84 +41,38 @@
     </div>
     {{$ovHasGA := or $d.O.HasGA (gt $d.O.Visitors 0) (gt $d.O.VisitorsPrev 0) $d.O.VisitorsNoCompare (gt (len $d.O.Series.Cur) 0)}}
     {{$gaN := $d.O.GASites}}{{if eq $gaN 0}}{{$gaN = len $d.O.Cards}}{{end}}
-    <div class="hero">
-      <div class="k"><span>访客{{if $ovHasGA}} · {{$gaN}} 个网站合计{{end}}</span>
-        {{if $ovHasGA}}<span class="legend"><span><i style="background:var(--accent)"></i>本期</span>{{if $d.O.Series.Prev}}<span><i style="background:var(--prev)"></i>{{$d.Range.PrevName}}</span>{{end}}</span>{{end}}</div>
+    <div class="overview-stats">
       {{if $ovHasGA}}
-      <div class="n">{{num $d.O.Visitors}}</div>
+      <div class="k"><span>访客 · {{$gaN}} 个网站合计</span>
+        <span class="legend"><span><i style="background:var(--accent)"></i>本期</span>{{if $d.O.Series.Prev}}<span><i style="background:var(--prev)"></i>{{$d.Range.PrevName}}</span>{{end}}</span></div>
+      <div class="n">{{if and (eq $d.O.Visitors 0) $d.O.VisitorsNoCompare (ne $d.O.VisitorsGap "对比期数据不完整")}}—{{else}}{{num $d.O.Visitors}}{{end}}</div>
       {{if $d.O.VisitorsNoCompare}}<div class="m"><span class="d flat">{{gapText $d.O.VisitorsGap}}</span></div>{{else}}<div class="m">{{delta $d.O.Visitors $d.O.VisitorsPrev 1}}<span>{{$d.Range.PrevName}} {{num $d.O.VisitorsPrev}}</span></div>{{end}}
       <div class="chart" tabindex="0" aria-label="合计访客趋势，按左右方向键查看每个时间点" data-chart="{{json (chartCmp $d.O.Series (printf "%d 个网站合计" $gaN) "访客" "count" $d.Range.PrevName)}}"></div>
       {{else}}
-      <div class="n" style="color:var(--ink-3)">—</div>
-      <div class="m"><span>未连接 Google Analytics</span></div>
-      <div class="empty-line" style="margin:14px 0">接入 Google Analytics 后会在这里显示访客趋势。</div>
+      <div class="k"><span>Google 搜索点击</span><span>未连接 Google Analytics</span></div>
+      <div class="n">{{if $d.O.HasSearch}}{{num $d.O.Clicks}}{{else}}—{{end}}</div>
+      <div class="m">{{if $d.O.ClicksNoCompare}}{{gapText $d.O.ClicksGap}}{{else if $d.O.HasSearch}}{{delta $d.O.Clicks $d.O.ClicksPrev 1}}<span>上期 {{num $d.O.ClicksPrev}}</span>{{else}}暂无搜索数据{{end}}</div>
       {{end}}
-      <div class="minis">
-        <div class="mini" title="在 Google 搜索结果中点进你网站的次数，来自 Search Console">
+      <div class="minis{{if not $ovHasGA}} search-only{{end}}">
+        {{if $ovHasGA}}<div class="mini" title="在 Google 搜索结果中点进你网站的次数，来自 Search Console">
           <div class="k">搜索点击</div>
           {{if $d.O.HasSearch}}<div class="n">{{num $d.O.Clicks}}</div><div class="m">{{if $d.O.ClicksNoCompare}}<span class="d flat">{{gapText $d.O.ClicksGap}}</span>{{else}}{{delta $d.O.Clicks $d.O.ClicksPrev 1}}{{end}}</div>
-          {{else}}<div class="n" style="color:var(--ink-3)">—</div><div class="m">{{if $d.Range.Hourly}}GSC 延迟 2～3 天{{else}}暂无搜索数据{{end}}</div>{{end}}
+          {{else}}<div class="n" style="color:var(--ink-3)">—</div><div class="m">{{if not $d.HasGSC}}未接入 GSC{{else if $d.Range.Hourly}}GSC 延迟 2～3 天{{else}}暂无搜索数据{{end}}</div>{{end}}
         </div>
         <div class="mini" id="ov-live" title="过去 30 分钟内有活动的访客" hx-get="/part/overview-live" hx-trigger="load" hx-swap="innerHTML">
           <div class="k">此刻在线</div>
           <div class="n" style="color:var(--ink-3)">…</div><div class="m">读取中</div>
         </div>
-        <div class="mini">
-          <div class="k">待处理</div>
-          <div class="n">{{len $d.O.Signals}}</div>
-          <div class="m">{{template "sev-counts" $d.O.Signals}}</div>
-        </div>
+        {{end}}
+        {{template "signal-count" $d}}
       </div>
     </div>
   </section>
 
-  <section class="sec">
-    <div class="sec-h">
-      <h2>涨流量与收入机会<small>{{len $d.Opportunities}}</small></h2>
-      <div class="r"><span class="mono">优先改这些地方见效最快</span>
-        {{if gt (len $d.Opportunities) $d.MaxAlert}}<button class="tlink" data-expand="opps" data-label="全部 {{len $d.Opportunities}} 条">全部 {{len $d.Opportunities}} 条</button>{{end}}</div>
-    </div>
-    <div class="alerts" id="opps">
-    {{range $i, $s := $d.Opportunities}}
-      <div class="alert{{if ge $i $d.MaxAlert}} more{{end}}">
-        <span class="i mono">{{pad2 (add $i 1)}}</span>
-        {{sev $s.Severity}}
-        <a class="s" href="/sites/{{$s.SiteID}}">{{$s.SiteName}}</a>
-        <span class="t">{{$s.Title}}</span>
-        {{if or (diagnosable $s.Severity) (eq $s.Kind "page_decline")}}<button class="act main" data-diagnose="/sites/{{$s.SiteID}}/diagnose?signal={{$s.ID}}">{{sigActionLabel $s.Severity $s.Kind}} <span class="arr">→</span></button>
-        {{else}}<a class="act" href="/sites/{{$s.SiteID}}?range=d28#{{signalSection $s.Kind}}">查看 <span class="arr">→</span></a>{{end}}
-        {{if not (and $.User $.User.Demo)}}<button class="x" hx-post="/signals/{{$s.ID}}/dismiss" hx-target="closest .alert" hx-swap="outerHTML" title="忽略，不再提醒" aria-label="忽略">×</button>{{end}}
-      </div>
-    {{else}}
-      <div class="empty-line">暂无待优化机会，出现排名 8～20 位的词、高曝光低点击页面或低收益高流量页面时会列在这里。</div>
-    {{end}}
-    </div>
-  </section>
-
-  <section class="sec">
-    <div class="sec-h">
-      <h2>异常提醒<small>{{len $d.Alerts}}</small></h2>
-      <div class="r"><span class="mono">每天同步后自动检测</span>
-        {{if gt (len $d.Alerts) $d.MaxAlert}}<button class="tlink" data-expand="alerts" data-label="全部 {{len $d.Alerts}} 条">全部 {{len $d.Alerts}} 条</button>{{end}}</div>
-    </div>
-    <div class="alerts" id="alerts">
-    {{range $i, $s := $d.Alerts}}
-      <div class="alert{{if ge $i $d.MaxAlert}} more{{end}}">
-        <span class="i mono">{{pad2 (add $i 1)}}</span>
-        {{sev $s.Severity}}
-        <a class="s" href="/sites/{{$s.SiteID}}">{{$s.SiteName}}</a>
-        <span class="t">{{$s.Title}}</span>
-        {{if diagnosable $s.Severity}}<button class="act main" data-diagnose="/sites/{{$s.SiteID}}/diagnose?signal={{$s.ID}}">诊断 <span class="arr">→</span></button>
-        {{else}}<a class="act" href="/sites/{{$s.SiteID}}?range=d28#{{signalSection $s.Kind}}">查看 <span class="arr">→</span></a>{{end}}
-        {{if not (and $.User $.User.Demo)}}<button class="x" hx-post="/signals/{{$s.ID}}/dismiss" hx-target="closest .alert" hx-swap="outerHTML" title="忽略，不再提醒" aria-label="忽略">×</button>{{end}}
-      </div>
-    {{else}}
-      <div class="empty-line">一切正常，没有需要止损的异常。</div>
-    {{end}}
-    </div>
-  </section>
-
-  <section class="sec">
+  {{if not (and .User .User.Demo)}}{{template "overview-todos" $d.Todos}}{{end}}
+  {{template "overview-attention" $d}}
+  {{end}}
+  <section class="sec" id="sites">
     <div class="sec-h">
       <h2>网站<small>{{len $d.O.Cards}}</small></h2>
       <div class="r">
@@ -122,23 +90,24 @@
     </div>
     <div class="multiples">
       {{range $d.O.Cards}}
-      <article class="panel" data-href="/sites/{{.Site.ID}}?range={{if or (eq $d.Range.Key "today") (eq $d.Range.Key "yesterday")}}d7{{else}}{{$d.Range.Key}}{{end}}{{if $d.Range.Compare}}&cmp={{$d.Range.Compare}}{{end}}" style="cursor:pointer">
+      {{$siteURL := printf "/sites/%d?range=%s" .Site.ID $d.Range.Key}}{{if $d.Range.Compare}}{{$siteURL = printf "%s&cmp=%s" $siteURL $d.Range.Compare}}{{end}}
+      <article class="panel" data-href="{{$siteURL}}" style="cursor:pointer">
         <div class="p-top">
           <span class="fav">{{.Site.Initial}}</span>
-          <div class="p-id"><a class="nm" href="/sites/{{.Site.ID}}">{{.Site.Name}}</a><span class="dm mono">{{.Site.Domain}}</span></div>
+          <div class="p-id"><a class="nm" href="{{$siteURL}}">{{.Site.Name}}</a><span class="dm mono">{{.Site.Domain}}</span></div>
           {{status .Status}}
         </div>
         {{$hasGA := or .HasGA (gt .Visitors 0) (gt .VisitorsPrev 0) .VisitorsNoCompare (gt .PV 0)}}
-        <div class="p-num">{{if $hasGA}}<span class="n">{{num .Visitors}}</span>{{if .VisitorsNoCompare}}<span class="d flat">{{gapText .VisitorsGap}}</span>{{else}}{{delta .Visitors .VisitorsPrev 1}}{{end}}{{else}}<span class="n" style="color:var(--ink-3)">—</span>{{end}}<span class="u">访客{{if .Approx}}*{{end}}</span></div>
-        <div class="chart" tabindex="0" aria-label="{{.Site.Name}} 访客趋势" data-chart="{{json (cardChart . $d.Range.PrevName)}}"></div>
+        <div class="p-num">{{if not $hasGA}}<span class="n">{{if .HasSearch}}{{num .Clicks}}{{else}}—{{end}}</span>{{if .ClicksNoCompare}}<span class="d flat">{{gapText .ClicksGap}}</span>{{else if .HasSearch}}{{delta .Clicks .ClicksPrev 1}}{{end}}<span class="u">搜索点击</span>{{else}}<span class="n">{{if and (eq .Visitors 0) .VisitorsNoCompare (ne .VisitorsGap "对比期数据不完整")}}—{{else}}{{num .Visitors}}{{end}}</span>{{if .VisitorsNoCompare}}<span class="d flat">{{gapText .VisitorsGap}}</span>{{else}}{{delta .Visitors .VisitorsPrev 1}}{{end}}<span class="u">访客{{if .Approx}}*{{end}}</span>{{end}}</div>
+        {{if $hasGA}}<div class="chart" tabindex="0" aria-label="{{.Site.Name}} 访客趋势" data-chart="{{json (cardChart . $d.Range.PrevName)}}"></div>
         <div class="axis mono"><span>{{first .Series.Labels}}</span><span>{{last .Series.Labels}}</span></div>
-        <div class="p-sub">
-          <span>搜索点击 {{if .HasSearch}}<b>{{num .Clicks}}</b> {{if .ClicksNoCompare}}<span class="d flat">{{gapText .ClicksGap}}</span>{{else}}{{delta .Clicks .ClicksPrev 1}}{{end}}{{else}}<b>—</b>{{if .ClicksNoCompare}} <span class="d flat">{{gapText .ClicksGap}}</span>{{end}}{{end}}</span>
-          <span>浏览量 <b>{{if $hasGA}}{{num .PV}}{{else}}—{{end}}</b></span>
+        {{end}}<div class="p-sub">
+          {{if $hasGA}}<span>搜索点击 {{if .HasSearch}}<b>{{num .Clicks}}</b> {{if .ClicksNoCompare}}<span class="d flat">{{gapText .ClicksGap}}</span>{{else}}{{delta .Clicks .ClicksPrev 1}}{{end}}{{else}}<b>—</b>{{if .ClicksNoCompare}} <span class="d flat">{{gapText .ClicksGap}}</span>{{end}}{{end}}</span>
+          <span>浏览量 <b>{{if and (eq .PV 0) .VisitorsNoCompare (ne .VisitorsGap "对比期数据不完整")}}—{{else}}{{num .PV}}{{end}}</b></span>{{else}}<span>浏览量 <b>—</b></span><a class="tlink" href="{{$siteURL}}#search">查看搜索表现 →</a>{{end}}
           {{if .HasAds}}<span title="网站上的广告收入（{{.Site.Currency}}），来自 GA4 关联的 AdSense">广告收入 <b>{{money .AdRevenue}}</b> {{if .AdsNoCompare}}<span class="d flat">{{gapText .AdsGap}}</span>{{else}}{{decDelta .AdRevenue .AdRevPrev}}{{end}}</span>{{end}}
           <span id="live-{{.Site.ID}}"></span>
         </div>
-        {{with .Highlight}}<div class="p-hl"><span class="tag">{{sevLabel .Severity}}</span>{{.Title}}</div>{{end}}
+        {{with .Highlight}}<a class="p-hl" id="signal-highlight-{{.ID}}" href="{{signalURL .}}"><span class="tag">{{sevLabel .Severity}}</span>{{.Title}}</a>{{end}}
       </article>
       {{end}}
     </div>

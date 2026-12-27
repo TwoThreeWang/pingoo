@@ -15,19 +15,20 @@
   <span>–</span>
   <input type="date" name="to" value="{{if .Range.IsCustom}}{{ymd .Range.End}}{{end}}" max="{{.Today}}" required aria-label="结束日期">
   {{if .Sort}}<input type="hidden" name="sort" value="{{.Sort}}">{{end}}
-  {{if .Range.Compare}}<input type="hidden" name="cmp" value="{{.Range.Compare}}">{{end}}
+  {{if eq .Range.Compare "yoy"}}<input type="hidden" name="cmp" value="{{.Range.Compare}}">{{end}}
   <button class="btn sm" type="submit">查看</button>
 </form>
 {{if not .Range.Hourly}}
 <div class="ranges" role="group" aria-label="对比方式">
   <a href="{{.Base}}?range={{.Range.Key}}{{if .Sort}}&sort={{.Sort}}{{end}}" class="{{if not .Range.Compare}}on{{end}}">比上一期</a>
-  {{if .YoY}}<a href="{{.Base}}?range={{.Range.Key}}{{if .Sort}}&sort={{.Sort}}{{end}}&cmp=yoy" class="{{if .Range.Compare}}on{{end}}" title="和 52 周前的同一段时间比（星期几对齐）">比去年同期</a>
+  {{if eq .Range.Compare "week"}}<a class="on" href="{{.Base}}?range={{.Range.Key}}&cmp=week">比上周同日</a>{{end}}
+  {{if .YoY}}<a href="{{.Base}}?range={{.Range.Key}}{{if .Sort}}&sort={{.Sort}}{{end}}&cmp=yoy" class="{{if eq .Range.Compare "yoy"}}on{{end}}" title="和 52 周前的同一段时间比（星期几对齐）">比去年同期</a>
   {{else}}<a href="/help#limits" class="locked" title="每日总数的保留天数须达到 365 天加所选天数。可缩短日期范围或查看保留期限。">比去年同期 🔒</a>{{end}}
 </div>
 {{end}}
 {{end}}
 
-{{define "sev-counts"}}{{$c := 0}}{{$w := 0}}{{$ch := 0}}{{range .}}{{if eq .Severity "critical"}}{{$c = add $c 1}}{{end}}{{if eq .Severity "warn"}}{{$w = add $w 1}}{{end}}{{if eq .Severity "chance"}}{{$ch = add $ch 1}}{{end}}{{end}}{{if $c}}紧急 {{$c}}{{end}}{{if and $c (or $w $ch)}} · {{end}}{{if $w}}注意 {{$w}}{{end}}{{if and $w $ch}} · {{end}}{{if $ch}}机会 {{$ch}}{{end}}{{if and (not $c) (not $w) (not $ch)}}没有紧急事项{{end}}{{end}}
+{{define "sev-counts"}}{{$c := 0}}{{$w := 0}}{{$ch := 0}}{{range .}}{{if eq .Severity "critical"}}{{$c = add $c 1}}{{end}}{{if eq .Severity "warn"}}{{$w = add $w 1}}{{end}}{{if eq .Severity "chance"}}{{$ch = add $ch 1}}{{end}}{{end}}{{if $c}}紧急 {{$c}}{{end}}{{if and $c (or $w $ch)}} · {{end}}{{if $w}}注意 {{$w}}{{end}}{{if and $w $ch}} · {{end}}{{if $ch}}机会 {{$ch}}{{end}}{{if and (not $c) (not $w) (not $ch)}}暂无紧急提醒{{end}}{{end}}
 
 {{define "insight-wait"}}<div class="loading-block"><div class="skel" style="width:80%;height:26px"></div><div class="skel" style="width:55%;height:26px"></div><div class="skel" style="width:90%"></div><div class="skel" style="width:70%"></div></div>{{end}}
 
@@ -35,6 +36,7 @@
 
 {{define "insight-meta"}}
   <div class="kicker mono"><span class="dia"></span>
+    {{if .SiteName}}<b class="ins-site">{{.SiteName}}</b><span>·</span>{{end}}
     <span>{{if .Outdated}}上次{{else if not .Range.IsCustom}}{{.Range.Kicker}}{{end}}{{if .SiteID}}洞察{{else}}摘要{{end}} · {{md .Insight.PeriodStart}}{{if ne (ymd .Insight.PeriodStart) (ymd .Insight.PeriodEnd)}} – {{md .Insight.PeriodEnd}}{{end}}</span>
     {{if hasPrefix .Insight.Model "示例"}}<span>· 演示示例，不是 AI 生成</span>{{else if ne .Insight.Model "本地统计"}}<span>· AI 生成于 {{clock .Insight.CreatedAt}}</span>{{end}}
     {{if .Running}}<span>· 正在重新生成…</span>{{else if and (not .NoAI) (ne .Insight.Model "本地统计")}}{{template "insight-retry" .}}{{end}}
@@ -62,22 +64,32 @@
     {{template "insight-wait"}}
   {{else if and .NoAI (not .Content.Headline)}}
     <div class="kicker mono"><span class="dia"></span>{{.Range.Kicker}}摘要</div>
-    <h1 class="headline">AI 简报会告诉你这段时间最该先做什么。</h1>
-    <p class="lede">{{.AIMsg}} 下面的数字和“需要关注”不依赖 AI，已经可以用了。</p>
+    <h1 class="headline">从近期提醒看哪些网站有变化</h1>
+    <p class="lede">{{.AIMsg}} <a class="tlink" href="#attention">查看提醒</a> · <a class="tlink" href="#sites">查看网站概况</a></p>
     {{if not (contains .AIMsg "演示")}}<div class="lead-acts"><a class="act main" href="/settings#ai">AI 设置 <span class="arr">→</span></a></div>{{end}}
   {{else if .Content.Headline}}
     {{template "insight-meta" .}}
     <h1 class="headline">{{.Content.Headline}}</h1>
     <p class="lede stat-lines">{{bold .Content.Lede}}</p>
     <div class="lead-acts">
-      <a class="act main" href="/reports">阅读完整报告 <span class="arr">→</span></a>
-      <a class="act" href="/chat">{{if .Demo}}演示问答{{else}}追问 AI{{end}} <span class="arr">→</span></a>
+      {{if .ReportID}}
+        <a class="act main" href="/reports/{{.ReportID}}">{{if .ReportRunning}}查看报告进度{{else}}阅读完整报告{{end}} <span class="arr">→</span></a>
+      {{else if .ReportError}}
+        <span>暂时无法查询这期报告</span>
+      {{else if and (not .Demo) (not .NoAI)}}
+        <form method="post" action="/reports/from-insight/{{.Insight.ID}}" hx-post="/reports/from-insight/{{.Insight.ID}}" hx-swap="none" hx-disabled-elt="find button">
+          <button type="submit" class="act main" title="按简报日期生成全站报告，成功后计入一次 AI 用量">生成这期报告 <span class="arr">→</span></button>
+        </form>
+      {{else if not .Demo}}
+        <span>{{.AIMsg}}</span>
+      {{end}}
+      <a class="act" href="/chat?range={{ymd .Insight.PeriodStart}}_{{ymd .Insight.PeriodEnd}}">{{if .Demo}}演示问答{{else}}追问 AI{{end}} <span class="arr">→</span></a>
     </div>
     {{template "insight-details" .}}
   {{else if .Manual}}
     <div class="kicker mono"><span class="dia"></span>{{.Range.Kicker}}摘要</div>
     <h1 class="headline">这段时间还没有 AI 简报。</h1>
-    <p class="lede">为了节省 AI 用量，只有“7 天”的简报会自动生成。下面的数字和“需要关注”都已经是这段时间的；需要简报的话点一下，大约 30～60 秒。</p>
+    <p class="lede">生成一份简报，了解哪个网站的变化最值得关注。你也可以直接查看<a class="tlink" href="#attention">近期提醒</a>和<a class="tlink" href="#sites">各站数据</a>。</p>
     <div class="lead-acts"><button class="act main" hx-post="{{.RegenURL}}" hx-target="#ov-insight" hx-swap="innerHTML">生成简报 <span class="arr">→</span></button></div>
   {{else}}
     <div class="kicker mono"><span class="dia"></span>{{.Range.Kicker}}摘要</div>
@@ -102,3 +114,88 @@
 {{end}}
 
 {{define "feedback-done"}}<div id="fb" class="status-box">{{icon "ok"}}<span>收到了，谢谢！我们会通过邮件回复你。</span></div>{{end}}
+
+{{define "overview-todo-row"}}
+<li>
+  <input type="checkbox" name="done" aria-label="完成 {{.Text}}" {{if eq .Status "done"}}checked{{end}} hx-post="/todos/{{.ID}}?overview=1" hx-trigger="change" hx-target="#overview-todos" hx-swap="outerHTML" hx-disabled-elt="this">
+  <div>
+    <span class="tx">{{.Text}}</span>
+    {{if .Why}}<span class="why">{{.Why}}</span>{{end}}
+    <div class="follow-meta">
+      {{if .SiteID}}<a href="/sites/{{deref .SiteID}}">{{.SiteName}}</a>{{else}}<span>全部网站</span>{{end}}
+      {{if and (eq .Source "report") .SourceID}}<a href="/reports/{{.SourceID}}">原报告</a>{{end}}
+      {{if .DoneAt}}<span>{{md (deref2 .DoneAt)}}完成</span>{{else}}<span>{{md .CreatedAt}}添加</span>{{end}}
+    </div>
+  </div>
+</li>
+{{end}}
+
+{{define "overview-todos"}}
+<div id="overview-todos" aria-live="polite">
+  {{if or .Open .Done}}
+  <section class="sec todo follow-up">
+    {{if .Open}}
+    <div class="sec-h"><h2>待办<small>{{len .Open}}</small></h2></div>
+    <ol>{{range $i, $item := .Open}}{{if lt $i 3}}{{template "overview-todo-row" $item}}{{end}}{{end}}</ol>
+    {{if gt (len .Open) 3}}<details><summary>查看全部 {{len .Open}} 项待办</summary>
+      <ol>{{range $i, $item := .Open}}{{if ge $i 3}}{{template "overview-todo-row" $item}}{{end}}{{end}}</ol>
+    </details>{{end}}
+    {{end}}
+    {{if .Done}}<details><summary>近 7 天已完成 {{len .Done}} 项</summary>
+      <ol>{{range .Done}}{{template "overview-todo-row" .}}{{end}}</ol>
+    </details>{{end}}
+  </section>
+  {{end}}
+</div>
+{{end}}
+
+{{define "signal-count"}}
+        <a id="signal-count" {{if .DismissedID}}hx-swap-oob="true"{{end}} class="mini" href="#attention">
+          <div class="k">近期提醒</div>
+          <div class="n">{{len .O.Signals}}</div>
+          <div class="m">{{template "sev-counts" .O.Signals}}</div>
+        </a>
+{{end}}
+
+{{define "overview-signal"}}{{$s := .Signal}}
+  <div class="alert{{if .More}} more{{end}}">
+    {{sev $s.Severity}}
+    <a class="s" href="/sites/{{$s.SiteID}}">{{$s.SiteName}}</a>
+    <a class="t" href="{{signalURL $s}}">{{$s.Title}} <span class="signal-date">{{md $s.EventDate}}</span></a>
+    {{if and (or .AIReady .Demo) (or (diagnosable $s.Severity) (eq $s.Kind "page_decline"))}}
+      <button class="act main" data-diagnose="/sites/{{$s.SiteID}}/diagnose?signal={{$s.ID}}">{{sigActionLabel $s.Severity $s.Kind}} <span class="arr">→</span></button>
+    {{else}}<a class="act" href="{{signalURL $s}}">查看 <span class="arr">→</span></a>{{end}}
+    {{if not .Demo}}<button class="x" hx-post="/signals/{{$s.ID}}/dismiss" hx-target="#attention" hx-swap="outerHTML" title="忽略，不再提醒" aria-label="忽略">×</button>{{end}}
+  </div>
+{{end}}
+
+{{define "overview-signal-list"}}
+  {{if .Items}}
+  <section class="sec">
+    <div class="sec-h">
+      <h2>{{.Title}}<small>{{len .Items}}</small></h2>
+      <div class="r"><span class="mono">{{.Note}}</span>
+        {{if gt (len .Items) .MaxAlert}}<button class="tlink" data-expand="{{.ID}}" data-label="全部 {{len .Items}} 条">全部 {{len .Items}} 条</button>{{end}}</div>
+    </div>
+    <div class="alerts" id="{{.ID}}">
+    {{range $i, $s := .Items}}
+      {{template "overview-signal" (dict "Signal" $s "More" (ge $i $.MaxAlert) "Demo" $.Demo "AIReady" $.AIReady)}}
+    {{end}}
+    </div>
+  </section>
+  {{end}}
+{{end}}
+
+{{define "overview-attention"}}
+  <div id="attention">
+    {{if not .O.Signals}}<div class="notice">最近 14 天没有待查看的提醒。<a href="#sites">查看网站概况 →</a></div>{{end}}
+    {{template "overview-signal-list" (dict "Items" .Alerts "Title" "异常提醒" "ID" "alerts" "Note" "最近 14 天 · 按严重程度排序" "MaxAlert" .MaxAlert "Demo" .Demo "AIReady" .AIReady)}}
+    {{template "overview-signal-list" (dict "Items" .Opportunities "Title" "涨流量与收入机会" "ID" "opps" "Note" "最近 14 天 · 按优化类型排序" "MaxAlert" .MaxAlert "Demo" .Demo "AIReady" .AIReady)}}
+  </div>
+{{end}}
+
+{{define "overview-dismissed"}}
+{{template "overview-attention" .}}
+{{template "signal-count" .}}
+<div hx-swap-oob="delete:#signal-highlight-{{.DismissedID}}"></div>
+{{end}}

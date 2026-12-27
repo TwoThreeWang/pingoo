@@ -53,7 +53,7 @@ func TestOnboardingAndDemoSwitch(t *testing.T) {
 	for _, p := range []string{"/demo/brief", "/chat", "/demo/mail", "/overview", "/reports", "/tour", "/register"} {
 		get(p)
 	}
-	if !strings.Contains(get("/chat"), "阅读完整周报") || !strings.Contains(get("/demo/mail"), "各站一览") || e.aiCalls.Load() != calls || len(e.mails) != 0 {
+	if !strings.Contains(get("/chat"), "阅读完整周报") || !strings.Contains(get("/demo/mail"), "每日早报") || e.aiCalls.Load() != calls || len(e.mails) != 0 {
 		t.Fatal("demo should only preview local examples")
 	}
 	if strings.Contains(get("/overview"), "/dismiss") || strings.Contains(get("/reports"), "立即生成") {
@@ -86,13 +86,8 @@ func TestOnboardingAndDemoSwitch(t *testing.T) {
 		for _, offset := range []int{-8, 8, 14} {
 			now := latest.AddDate(0, 0, 2).In(time.FixedZone("instance", offset*3600))
 			msg, ok := e.srv.Sched.DemoDigest(dctx, u, now)
-			if !ok || !strings.Contains(msg.Title, period.MD(last)) || !strings.Contains(msg.Digest.Intro, "6 个有当天的访客与浏览量") || len(msg.Digest.Sites) != 6 {
+			if !ok || !strings.Contains(msg.Title, period.MD(last)) || !strings.Contains(msg.Digest.Overview.Label, "6 个网站") || !strings.Contains(msg.Digest.Period, period.MD(last)) {
 				t.Fatalf("wrong demo day for UTC%+d: %+v", offset, msg.Digest)
-			}
-			for _, row := range msg.Digest.Sites {
-				if row.Visitors == "—" || row.Views == "—" || row.Date != "" {
-					t.Errorf("incomplete preview row: %+v", row)
-				}
 			}
 		}
 		e.exec("DELETE FROM ga_daily WHERE site_id IN (SELECT id FROM sites WHERE user_id=$1)", uid)

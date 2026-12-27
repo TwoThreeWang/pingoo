@@ -22,6 +22,7 @@ import (
 	"pingoo/internal/llm"
 	"pingoo/internal/metrics"
 	"pingoo/internal/period"
+	"pingoo/internal/signals"
 )
 
 // md 渲染 AI 写的 Markdown。goldmark 默认会丢掉原始 HTML、过滤 javascript: 链接；
@@ -596,23 +597,7 @@ func funcMap() template.FuncMap {
 			}
 			return s[len(s)-1]
 		},
-		"signalSection": func(kind string) string {
-			switch kind {
-			case "page_surge", "page_decline", "page_new":
-				return "content"
-			case "new_referrer", "ai_referrer":
-				return "sources"
-			case "rank_drop", "near_top", "low_ctr":
-				return "search"
-			case "mobile_gap":
-				return "audience"
-			case "not_found", "tracking_broken":
-				return "health"
-			case "ad_rpm_drop", "ad_low_page":
-				return "ads"
-			}
-			return "metrics"
-		},
+		"signalURL":   signals.DataURL,
 		"diagnosable": func(sev string) bool { return sev == "critical" || sev == "warn" || sev == "chance" },
 		"sigActionLabel": func(sev, kind string) string {
 			if sev == "chance" || kind == "page_decline" {

@@ -166,7 +166,7 @@ func TestOverviewBriefKeepsPageAndQueryInDetails(t *testing.T) {
 		t.Fatalf("overview: calls=%d, err=%v", calls.Load(), err)
 	}
 	req := (*bodies)[0]
-	if !strings.Contains(req, "120～180") || strings.Contains(req, "150～250") || strings.Contains(siteInsightPrompt, "120～180") {
+	if !strings.Contains(req, "省掉日期、总量、前后数值和逐站对比") || strings.Contains(req, "4～6 个") || strings.Contains(req, "150～250") || strings.Contains(siteInsightPrompt, "首页简报") {
 		t.Fatal("overview and site writing guidance should be independent")
 	}
 	out := e.presentInsight(d, draft, false)
@@ -177,6 +177,27 @@ func TestOverviewBriefKeepsPageAndQueryInDetails(t *testing.T) {
 		if !strings.Contains(req, ref) || strings.Contains(req, label) || !strings.Contains(strings.Join(out.Details, "\n"), label) {
 			t.Errorf("missing evidence or unmasked model input for %s", ref)
 		}
+	}
+}
+
+func TestOverviewVisitorPrompt(t *testing.T) {
+	var d briefing
+	d.add("8 个网站合计访客 163,087，上期 233,241")
+	d.add("[[S1]] 访客 156,746，上期 225,532")
+	const reply = `{"headline":"[[S1]]的访客减少，带动整体流量下滑","lede":"这次下滑几乎都来自这个站。先看访客减少集中在哪几天，再查当天的流量来源。"}`
+	c, calls, bodies := fakeAI(t, reply)
+	draft, _, ok, err := brief(context.Background(), c, d.lines, overviewInsightPrompt, d.insightRefs().validate)
+	if !ok || err != nil || calls.Load() != 1 {
+		t.Fatalf("overview: calls=%d, err=%v", calls.Load(), err)
+	}
+	req := (*bodies)[0]
+	if !strings.Contains(req, "156,746") || !strings.Contains(req, "163,087") || !strings.Contains(req, "先在心里选一件事") {
+		t.Fatal("missing visitor evidence or overview instructions")
+	}
+	e := toolEnv{sites: []store.Site{{Name: "Moovie"}}}
+	out := e.presentInsight(d, draft, false)
+	if out.Headline != "Moovie的访客减少，带动整体流量下滑" || out.Lede != draft.Lede {
+		t.Fatalf("unexpected summary: %+v", out)
 	}
 }
 

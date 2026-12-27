@@ -341,8 +341,8 @@ func TestE2EPagesRangesAndSession(t *testing.T) {
 	if a != b || !strings.Contains(a, "data-detail") {
 		t.Error("内容表格不应该受对比方式影响")
 	}
-	// 不合法的范围退回默认（7 天），不报错
-	if rec := e.do("GET", fmt.Sprintf("/sites/%d?from=2026-13-40&to=x", sid), nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "range=d7") {
+	// 不合法的范围退回默认（昨天），不报错
+	if rec := e.do("GET", fmt.Sprintf("/sites/%d?from=2026-13-40&to=x", sid), nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "range=yesterday") {
 		t.Errorf("不合法的日期应该退回默认范围: %d", rec.Code)
 	}
 	// 演示账号不能改任何东西、不能用 AI、进不了后台
@@ -356,10 +356,10 @@ func TestE2EPagesRangesAndSession(t *testing.T) {
 		t.Errorf("演示账号进不了后台: %d", rec.Code)
 	}
 	// 演示账号不能调用 AI，但能看到预先写好的示例：洞察、周报、诊断
-	if body := e.do("GET", fmt.Sprintf("/sites/%d/part/insight?range=d7", sid), nil).Body.String(); !strings.Contains(body, "演示示例") {
+	if body := e.do("GET", fmt.Sprintf("/sites/%d/part/insight?range=yesterday", sid), nil).Body.String(); !strings.Contains(body, "演示示例") {
 		t.Errorf("演示账号应该看到示例洞察: %.300s", body)
 	}
-	if body := e.do("GET", "/part/overview-insight?range=d7", nil).Body.String(); !strings.Contains(body, "个网站近 7 天共") {
+	if body := e.do("GET", "/part/overview-insight?range=yesterday", nil).Body.String(); !strings.Contains(body, "上周同一天") {
 		t.Errorf("演示账号应该看到全部网站的示例洞察: %.300s", body)
 	}
 	var repID int64
@@ -1144,7 +1144,7 @@ func TestE2EPlans(t *testing.T) {
 	if rec := e.do("POST", "/settings/sites/0", url.Values{"name": {"二号"}, "timezone": {"UTC"}}); !strings.Contains(rec.Header().Get("HX-Trigger"), asciiJSON("最多 3 个网站")) {
 		t.Errorf("免费版只能有 3 个网站: %q", rec.Header().Get("HX-Trigger"))
 	}
-	if body := e.do("GET", "/overview?cmp=yoy", nil).Body.String(); !strings.Contains(body, "比去年同期 🔒") {
+	if body := e.do("GET", "/overview?range=d7&cmp=yoy", nil).Body.String(); !strings.Contains(body, "比去年同期 🔒") {
 		t.Error("免费版的“比去年同期”应该是锁着的")
 	}
 	if body := e.do("GET", "/settings", nil).Body.String(); !strings.Contains(body, "当前版本</span> <b>免费版</b>") || !strings.Contains(body, `name="digest"`) {
@@ -1169,7 +1169,7 @@ func TestE2EPlans(t *testing.T) {
 	if rec := e.do("POST", "/settings/sites/0", url.Values{"name": {"二号"}, "timezone": {"UTC"}}); strings.Contains(rec.Header().Get("HX-Trigger"), asciiJSON("最多")) {
 		t.Error("专业版可以添加更多网站")
 	}
-	if body := e.do("GET", "/overview?cmp=yoy", nil).Body.String(); strings.Contains(body, "比去年同期 🔒") {
+	if body := e.do("GET", "/overview?range=d7&cmp=yoy", nil).Body.String(); strings.Contains(body, "比去年同期 🔒") {
 		t.Error("专业版近 7 天可以和去年同期比")
 	}
 	body := e.do("GET", "/settings", nil).Body.String()
@@ -1570,7 +1570,7 @@ func TestE2EInsightLocalSummary(t *testing.T) {
 	if data, _, _, err := e.st.InsightCard(ctx, id, ins, 0); err != nil || len(data) == 0 {
 		t.Fatalf("saved local card is unavailable for diagnosis: %v", err)
 	}
-	rec := e.do("GET", fmt.Sprintf("/sites/%d/part/insight", id), url.Values{})
+	rec := e.do("GET", fmt.Sprintf("/sites/%d/part/insight?range=d7", id), url.Values{})
 	body := rec.Body.String()
 	if rec.Code != 200 {
 		t.Fatal(rec.Code)
@@ -1598,7 +1598,7 @@ func TestE2EInsightLocalSummary(t *testing.T) {
 	e.exec("UPDATE insights SET period_start=period_start-1,period_end=period_end-1,created_at=created_at-interval '21 hours' WHERE site_id=$1", id)
 	e.exec("UPDATE users SET auto_ai=true WHERE id=1")
 	calls := e.aiCalls.Load()
-	body = e.do("GET", fmt.Sprintf("/sites/%d/part/insight", id), nil).Body.String()
+	body = e.do("GET", fmt.Sprintf("/sites/%d/part/insight?range=d7", id), nil).Body.String()
 	for _, want := range []string{"35%", "浏览集中在一天", "已暂停自动重试", "按最新数据重新生成"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("missing %s: %s", want, body)
@@ -1607,7 +1607,7 @@ func TestE2EInsightLocalSummary(t *testing.T) {
 	if calls != e.aiCalls.Load() || strings.Contains(body, "正在重新生成") {
 		t.Fatal("retried automatically after too many failures")
 	}
-	rec = e.do("POST", fmt.Sprintf("/sites/%d/part/insight", id), url.Values{})
+	rec = e.do("POST", fmt.Sprintf("/sites/%d/part/insight?range=d7", id), url.Values{})
 	if strings.Contains(rec.Header().Get("HX-Trigger"), asciiJSON("没能开始生成")) {
 		t.Fatal("saved fallback misreported as failure to start")
 	}

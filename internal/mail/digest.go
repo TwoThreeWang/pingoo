@@ -1,71 +1,62 @@
 package mail
 
-import (
-	"fmt"
-	"strings"
-)
+import "strings"
 
-// 邮件的两种格式共用同一份发现、数字、日期和链接。
+// 邮件的两种格式共用同一份发现、日期和链接。
 type Digest struct {
-	Intro           string
-	Findings        []DigestItem
-	Sites           []DigestRow
-	Alerts, Reports []DigestLink
+	Intro, Preview, DataNote, Period string
+	Findings                         []DigestItem
+	Reports                          []DigestLink
+	Overview                         DigestLink
 }
 
 type DigestItem struct {
-	Title, Detail string
-	Links         []DigestLink
+	Title, Detail, Extra string
+	Link                 DigestLink
 }
 
 type DigestLink struct{ Label, URL string }
 
-type DigestRow struct{ Name, Date, Visitors, Delta, Views, Search string }
+const digestSettings = "你可以在 Pingoo 的「设置 → 报告」里关闭每日早报。"
 
-const digestNote = "访客增减与上周同一天相比。— 表示没有对应日期的记录；0 表示已有记录，数值为零。Google 搜索数据可能补记。"
-const digestSettings = "可在「设置 → 报告」关闭每日邮件简报。"
-
-const digestTemplate = `{{define "digest-link"}}{{if .URL}}<a href="{{.URL}}" style="` + linkStyle + `">{{.Label}}</a>{{else}}{{.Label}}{{end}}{{end -}}
-{{define "digest"}}<p>{{.Intro}}</p>
-{{range .Findings}}<h3>{{.Title}}</h3><p style="white-space:pre-line">{{.Detail}}</p>{{range .Links}}<div>{{template "digest-link" .}}</div>{{end}}{{end}}
-{{if .Alerts}}<h3>需要关注</h3>{{range .Alerts}}<div>{{template "digest-link" .}}</div>{{end}}{{end}}
-<h3>各站一览</h3><table cellpadding="4" cellspacing="0" style="border-collapse:collapse;width:100%;font-size:14px;text-align:right">
-<thead><tr><th align="left">网站</th><th>访客</th><th>比上周</th><th>浏览量</th><th>搜索点击</th></tr></thead>
-<tbody>{{range .Sites}}<tr><th align="left" scope="row" style="overflow-wrap:anywhere">{{.Name}}{{if .Date}}<br><small>{{.Date}}</small>{{end}}</th><td>{{.Visitors}}</td><td>{{.Delta}}</td><td>{{.Views}}</td><td>{{.Search}}</td></tr>{{end}}</tbody></table>
-<p><small>` + digestNote + `</small></p>{{if .Reports}}<h3>新出的报告</h3>{{range .Reports}}<div>{{template "digest-link" .}}</div>{{end}}{{end}}
-<p><small>` + digestSettings + `</small></p>{{end}}`
+const digestTemplate = `{{define "digest-link"}}{{if .URL}}<a href="{{.URL}}" style="` + linkStyle + `">{{.Label}} →</a>{{end}}{{end -}}
+{{define "digest"}}<p style="font-size:16px;line-height:1.75">{{.Intro}}</p>
+{{range .Findings}}<h3 style="margin:26px 0 8px;font-size:17px">{{.Title}}</h3>
+<p style="margin:0 0 10px;line-height:1.8">{{.Detail}}</p>
+{{if .Extra}}<p style="margin:0 0 10px;line-height:1.8">{{.Extra}}</p>{{end}}
+{{if .Link.URL}}<p style="margin:0;font-weight:600">{{template "digest-link" .Link}}</p>{{end}}{{end}}
+{{if .DataNote}}<h3 style="margin:26px 0 8px;font-size:16px">数据提醒</h3><p style="margin:0">{{.DataNote}}</p>{{end}}
+{{if .Reports}}<h3>新出的报告</h3>{{range .Reports}}<div>{{template "digest-link" .}}</div>{{end}}{{end}}
+{{if .Overview.URL}}<p style="margin-top:24px">{{template "digest-link" .Overview}}</p>{{end}}
+<p style="font-size:13px;color:#666;border-top:1px solid #ddd;padding-top:16px">{{.Period}}<br>` + digestSettings + `</p>{{end}}`
 
 func (d Digest) text() string {
 	var b strings.Builder
 	b.WriteString(d.Intro)
 	link := func(l DigestLink) {
-		b.WriteString("\n" + l.Label)
 		if l.URL != "" {
-			b.WriteString(" " + l.URL)
+			b.WriteString("\n" + l.Label + " → " + l.URL)
 		}
 	}
 	for _, item := range d.Findings {
-		fmt.Fprintf(&b, "\n\n%s\n%s", item.Title, item.Detail)
-		for _, l := range item.Links {
-			link(l)
+		b.WriteString("\n\n" + item.Title + "\n" + item.Detail)
+		if item.Extra != "" {
+			b.WriteString("\n\n" + item.Extra)
 		}
+		link(item.Link)
 	}
-	if len(d.Alerts) > 0 {
-		b.WriteString("\n\n需要关注")
-		for _, l := range d.Alerts {
-			link(l)
-		}
+	if d.DataNote != "" {
+		b.WriteString("\n\n数据提醒\n" + d.DataNote)
 	}
-	b.WriteString("\n\n各站一览")
-	for _, row := range d.Sites {
-		fmt.Fprintf(&b, "\n%s%s · 访客 %s（比上周 %s）· 浏览量 %s · 搜索点击 %s", row.Name, row.Date, row.Visitors, row.Delta, row.Views, row.Search)
-	}
-	b.WriteString("\n" + digestNote)
 	if len(d.Reports) > 0 {
 		b.WriteString("\n\n新出的报告")
 		for _, l := range d.Reports {
 			link(l)
 		}
 	}
-	return b.String() + "\n\n" + digestSettings
+	if d.Overview.URL != "" {
+		b.WriteString("\n")
+		link(d.Overview)
+	}
+	return b.String() + "\n\n" + d.Period + "\n" + digestSettings
 }

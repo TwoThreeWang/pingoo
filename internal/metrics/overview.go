@@ -109,13 +109,22 @@ func NormGSCSite(s string) string {
 
 // ExactSearchTotals 返回严格按 r.Start..r.End 与 r.PrevStart..r.PrevEnd 汇总的搜索点击，不截断对比期窗口。
 func (m *Svc) ExactSearchTotals(ctx context.Context, siteID int64, r period.Range) (cur, prev int) {
+	cur, prev, _, _ = m.ExactSearchCounts(ctx, siteID, r)
+	return
+}
+
+// ExactSearchCounts 使用同一组固定日期，避免搜索延迟导致点击和曝光的统计窗口不一致。
+func (m *Svc) ExactSearchCounts(ctx context.Context, siteID int64, r period.Range) (cur, prev, impressions, prevImpressions int) {
 	if r.Hourly {
-		return 0, 0
+		return
 	}
 	_ = m.Store.Pool.QueryRow(ctx, `SELECT coalesce(sum(clicks) FILTER (WHERE date BETWEEN $2 AND $3),0),
-		coalesce(sum(clicks) FILTER (WHERE date BETWEEN $4 AND $5),0) FROM gsc_daily WHERE site_id=$1 AND date BETWEEN $4 AND $3`,
-		siteID, r.Start, r.End, r.PrevStart, r.PrevEnd).Scan(&cur, &prev)
-	return cur, prev
+		coalesce(sum(clicks) FILTER (WHERE date BETWEEN $4 AND $5),0),
+		coalesce(sum(impressions) FILTER (WHERE date BETWEEN $2 AND $3),0),
+		coalesce(sum(impressions) FILTER (WHERE date BETWEEN $4 AND $5),0)
+		FROM gsc_daily WHERE site_id=$1 AND date BETWEEN $4 AND $3`,
+		siteID, r.Start, r.End, r.PrevStart, r.PrevEnd).Scan(&cur, &prev, &impressions, &prevImpressions)
+	return
 }
 
 // SearchWindowGap 按与搜索汇总一致的窗口校验覆盖。
@@ -229,14 +238,15 @@ func (m *Svc) Overview(ctx context.Context, sites []store.Site, r period.Range, 
 				c.VisitorsNoCompare = c.VisitorsGap != ""
 				c.PV, c.PVPrev = cur.PV, prev.PV
 				c.Series = m.VisitorSeries(ctx, site, sr)
-				if !sr.Hourly && m.HasAds(ctx, site.ID) {
+				if !sr.Live && m.HasAds(ctx, site.ID) {
 					c.HasAds = true
 					c.AdRevenue = m.AdTotals(ctx, site.ID, sr.Start, sr.End).Revenue
 					c.AdRevPrev = m.AdTotals(ctx, site.ID, sr.PrevStart, sr.PrevEnd).Revenue
-					c.AdsGap = m.TableGap(ctx, site.ID, "ga_daily", sr)
+					c.AdsGap = m.TableGap(ctx, site.ID, "ga_daily", sr.Daily())
 					c.AdsNoCompare = c.AdsGap != ""
 				}
 			}
+			sr = sr.Daily()
 			gscLatest := gscLatests[i]
 			c.HasGSC = site.Demo || site.GSCSite != "" || !gscLatest.IsZero()
 			c.Clicks, c.ClicksPrev, c.HasSearch = m.SearchTotals(ctx, site.ID, sr, gscLatest)
@@ -266,7 +276,7 @@ func (m *Svc) Overview(ctx context.Context, sites []store.Site, r period.Range, 
 				}
 			}
 			c.Status = cardStatus(c)
-			if !sr.Hourly {
+			if !r.Hourly {
 				// 图上标注：这段时间里最重要、且带短标签的信号
 				var best *store.Signal
 				for i := range ov.Signals {
@@ -302,7 +312,7 @@ func (m *Svc) Overview(ctx context.Context, sites []store.Site, r period.Range, 
 
 	known := false
 	var searchRef *period.Range
-	shared := m.SharedSearch(ctx, sites, ovRange, false)
+	shared := m.SharedSearch(ctx, sites, ovRange.Daily(), false)
 	seenGSC := map[string]bool{}
 	for _, c := range cards {
 		if c.HasGA {
@@ -316,7 +326,7 @@ func (m *Svc) Overview(ctx context.Context, sites []store.Site, r period.Range, 
 			}
 		}
 		key := NormGSCSite(c.Site.GSCSite)
-		if c.HasGSC && !r.Hourly && !seenGSC[key] {
+		if c.HasGSC && !r.Live && !seenGSC[key] {
 			if group, ok := shared[key]; ok {
 				seenGSC[key] = true
 				c.Clicks, c.ClicksPrev, c.HasSearch = group.Cur, group.Prev, group.HasData

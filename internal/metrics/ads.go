@@ -68,7 +68,9 @@ func (m *Svc) AdTotals(ctx context.Context, siteID int64, from, to any) AdTotals
 //   - top：收入最高的页面（附带浏览量、RPM、和上一期比）；
 //   - low：浏览量排前 50、但 RPM 不到全站一半的页面——流量已经有了，钱没赚到：可能广告位少、广告没加载出来，或者页面类型不适合放广告。
 func (m *Svc) Ads(ctx context.Context, site store.Site, r period.Range, tab string) Ads {
-	r = r.Sequential()
+	if r.Compare != period.CompareWeek {
+		r = r.Sequential()
+	}
 	a := Ads{Has: m.HasAds(ctx, site.ID), Currency: site.Currency}
 	if !a.Has {
 		return a

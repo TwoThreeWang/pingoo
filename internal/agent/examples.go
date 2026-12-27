@@ -14,7 +14,7 @@ import (
 // ========== 演示账号的示例 ==========
 //
 // 演示账号不能调用 AI，但访客需要看到 AI 功能是什么样子。DemoExamples 按演示数据里的真实数字和“需要关注”
-// 拼出几份示例：全部网站和每个网站“近 7 天”的洞察、上周的周报、每个网站一份诊断。不调用 AI、不消耗次数；
+// 拼出几份示例：全部网站和每个网站“昨天”的洞察、上周的周报、每个网站一份诊断。不调用 AI、不消耗次数；
 // 模型一栏写“示例”，正文里也说明是示例。演示数据每天刷新时会跟着重新生成。
 
 // ExampleModel 是示例内容的“模型”名。
@@ -36,7 +36,7 @@ func DemoExamples(ctx context.Context, st *store.Store, m *metrics.Svc, sites []
 		if err != nil {
 			return err
 		}
-		r := period.Resolve("d7", now, zone)
+		r := period.Resolve(DefaultInsightRange(nil), now, zone).Daily()
 		data := e.briefFacts(ctx, r)
 		content := e.presentInsight(data, InsightContent{}, id != nil)
 		return writeInsight(ctx, st, id, r, content)
@@ -223,6 +223,7 @@ func snapshotRow(ctx context.Context, m *metrics.Svc, s store.Site, r period.Ran
 	if hasGA {
 		cur, prev := m.Totals(ctx, s, r)
 		row.Visitors, row.PrevVis = cur.Users, prev.Users
+		row.Views, row.PrevViews = cur.PV, prev.PV
 		row.VisitorsGap = m.TotalsGap(ctx, s.ID, r, cur, prev)
 		row.VisitorsNoCompare = row.VisitorsGap != ""
 		row.Spark = m.DailySeries(ctx, s.ID, r, "ga_daily", "sum(active_users)::float8").Cur

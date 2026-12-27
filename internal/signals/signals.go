@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net/url"
 	"strings"
 	"time"
 
@@ -20,6 +21,45 @@ type Detector struct {
 
 // Kind 是一种提醒。Kinds 的顺序就是设置页里显示的顺序。
 type Kind struct{ Key, Label, Desc string }
+
+// DataURL 让概览和早报都能直接打开提醒涉及的页面或指标。
+func DataURL(sig store.Signal) string {
+	days, section, tab := 28, "metrics", ""
+	switch sig.Kind {
+	case "page_surge", "page_new":
+		days, section = 7, "content"
+	case "page_decline":
+		section = "content"
+	case "new_referrer", "ai_referrer":
+		section = "sources"
+	case "rank_drop":
+		days, section, tab = 7, "search", "drops"
+	case "near_top":
+		section, tab = "search", "near"
+	case "low_ctr":
+		section, tab = "search", "ctr"
+	case "mobile_gap":
+		section = "audience"
+	case "not_found", "tracking_broken":
+		section = "health"
+	case "ad_rpm_drop", "ad_low_page":
+		section = "ads"
+	case "traffic_drop", "traffic_spike":
+		days = 7
+	}
+	key := fmt.Sprintf("d%d", days)
+	if !sig.EventDate.IsZero() && sig.Kind != "page_surge" && sig.Kind != "new_referrer" {
+		key = period.CustomKey(sig.EventDate.AddDate(0, 0, 1-days), sig.EventDate)
+	}
+	base := fmt.Sprintf("/sites/%d", sig.SiteID)
+	if path, ok := sig.Evidence["path"].(string); ok && path != "" && section == "content" {
+		return base + "/page?range=" + key + "&path=" + url.QueryEscape(path)
+	}
+	if tab != "" {
+		key += "&search=" + tab
+	}
+	return base + "?range=" + key + "#" + section
+}
 
 var Kinds = []Kind{
 	{"tracking_broken", "统计中断", "访客突然接近 0，统计代码可能失效"},

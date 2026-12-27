@@ -50,6 +50,9 @@ func (s *Server) planFor(r *http.Request) store.Plan {
 // withCompare 按 ?cmp= 设置对比期；套餐的每日总数保留得不够和去年同期比时，退回“比上一期”。
 func (s *Server) withCompare(r *http.Request, rg period.Range) (period.Range, bool) {
 	can := s.planFor(r).CanYoY(len(rg.Dates()))
+	if rg.Compare == period.CompareWeek {
+		return rg, can
+	}
 	if !can {
 		return rg.WithCompare(""), false
 	}
@@ -60,7 +63,10 @@ func (s *Server) withCompare(r *http.Request, rg period.Range) (period.Range, bo
 func (s *Server) retentionNote(r *http.Request, rg period.Range, loc *time.Location) string {
 	p := s.planFor(r)
 	keep := time.Now().In(loc).AddDate(0, 0, -p.TotalDays)
-	if period.D(rg.Sequential().PrevStart) >= period.D(keep) {
+	if rg.Compare == period.CompareYoY {
+		rg = rg.Sequential()
+	}
+	if period.D(rg.PrevStart) >= period.D(keep) {
 		return ""
 	}
 	return fmt.Sprintf("%s保留最近 %d 天的每日数据，更早的日子没有数据，和上一期的对比可能不完整。", p.Name, p.TotalDays)
@@ -69,6 +75,12 @@ func (s *Server) retentionNote(r *http.Request, rg period.Range, loc *time.Locat
 // ========== 全部网站概览 ==========
 
 type overviewData struct {
+	Demo          bool
+	DismissedID   int64
+	Todos         overviewTodos
+	SyncIssues    []siteRow
+	Waiting       bool
+	HasGSC        bool
 	Ranges        []struct{ Key, Label string }
 	Range         period.Range
 	O             metrics.Overview
@@ -82,6 +94,23 @@ type overviewData struct {
 	Today         string // 自选日期最晚能选到哪天
 	CanYoY        bool   // 套餐能不能和去年同期比
 	Note          string // 所选范围超出套餐保留期时的说明
+}
+
+type overviewTodos struct {
+	Open, Done []store.Todo
+}
+
+func (s *Server) overviewTodos(ctx context.Context) (overviewTodos, error) {
+	var out overviewTodos
+	rows, err := s.Store.OverviewTodos(ctx)
+	for _, row := range rows {
+		if row.Status == "done" {
+			out.Done = append(out.Done, row)
+		} else {
+			out.Open = append(out.Open, row)
+		}
+	}
+	return out, err
 }
 
 // splitOverviewSignals 把“涨流量/赚钱机会”和“异常止损提醒”分开，机会按可直接优化优先级排在最前。
@@ -122,12 +151,13 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	}
 	key := rangeKey(r)
 	if key == "" {
-		key = "d7"
+		key = agent.DefaultInsightRange(nil)
 	}
 	loc := s.loc()
 	rg, canYoY := s.withCompare(r, period.Resolve(key, time.Now(), loc))
 	d := overviewData{Ranges: period.Keys, Range: rg, NoSites: len(sites) == 0, Sort: r.URL.Query().Get("sort"), MaxAlert: 4,
 		Today: period.D(time.Now().In(loc).AddDate(0, 0, -1)), CanYoY: canYoY, Note: s.retentionNote(r, rg, loc)}
+	d.Demo = currentUser(r) != nil && currentUser(r).Demo
 	if d.Sort == "" {
 		d.Sort = "attention"
 	}
@@ -136,6 +166,23 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	d.AIReady = s.aiStatus(r, "diagnose").Ready
 	if !d.NoSites {
 		d.O = s.M.Overview(ctx, sites, rg, loc)
+		d.Todos, err = s.overviewTodos(ctx)
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		for _, row := range s.syncRows(ctx, sites) {
+			if row.Site.Demo {
+				continue
+			}
+			if row.Paused || row.GA.Status == "error" || row.GSC.Status == "error" {
+				d.SyncIssues = append(d.SyncIssues, row)
+			}
+		}
+		for _, card := range d.O.Cards {
+			d.HasGSC = d.HasGSC || card.HasGSC
+		}
+		d.Waiting = !rg.Live && d.O.GALatest.IsZero() && d.O.GSCLatest.IsZero()
 		d.Opportunities, d.Alerts = splitOverviewSignals(d.O.Signals)
 		sortCards(d.O.Cards, d.Sort)
 		// 页头的日期说明跟着已同步的数据走
@@ -185,21 +232,25 @@ func (s *Server) loc() *time.Location {
 }
 
 type insightView struct {
-	Demo        bool
-	SiteID      int64
-	Range       period.Range
-	Insight     *store.Insight
-	Content     agent.InsightContent
-	Running     bool
-	NoAI        bool
-	AIMsg       string // AI 用不了的原因（没有模型、本月次数用完等）
-	Error       string
-	Todos       []store.Todo
-	PollURL     string
-	RegenURL    string
-	Manual      bool // 这个时间范围不自动生成，需要站长点“生成洞察”
-	RetryPaused bool // 连续失败后仍可手动重试
-	Outdated    bool // 已有的洞察是按另一段日期生成的（例如昨天生成的“今天”）
+	SiteName      string
+	ReportID      int64
+	ReportRunning bool
+	ReportError   bool
+	Demo          bool
+	SiteID        int64
+	Range         period.Range
+	Insight       *store.Insight
+	Content       agent.InsightContent
+	Running       bool
+	NoAI          bool
+	AIMsg         string // AI 用不了的原因（没有模型、本月次数用完等）
+	Error         string
+	Todos         []store.Todo
+	PollURL       string
+	RegenURL      string
+	Manual        bool // 这个时间范围不自动生成，需要站长点“生成洞察”
+	RetryPaused   bool // 连续失败后仍可手动重试
+	Outdated      bool // 已有的洞察是按另一段日期生成的（例如昨天生成的“今天”）
 }
 
 func (s *Server) loadInsight(r *http.Request, site *store.Site, rg period.Range) insightView {
@@ -210,6 +261,7 @@ func (s *Server) loadInsight(r *http.Request, site *store.Site, rg period.Range)
 	if site != nil {
 		sid = &site.ID
 		v.SiteID = site.ID
+		v.SiteName = site.Name
 		v.PollURL = fmt.Sprintf("/sites/%d/part/insight?range=%s", site.ID, rg.Key)
 	} else {
 		v.PollURL = "/part/overview-insight?range=" + rg.Key
@@ -228,10 +280,15 @@ func (s *Server) loadInsight(r *http.Request, site *store.Site, rg period.Range)
 		v.Insight = &ins
 		if ins.HasSummary() {
 			_ = json.Unmarshal(ins.Content, &v.Content)
+			if site == nil && v.Content.Headline != "" {
+				v.ReportID, v.ReportRunning, err = s.Store.OverviewReportID(ctx, ins.PeriodStart, ins.PeriodEnd)
+				v.ReportError = err != nil
+			}
 			if ins.Model == "本地统计" {
 				v.Content.FormatCachedSummary(site != nil)
 			}
 			if site != nil {
+				v.Content.FormatPageNames()
 				v.Todos, _ = s.Store.Todos(ctx, site.ID, "insight", ins.ID)
 			}
 		}
@@ -250,7 +307,7 @@ func (s *Server) loadInsight(r *http.Request, site *store.Site, rg period.Range)
 	if v.Insight != nil && v.Insight.Status == "running" && !v.Running && !periodMismatch {
 		v.Error = "上次生成没有完成（可能是服务重启了），可以重新生成"
 	}
-	// 只有打开了“自动生成 AI 内容”的用户，默认时间范围（近 7 天）才会在没有洞察、洞察超过 20 小时或统计起止日期已变化时自动生成；
+	// 只有打开了“自动生成 AI 内容”的用户，默认时间范围（昨天）才会在没有洞察、洞察超过 20 小时或统计起止日期已变化时自动生成；
 	// 其他情况等用户点“生成洞察”，避免在用户不知情时消耗每月 AI 次数
 	u := currentUser(r)
 	auto := rg.Key == agent.DefaultInsightRange(site) && u != nil && u.AutoAI && (site == nil || !s.planFor(r).Paused(*site))
@@ -332,7 +389,7 @@ func (s *Server) overviewInsightRange(r *http.Request) period.Range {
 	ctx := r.Context()
 	key := rangeKey(r)
 	if key == "" {
-		key = "d7"
+		key = agent.DefaultInsightRange(nil)
 	}
 	rg := period.Resolve(key, time.Now(), s.loc())
 	if sites, err := s.Store.Sites(ctx); err == nil && len(sites) > 0 {
@@ -380,24 +437,37 @@ func (s *Server) dismissSignal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	toast(w, "已忽略，同一个信号以后不再提醒")
+	if isHX(r) {
+		d := overviewData{DismissedID: pathID(r), MaxAlert: 4, AIReady: s.aiStatus(r, "diagnose").Ready}
+		var err error
+		d.O.Signals, err = s.Store.OpenSignals(r.Context(), 0, 14)
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		d.Opportunities, d.Alerts = splitOverviewSignals(d.O.Signals)
+		s.part(w, "overview-dismissed", d)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 }
 
 // ========== 网站详情 ==========
 
 type siteData struct {
-	Site     store.Site
-	Sites    []store.Site
-	Statuses map[int64]string
-	Ranges   []struct{ Key, Label string }
-	Range    period.Range
-	Live     int
-	GASync   time.Time
-	GSC      time.Time
-	Status   string
-	Metric   string
-	Tiles    []metrics.Tile
-	Today    string // 自选日期最晚能选到哪天
+	SearchTab string
+	Site      store.Site
+	Sites     []store.Site
+	Statuses  map[int64]string
+	Ranges    []struct{ Key, Label string }
+	Range     period.Range
+	Live      int
+	GASync    time.Time
+	GSC       time.Time
+	Status    string
+	Metric    string
+	Tiles     []metrics.Tile
+	Today     string // 自选日期最晚能选到哪天
 	// NoHistory：选了“去年同期”，但那段时间没有数据可比
 	NoHistory bool
 	// DetailFrom：明细数据（页面、来源等）从哪天开始有；选的范围比它早时要提示
@@ -433,9 +503,13 @@ func (s *Server) siteAndRange(r *http.Request) (store.Site, period.Range, error)
 	}
 	key := rangeKey(r)
 	if key == "" {
-		key = "d7"
+		key = agent.DefaultInsightRange(nil)
 	}
-	return site, s.M.SyncedRange(r.Context(), site, key), nil
+	rg := s.M.SyncedRange(r.Context(), site, key)
+	if r.URL.Query().Get("cmp") == period.CompareWeek && !strings.HasSuffix(r.URL.Path, "/part/insight") {
+		rg = rg.WithCompare(period.CompareWeek)
+	}
+	return site, rg, nil
 }
 
 // siteAndRangeCmp 和 siteAndRange 一样，但对比期按 ?cmp= 来（可以是去年同期）。只有核心指标和趋势图用它。
@@ -454,6 +528,10 @@ func (s *Server) sitePage(w http.ResponseWriter, r *http.Request) {
 	}
 	d := siteData{Site: site, Ranges: period.Keys, Range: rg, Metric: "v",
 		Today: period.D(time.Now().In(site.Location()).AddDate(0, 0, -1))}
+	switch tab := r.URL.Query().Get("search"); tab {
+	case "near", "ctr", "drops":
+		d.SearchTab = tab
+	}
 	d.NoHistory = rg.Compare == period.CompareYoY && !s.M.HasDaily(ctx, site.ID, rg.PrevStart, rg.PrevEnd)
 	d.CanYoY = s.planFor(r).CanYoY(len(rg.Dates()))
 	d.HasAds = s.M.HasAds(ctx, site.ID)
@@ -463,7 +541,11 @@ func (s *Server) sitePage(w http.ResponseWriter, r *http.Request) {
 	d.Note = s.retentionNote(r, rg, site.Location())
 	// 明细从哪天开始有（清理过期数据时会跟着往后挪）
 	if st, err := s.Store.SyncState(ctx, site.ID, "ga"); err == nil && st.BackfilledFrom != nil && !site.Demo {
-		if period.D(rg.Sequential().PrevStart) < period.D(*st.BackfilledFrom) {
+		detail := rg
+		if rg.Compare == period.CompareYoY {
+			detail = rg.Sequential()
+		}
+		if period.D(detail.PrevStart) < period.D(*st.BackfilledFrom) {
 			d.DetailFrom = *st.BackfilledFrom
 		}
 	}
@@ -471,7 +553,7 @@ func (s *Server) sitePage(w http.ResponseWriter, r *http.Request) {
 	d.Live = s.M.Realtime(ctx, site)
 	d.GASync = s.M.GALatest(ctx, site.ID)
 	d.GSC = s.M.GSCLatest(ctx, site.ID)
-	d.Tiles = s.M.Tiles(ctx, site, rg)
+	d.Tiles = s.M.Tiles(ctx, site, rg.Daily())
 	d.Statuses = map[int64]string{}
 	sigs, _ := s.Store.OpenSignals(ctx, 0, 14)
 	for _, x := range sigs {
@@ -548,6 +630,9 @@ func (s *Server) siteChart(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		t, _ = metrics.TileDef("v")
 	}
+	if t.Key != "v" {
+		rg = rg.Daily()
+	}
 	if rg.Hourly && t.Key != "v" {
 		t, _ = metrics.TileDef("v")
 	}
@@ -575,6 +660,7 @@ type tabView struct {
 }
 
 func detailRange(rg period.Range, site store.Site) period.Range {
+	rg = rg.Daily()
 	if rg.Hourly {
 		return period.Resolve("d7", time.Now(), site.Location())
 	}
@@ -601,7 +687,7 @@ func (s *Server) siteContent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	rows, err := s.M.Content(ctx, site, rg, tab)
+	rows, err := s.M.Content(ctx, site, eff, tab)
 	v.Rows = rows
 	if err != nil {
 		v.Error = err.Error()
@@ -625,6 +711,7 @@ func (s *Server) sitePageDetail(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	rg = rg.Daily()
 	d := s.M.PageDetail(r.Context(), site, rg, r.URL.Query().Get("path"))
 	s.part(w, "page-detail", pageDetailView{SiteID: site.ID, Range: rg, D: d, Chart: chartJSON(d.Series, "", "浏览", "count")})
 }
@@ -647,7 +734,7 @@ func (s *Server) siteSources(w http.ResponseWriter, r *http.Request) {
 		s.part(w, "site-sources", v)
 		return
 	}
-	rows, err := s.M.Sources(ctx, site, rg, tab)
+	rows, err := s.M.Sources(ctx, site, eff, tab)
 	if v.Incomplete {
 		for i := range rows {
 			rows[i].IsNew = false
@@ -684,6 +771,7 @@ func (s *Server) siteSearch(w http.ResponseWriter, r *http.Request) {
 	if tab == "" {
 		tab = "top"
 	}
+	rg = rg.Daily()
 	v := searchView{tabView: tabView{SiteID: site.ID, Range: rg, Tab: tab, Tabs: metrics.SearchTabs}}
 	v.NoGSC = site.GSCSite == "" && !site.Demo
 	v.Smalls, v.Latest, v.HasData = s.M.SearchSmalls(ctx, site, rg)
@@ -724,6 +812,7 @@ func (s *Server) siteAudience(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	rg = rg.Daily()
 	a := s.M.Audience(r.Context(), site, rg)
 	s.part(w, "site-audience", map[string]any{"A": a, "Range": rg, "SiteID": site.ID})
 }
@@ -740,8 +829,12 @@ func (s *Server) siteAds(w http.ResponseWriter, r *http.Request) {
 	if tab != "low" {
 		tab = "top"
 	}
+	rg = rg.Daily()
 	a := s.M.Ads(ctx, site, rg, tab)
-	sr := rg.Sequential()
+	sr := rg.Daily()
+	if sr.Compare == period.CompareYoY {
+		sr = sr.Sequential()
+	}
 	tiles := metrics.AdTiles(a.Cur, a.Prev)
 	if adTotalGap := s.M.TableGap(ctx, site.ID, "ga_daily", sr); adTotalGap != "" {
 		for i := range tiles {
@@ -877,6 +970,15 @@ func (s *Server) todoToggle(w http.ResponseWriter, r *http.Request) {
 	if done {
 		toast(w, "已记录完成时间")
 	}
+	if r.FormValue("overview") == "1" {
+		todos, err := s.overviewTodos(r.Context())
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		s.part(w, "overview-todos", todos)
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -951,6 +1053,7 @@ func (s *Server) sitePageAnalysis(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, fmt.Sprintf("/sites/%d", site.ID), http.StatusSeeOther)
 		return
 	}
+	rg = rg.Daily()
 	p := s.M.PageAnalysis(ctx, site, rg, path)
 	if rg.Hourly {
 		rg = s.M.SyncedRange(ctx, site, "d7")

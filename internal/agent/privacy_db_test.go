@@ -391,11 +391,11 @@ func TestDemoInsightSiteTimezones(t *testing.T) {
 	if err := DemoExamples(ctx, st, m, sites); err != nil {
 		t.Fatal(err)
 	}
-	west, err := st.LatestInsight(ctx, &sites[0].ID, "d7")
+	west, err := st.LatestInsight(ctx, &sites[0].ID, "yesterday")
 	if err != nil {
 		t.Fatal(err)
 	}
-	east, err := st.LatestInsight(ctx, &sites[1].ID, "d7")
+	east, err := st.LatestInsight(ctx, &sites[1].ID, "yesterday")
 	if err != nil {
 		t.Fatal(err)
 	}

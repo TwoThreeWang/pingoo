@@ -17,12 +17,16 @@
     {{range $i, $item := .Content.Items}}
     <article class="ins">
       {{if eq .Type "good"}}<span class="st">{{icon "good"}}亮点</span>{{else if eq .Type "warn"}}<span class="st">{{icon "warn"}}留意</span>{{else}}<span class="st">{{icon "chance"}}机会</span>{{end}}
-      <h3>{{if .Path}}<a class="ins-page" href="/sites/{{$.SiteID}}/page?range={{$range}}&amp;path={{.Path}}">{{.Title}}</a>{{else}}{{.Title}}{{end}}</h3>
+      <h3>{{if .Path}}<a class="ins-page" href="/sites/{{$.SiteID}}/page?range={{$range}}{{if eq $.Range.Compare "week"}}&amp;cmp=week{{end}}&amp;path={{.Path}}">{{.PageName}}</a>{{else}}{{.Title}}{{end}}</h3>
+      {{if .Path}}<div class="ins-page-meta">
+        <span class="mono">{{.Path}}</span>
+        {{if and (ne .Title .PageName) (ne .Title .Path)}}<span>{{.Title}}</span>{{end}}
+      </div>{{end}}
       <div class="ev">{{bold .Evidence}}{{if .Guess}}<span class="guess">推测</span>{{end}}</div>
       <div class="acts">
         {{if .SignalID}}<button class="act main" data-diagnose="/sites/{{$.SiteID}}/diagnose?signal={{.SignalID}}">深入分析 <span class="arr">→</span></button>
         {{else}}<button class="act main" data-diagnose="/sites/{{$.SiteID}}/diagnose?insight={{$.Insight.ID}}&amp;item={{$i}}">深入分析 <span class="arr">→</span></button>{{end}}
-        {{if .Path}}<a class="act" href="/sites/{{$.SiteID}}/page?range={{$range}}&amp;path={{.Path}}">单页分析 <span class="arr">→</span></a>
+        {{if .Path}}<a class="act" href="/sites/{{$.SiteID}}/page?range={{$range}}{{if eq $.Range.Compare "week"}}&amp;cmp=week{{end}}&amp;path={{.Path}}">单页分析 <span class="arr">→</span></a>
         {{else if .Section}}<a class="act" href="#{{.Section}}" data-goto="{{.Section}}">{{if eq .Section "search"}}查看搜索表现{{else}}查看数据{{end}} <span class="arr">→</span></a>{{end}}
       </div>
     </article>
@@ -51,7 +55,7 @@
 {{else if .Manual}}
   <div class="kicker mono"><span class="dia"></span>{{.Range.Kicker}}洞察</div>
   <h2 class="headline">这段时间还没有 AI 洞察。</h2>
-  <p class="say stat-lines" style="margin-top:0">为了节省 AI 用量，只有“7 天”的洞察会每天自动生成。下面的指标、内容、来源、搜索数据都已经是这段时间的；需要洞察的话点一下，大约 30～60 秒。</p>
+  <p class="say stat-lines" style="margin-top:0">生成洞察后，可以查看值得关注的页面、流量来源和搜索变化。也可以直接<a class="tlink" href="#metrics">查看核心指标</a>。</p>
   <button class="act main" hx-post="{{.RegenURL}}" hx-target="#insight-body" hx-swap="innerHTML">生成洞察 <span class="arr">→</span></button>
 {{else}}
   <div class="kicker mono"><span class="dia"></span>{{.Range.Kicker}}洞察</div>
@@ -78,7 +82,7 @@
 
 {{define "site-content"}}{{$v := .}}
 <div id="content-body" class="loading-dim">
-  {{template "tabs" (dict "Tabs" .Tabs "Tab" .Tab "URL" (printf "/sites/%d/part/content?range=%s" .SiteID .Range.Key) "ID" "content-body")}}
+  {{template "tabs" (dict "Tabs" .Tabs "Tab" .Tab "URL" (printf "/sites/%d/part/content?range=%s" .SiteID .Range.DetailQuery) "ID" "content-body")}}
   {{if .Error}}<div class="err">{{.Error}}</div>{{end}}
   {{if .Incomplete}}<div class="empty">{{gapText .GapNote}}，无法筛选变化明显的页面。</div>
   {{else if not .Rows}}<div class="empty">{{if eq .Tab "rising"}}这段时间没有明显起势的页面。{{else if eq .Tab "declining"}}没有明显下滑的页面，很好。{{else if eq .Tab "evergreen"}}需要至少 12 周的数据才能判断哪些是常青内容。{{else if eq .Tab "fresh"}}这段时间没有新出现、且有一定浏览的页面。{{else if eq .Tab "optimize"}}没有发现“流量不小但读者没认真看”的页面。{{else}}暂无数据。{{end}}</div>
@@ -92,7 +96,7 @@
       {{else}}<th>浏览</th><th>变化</th><th>平均停留</th><th class="l">{{if eq .Tab "declining"}}可能的原因{{else}}主要来自{{end}}</th>{{end}}
     </tr>
     {{range $i, $r := .Rows}}
-    <tr class="row" tabindex="0" data-detail="/sites/{{$v.SiteID}}/part/page?range={{$v.Range.Key}}&path={{q $r.Path}}" aria-expanded="false">
+    <tr class="row" tabindex="0" data-detail="/sites/{{$v.SiteID}}/part/page?range={{$v.Range.DetailQuery}}&path={{q $r.Path}}" aria-expanded="false">
       <td class="i">{{pad2 (add $i 1)}}</td>
       <td class="pg l"><span class="t1">{{title $r.Title $r.Path}}<span class="chev">▸</span></span><span class="t2">{{$r.Path}}</span></td>
       <td><span class="bar"><b style="font-weight:600">{{num $r.Views}}</b><span class="track"><span class="fill" style="width:{{widthPct $r.Views $v.Max}}"></span></span></span></td>
@@ -123,14 +127,14 @@
   <div><h4>带来点击的搜索词</h4>
     {{if .D.Queries}}<div class="qlist">{{range .D.Queries}}<div><span>{{.Query}}</span><b>{{num .Clicks}} 点击 · 第 {{printf "%.1f" .Pos}} 位</b></div>{{end}}</div>
     {{else}}<div class="muted" style="font-size:12.5px">没有搜索数据。</div>{{end}}
-    <div style="margin-top:12px;display:flex;gap:18px;flex-wrap:wrap"><a class="act main" href="/sites/{{.SiteID}}/page?range={{.Range.Key}}&path={{.D.Path}}">单页分析 <span class="arr">→</span></a><a class="act" href="/chat?site={{.SiteID}}">问 AI <span class="arr">→</span></a></div>
+    <div style="margin-top:12px;display:flex;gap:18px;flex-wrap:wrap"><a class="act main" href="/sites/{{.SiteID}}/page?range={{.Range.DetailQuery}}&path={{.D.Path}}">单页分析 <span class="arr">→</span></a><a class="act" href="/chat?site={{.SiteID}}">问 AI <span class="arr">→</span></a></div>
   </div>
 </div>
 {{end}}
 
 {{define "site-sources"}}{{$v := .}}
 <div id="sources-body" class="loading-dim">
-  {{template "tabs" (dict "Tabs" .Tabs "Tab" .Tab "URL" (printf "/sites/%d/part/sources?range=%s" .SiteID .Range.Key) "ID" "sources-body")}}
+  {{template "tabs" (dict "Tabs" .Tabs "Tab" .Tab "URL" (printf "/sites/%d/part/sources?range=%s" .SiteID .Range.DetailQuery) "ID" "sources-body")}}
   {{if .Error}}<div class="err">{{.Error}}</div>{{end}}
   {{if and .Incomplete (eq .Tab "referrers")}}<div class="empty">{{gapText .GapNote}}，无法判断新出现的外链。</div>
   {{else if not .Rows}}
@@ -167,7 +171,7 @@
 {{define "site-search"}}{{$v := .}}
 <div id="search-all">
   {{if .NoGSC}}<div class="empty">这个网站还没有连接 Search Console。<a class="tlink" href="/settings?edit={{.SiteID}}#sites">去连接</a>之后，这里会显示搜索词、排名和点击率。</div>
-  {{else if not .HasData}}<div class="empty">{{if .Range.Hourly}}Search Console 的数据有 2～3 天延迟，选「7 天」或更长的范围查看。{{else}}还没有搜索数据，首次同步完成后会显示。{{end}}</div>
+  {{else if not .HasData}}<div class="empty">{{if or .Range.Hourly (eq .Range.Key "yesterday")}}Search Console 的数据有 2～3 天延迟，选「7 天」或更长的范围查看。{{else}}还没有搜索数据，首次同步完成后会显示。{{end}}</div>
   {{else}}
   <div class="smalls">
     {{range $i, $sm := .Smalls}}
@@ -183,12 +187,12 @@
 
 {{define "search-tab"}}{{$v := .}}
 <div id="search-body" class="loading-dim">
-  {{template "tabs" (dict "Tabs" .Tabs "Tab" .Tab "URL" (printf "/sites/%d/part/search?only=tab&range=%s" .SiteID .Range.Key) "ID" "search-body")}}
+  {{template "tabs" (dict "Tabs" .Tabs "Tab" .Tab "URL" (printf "/sites/%d/part/search?only=tab&range=%s" .SiteID .Range.DetailQuery) "ID" "search-body")}}
   {{if .Error}}<div class="err">{{.Error}}</div>{{end}}
   {{if eq .Tab "pages"}}
     {{if not .Pages}}<div class="empty">暂无数据。</div>{{else}}
     <div class="tbl-wrap"><table class="tbl"><tr><th class="l">页面</th><th>点击</th><th class="l">带来点击最多的搜索词</th></tr>
-      {{range .Pages}}<tr><td class="l mono">{{.Path}}</td><td><b>{{num .Clicks}}</b></td><td class="l" style="white-space:normal">{{range .Queries}}<span style="display:inline-block;margin:0 18px 4px 0">{{.Query}} <b class="tnum">{{num .Clicks}}</b></span>{{end}}</td></tr>{{end}}
+      {{range .Pages}}<tr><td class="l mono"><a class="tlink" href="/sites/{{$v.SiteID}}/page?range={{$v.Range.DetailQuery}}&path={{.Path}}">{{.Path}}</a></td><td><b>{{num .Clicks}}</b></td><td class="l" style="white-space:normal">{{range .Queries}}<span style="display:inline-block;margin:0 18px 4px 0">{{.Query}} <b class="tnum">{{num .Clicks}}</b></span>{{end}}</td></tr>{{end}}
     </table></div>{{end}}
   {{else if and .Incomplete (or (eq .Tab "rising") (eq .Tab "drops"))}}
     <div class="empty">{{gapText .GapNote}}，无法筛选搜索词的升降变化。</div>
@@ -251,8 +255,8 @@
     <div class="heat-scale"><span>少</span><span class="g"></span><span>多</span></div>
     {{if $a.HasNew}}
     <div class="nr">
-      <div><div class="k">新访客</div><div class="n">{{pct0 $a.NewShare}}</div><div class="muted" style="font-size:12.5px">上期 {{pct0 $a.NewPrev}}</div></div>
-      <div><div class="k">回头客</div><div class="n">{{pct0 (sub0 1 $a.NewShare)}}</div><div class="muted" style="font-size:12.5px">上期 {{pct0 (sub0 1 $a.NewPrev)}}</div></div>
+      <div><div class="k">新访客</div><div class="n">{{pct0 $a.NewShare}}</div><div class="muted" style="font-size:12.5px">{{.Range.PrevName}} {{pct0 $a.NewPrev}}</div></div>
+      <div><div class="k">回头客</div><div class="n">{{pct0 (sub0 1 $a.NewShare)}}</div><div class="muted" style="font-size:12.5px">{{.Range.PrevName}} {{pct0 (sub0 1 $a.NewPrev)}}</div></div>
     </div>
     {{end}}
   </div>
@@ -311,8 +315,8 @@
       {{if .NoCompare}}<div class="m">{{tileDelta .}}</div>{{else}}<div class="m">{{tileDelta .}}<span>{{$v.Range.PrevName}} {{if eq .Kind "dec"}}{{money .Prev}}{{else}}{{fmtTile .Kind .Prev}}{{end}}</span></div>{{end}}
     </div>{{end}}
   </div>
-  <div class="chart-box" hx-get="/sites/{{.SiteID}}/part/chart?range={{.Range.Key}}&metric=rev" hx-trigger="load"><div class="main-chart"></div></div>
-  {{template "tabs" (dict "Tabs" .Tabs "Tab" .Tab "URL" (printf "/sites/%d/part/ads?range=%s" .SiteID .Range.Key) "ID" "ads-body")}}
+  <div class="chart-box" hx-get="/sites/{{.SiteID}}/part/chart?range={{.Range.DetailQuery}}&metric=rev" hx-trigger="load"><div class="main-chart"></div></div>
+  {{template "tabs" (dict "Tabs" .Tabs "Tab" .Tab "URL" (printf "/sites/%d/part/ads?range=%s" .SiteID .Range.DetailQuery) "ID" "ads-body")}}
   {{if not $a.Pages}}
     <div class="empty">{{if eq .Tab "low"}}浏览量排前 50 的页面，广告收入都不低于全站平均水平的一半。{{else}}这段时间还没有按页面的广告数据。{{end}}</div>
   {{else}}

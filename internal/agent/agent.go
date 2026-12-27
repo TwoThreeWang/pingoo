@@ -354,6 +354,9 @@ func parseOrRepairWith[T any](ctx context.Context, c *llm.Client, res *llm.RunRe
 			if _, insight := any(out).(InsightContent); insight {
 				hint = insightRepairHint(reason)
 			}
+			if _, report := any(out).(ReportContent); report && reason == "报告堆砌数字" {
+				hint = "上次把数据逐项抄到了正文。重新写成站长能快速读完的分析。标题、导语、正文和建议全部用自然语言，省略日期、数值和百分比。说清变化意味着什么、下一步要验证什么。用 basis 列出支持判断的证据编号。"
+			}
 			return out, false
 		}
 		return out, true
@@ -452,6 +455,9 @@ func joinTrace(lines []string) string { return strings.Join(lines, "\n") }
 
 // rangeText 给提示词用的日期描述。
 func rangeText(r period.Range) string {
+	if r.Compare == period.CompareWeek {
+		return fmt.Sprintf("本期 %s，对比上周同一天 %s", period.D(r.Start), period.D(r.PrevStart))
+	}
 	return fmt.Sprintf("本期 %s ~ %s，对比上期 %s ~ %s", period.D(r.Start), period.D(r.End), period.D(r.PrevStart), period.D(r.PrevEnd))
 }
 

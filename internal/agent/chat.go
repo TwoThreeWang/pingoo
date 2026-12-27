@@ -348,10 +348,10 @@ func DirectMetricQuestion(q string) bool {
 
 func (e *toolEnv) chatRange(ctx context.Context, s store.Site, p chatPlan) period.Range {
 	r := e.a.M.SyncedRange(ctx, s, p.Range)
-	if r.Hourly && !r.Live {
-		r = period.Custom(r.Start, r.End)
+	if r.Key == "yesterday" && p.Compare == "" {
+		return r.Daily()
 	}
-	return r.WithCompare(p.Compare)
+	return r.Daily().WithCompare(p.Compare)
 }
 
 func (e *toolEnv) chatFacts(ctx context.Context, p chatPlan) string {

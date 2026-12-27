@@ -2,35 +2,36 @@
 <main class="wrap">
 <article class="paper">
   <a class="back" href="/reports">← 所有报告</a>
-  <div class="kicker mono"><span class="dia"></span>{{kindLabel $v.R.Kind}} · {{$v.Label}} · {{md $v.R.PeriodStart}} – {{md $v.R.PeriodEnd}} · {{if $v.R.SiteID}}{{$v.R.SiteName}}{{else}}全部 {{len $v.Snap.Rows}} 个网站{{end}}</div>
+  <div class="kicker mono"><span class="dia"></span>{{kindLabel $v.R.Kind}} · {{$v.Label}} · {{md $v.R.PeriodStart}}{{if gt $v.Range.Days 1}} – {{md $v.R.PeriodEnd}}{{end}} · {{if $v.R.SiteID}}{{$v.R.SiteName}}{{else}}全部 {{len $v.Snap.Rows}} 个网站{{end}}</div>
 
   {{if $v.Running}}
     <div class="wait-box" hx-get="/reports/{{$v.R.ID}}/status" hx-trigger="every 3s"><span class="spin"></span><p>AI 正在查数据、写报告，大约 30～60 秒。完成后会自动刷新。</p></div>
   {{else if eq $v.R.Status "error"}}
     <h1 class="headline">这份报告没能生成。</h1>
     <p class="lede">{{$v.R.Error}}</p>
-    <div class="tools">{{if not (and $.User $.User.Demo)}}<form method="post" action="/reports" hx-post="/reports" hx-swap="none"><input type="hidden" name="kind" value="{{$v.R.Kind}}"><input type="hidden" name="site" value="{{deref $v.R.SiteID}}"><button class="act main" type="submit">重新生成 <span class="arr">→</span></button></form>{{end}}</div>
+    <div class="tools">{{if not (and $.User $.User.Demo)}}<form method="post" action="/reports" hx-post="/reports" hx-swap="none"><input type="hidden" name="kind" value="{{$v.R.Kind}}">{{if eq $v.R.Kind "custom"}}<input type="hidden" name="report_id" value="{{$v.R.ID}}">{{end}}<input type="hidden" name="site" value="{{deref $v.R.SiteID}}"><button class="act main" type="submit">重新生成 <span class="arr">→</span></button></form>{{end}}</div>
   {{else}}
   <h1 class="headline">{{$v.C.Title}}</h1>
   <p class="lede stat-lines">{{bold $v.C.Lede}}</p>
   <div class="tools">
     <button class="act main" type="button" data-print>打印 / 导出 PDF <span class="arr">→</span></button>
-    <a class="act" href="/chat{{if $v.R.SiteID}}?site={{deref $v.R.SiteID}}{{end}}">{{if and .User .User.Demo}}演示问答{{else}}问 AI{{end}} <span class="arr">→</span></a>
-    {{if not (and $.User $.User.Demo)}}<form method="post" action="/reports" hx-post="/reports" hx-swap="none" style="display:inline"><input type="hidden" name="kind" value="{{$v.R.Kind}}"><input type="hidden" name="site" value="{{deref $v.R.SiteID}}"><button class="act" type="submit">重新生成 <span class="arr">→</span></button></form>{{end}}
+    <a class="act" href="/chat?range={{$v.Range.Key}}{{if $v.Range.Compare}}&amp;cmp={{$v.Range.Compare}}{{end}}{{if $v.R.SiteID}}&site={{deref $v.R.SiteID}}{{end}}">{{if and .User .User.Demo}}演示问答{{else}}问 AI{{end}} <span class="arr">→</span></a>
+    {{if not (and $.User $.User.Demo)}}<form method="post" action="/reports" hx-post="/reports" hx-swap="none" style="display:inline"><input type="hidden" name="kind" value="{{$v.R.Kind}}">{{if eq $v.R.Kind "custom"}}<input type="hidden" name="report_id" value="{{$v.R.ID}}">{{end}}<input type="hidden" name="site" value="{{deref $v.R.SiteID}}"><button class="act" type="submit">重新生成 <span class="arr">→</span></button></form>{{end}}
   </div>
 
   <section>
-    <h2>核心数字<span>对比 {{$v.Snap.PrevStart}} – {{$v.Snap.PrevEnd}}</span></h2>
+    <h2>核心数字<span>对比 {{if $v.Range.Compare}}上周同一天 · {{end}}{{$v.Snap.PrevStart}}{{if ne $v.Snap.PrevStart $v.Snap.PrevEnd}} – {{$v.Snap.PrevEnd}}{{end}}</span></h2>
     <div class="tbl-wrap"><table class="tbl">
-      <tr><th class="l">网站</th><th>访客</th><th>变化</th><th>搜索点击</th><th>变化</th><th>每日访客</th><th class="l">状态</th></tr>
+      <tr><th class="l">网站</th><th>访客</th><th>变化</th><th>搜索点击</th><th>变化</th>{{if or $v.Total.Views $v.Total.PrevViews}}<th>浏览量</th>{{else if gt $v.Range.Days 1}}<th>每日访客</th>{{end}}<th class="l">状态</th></tr>
       {{range $v.Snap.Rows}}
-      <tr><td class="l"><a class="t1" href="/sites/{{.SiteID}}">{{.Name}}</a></td>{{if hasRowGA .}}<td><b>{{num .Visitors}}</b></td><td>{{if .VisitorsNoCompare}}<span class="d flat">{{gapText .VisitorsGap}}</span>{{else}}{{delta .Visitors .PrevVis 1}}{{end}}</td>{{else}}<td style="color:var(--ink-3)">—</td><td></td>{{end}}
+      <tr><td class="l"><a class="t1" href="/sites/{{.SiteID}}?range={{$v.Range.Key}}{{if $v.Range.Compare}}&amp;cmp={{$v.Range.Compare}}{{end}}">{{.Name}}</a></td>{{if hasRowGA .}}<td><b>{{num .Visitors}}</b></td><td>{{if .VisitorsNoCompare}}<span class="d flat">{{gapText .VisitorsGap}}</span>{{else}}{{delta .Visitors .PrevVis 1}}{{end}}</td>{{else}}<td style="color:var(--ink-3)">—</td><td></td>{{end}}
         <td>{{if .HasSearch}}{{num .Clicks}}{{if .ClicksNote}}<small class="muted" style="display:block;font-weight:400">{{.ClicksNote}}</small>{{end}}{{else}}—{{if .ClicksNote}}<small class="muted" style="display:block;font-weight:400">{{.ClicksNote}}</small>{{end}}{{end}}</td><td>{{if or .HasSearch .ClicksNoCompare}}{{if .ClicksNoCompare}}<span class="d flat">{{gapText .ClicksGap}}</span>{{else}}{{delta .Clicks .PrevClicks 1}}{{end}}{{end}}</td>
-        <td>{{if hasRowGA .}}<div class="chart spk" style="height:22px;width:84px" data-chart="{{json (spark .Spark .Name)}}"></div>{{end}}</td>
+        {{if or $v.Total.Views $v.Total.PrevViews}}<td>{{if hasRowGA .}}{{num .Views}}{{if not .VisitorsNoCompare}} <small>{{delta .Views .PrevViews 1}}</small>{{end}}{{else}}—{{end}}</td>
+        {{else if gt $v.Range.Days 1}}<td>{{if hasRowGA .}}<div class="chart spk" style="height:22px;width:84px" data-chart="{{json (spark .Spark .Name)}}"></div>{{end}}</td>{{end}}
         <td class="l">{{status .Status}}</td></tr>
       {{end}}
       {{if gt (len $v.Snap.Rows) 1}}<tfoot><tr><td class="l">合计</td>{{if hasRowGA $v.Total}}<td>{{num $v.Total.Visitors}}</td><td>{{if $v.Total.VisitorsNoCompare}}<span class="d flat">{{gapText $v.Total.VisitorsGap}}</span>{{else}}{{delta $v.Total.Visitors $v.Total.PrevVis 1}}{{end}}</td>{{else}}<td style="color:var(--ink-3)">—</td><td></td>{{end}}
-        <td>{{if $v.Total.HasSearch}}{{num $v.Total.Clicks}}{{if $v.Total.ClicksNote}}<small class="muted" style="display:block;font-weight:400">{{$v.Total.ClicksNote}}</small>{{end}}{{end}}</td><td>{{if or $v.Total.HasSearch $v.Total.ClicksNoCompare}}{{if $v.Total.ClicksNoCompare}}<span class="d flat">{{gapText $v.Total.ClicksGap}}</span>{{else}}{{delta $v.Total.Clicks $v.Total.PrevClicks 1}}{{end}}{{end}}</td><td></td><td></td></tr></tfoot>{{end}}
+        <td>{{if $v.Total.HasSearch}}{{num $v.Total.Clicks}}{{if $v.Total.ClicksNote}}<small class="muted" style="display:block;font-weight:400">{{$v.Total.ClicksNote}}</small>{{end}}{{end}}</td><td>{{if or $v.Total.HasSearch $v.Total.ClicksNoCompare}}{{if $v.Total.ClicksNoCompare}}<span class="d flat">{{gapText $v.Total.ClicksGap}}</span>{{else}}{{delta $v.Total.Clicks $v.Total.PrevClicks 1}}{{end}}{{end}}</td>{{if or $v.Total.Views $v.Total.PrevViews}}<td>{{num $v.Total.Views}}{{if not $v.Total.VisitorsNoCompare}} <small>{{delta $v.Total.Views $v.Total.PrevViews 1}}</small>{{end}}</td>{{else if gt $v.Range.Days 1}}<td></td>{{end}}<td></td></tr></tfoot>{{end}}
     </table></div>
   </section>
 
@@ -39,11 +40,20 @@
     <h2>这段时间发生了什么<span>按重要程度排序</span></h2>
     {{range $v.C.Stories}}
     <div class="story">
-      <div class="top-l">{{sev .Severity}}{{if .Site}}<span>{{.Site}}</span>{{end}}{{if .Confidence}}<span><span class="conf">{{$c := confBars .Confidence}}{{range $i := seq 3}}<i class="{{if lt $i $c}}on{{end}}"></i>{{end}}</span> 置信度{{confLabel .Confidence}}</span>{{end}}</div>
+      <div class="top-l">{{sev .Severity}}{{if .Site}}<span class="story-site">{{.Site}}</span>{{end}}{{if .Confidence}}<span><span class="conf">{{$c := confBars .Confidence}}{{range $i := seq 3}}<i class="{{if lt $i $c}}on{{end}}"></i>{{end}}</span> 置信度{{confLabel .Confidence}}</span>{{end}}</div>
       <h3>{{.Title}}</h3>
-      <p>{{bold .Body}}</p>
-      {{if .Basis}}<div class="ev mono">依据：{{.Basis}}</div>{{end}}
-      {{with or (deref $v.R.SiteID) .SiteID (index $v.SiteNames .Site)}}<div class="acts"><a class="act main" href="/sites/{{.}}">查看这个网站 <span class="arr">→</span></a></div>{{end}}
+      <p class="stat-lines">{{bold .Body}}</p>
+      {{if .Basis}}<details class="ev"><summary>查看数据依据</summary><div class="stat-lines">{{.Basis}}</div></details>{{end}}
+      {{$story := .}}
+      {{with or (deref $v.R.SiteID) .SiteID (index $v.SiteNames .Site)}}
+      <div class="acts">
+        {{if and $story.Path (eq $story.Section "content")}}
+        <a class="act main" href="/sites/{{.}}/page?range={{$v.Range.Key}}{{if $v.Range.Compare}}&amp;cmp={{$v.Range.Compare}}{{end}}&path={{$story.Path}}">查看页面表现 <span class="arr">→</span></a>
+        {{else}}
+        <a class="act main" href="/sites/{{.}}?range={{$v.Range.Key}}{{if $v.Range.Compare}}&amp;cmp={{$v.Range.Compare}}{{end}}#{{or $story.Section "metrics"}}">{{if eq $story.Section "search"}}查看搜索表现{{else if eq $story.Section "sources"}}查看流量来源{{else if eq $story.Section "health"}}查看网站健康{{else}}查看网站详情{{end}} <span class="arr">→</span></a>
+        {{end}}
+      </div>
+      {{end}}
     </div>
     {{end}}
   </section>

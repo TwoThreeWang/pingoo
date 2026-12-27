@@ -42,6 +42,9 @@ const MaxCustomDays = 366
 // CompareYoY 表示和去年同期对比。
 const CompareYoY = "yoy"
 
+// CompareWeek 用于昨天和自选单日与上周同一天的比较。
+const CompareWeek = "week"
+
 // CompareMonth compares completed month-to-date days with the same dates last month.
 const CompareMonth = "month"
 
@@ -67,6 +70,11 @@ func ParseCustomKey(key string, loc *time.Location) (start, end time.Time, ok bo
 
 // setPrev 按 Compare 重新算对比期。Start / End / Days 变了之后都要调用。
 func (r *Range) setPrev() {
+	if r.Compare == CompareWeek && (r.IsCustom || r.Key == "yesterday") && r.Days == 1 {
+		r.PrevStart = r.Start.AddDate(0, 0, -7)
+		r.PrevEnd = r.PrevStart
+		return
+	}
 	if r.Compare == CompareMonth && !r.Hourly && r.Start.Month() == r.End.Month() && r.End.Day() <= r.Start.AddDate(0, 0, -r.Start.Day()).Day() {
 		r.PrevStart = r.Start.AddDate(0, -1, 0)
 		r.PrevEnd = r.End.AddDate(0, -1, 0)
@@ -94,8 +102,27 @@ func (r Range) WithCompare(mode string) Range {
 // 没有一年前的数据可比，所以明细表格始终用这种对比。
 func (r Range) Sequential() Range { return r.WithCompare("") }
 
+// Daily 保留昨天的统计日期和对比期。只有访客趋势需要按小时展示。
+func (r Range) Daily() Range {
+	if r.Key == "yesterday" {
+		r.Hourly = false
+	}
+	return r
+}
+
+// DetailQuery 保留早报的单日比较口径。明细只保留近期数据，不能按年对比。
+func (r Range) DetailQuery() string {
+	if r.Compare == CompareWeek {
+		return r.Key + "&cmp=" + CompareWeek
+	}
+	return r.Key
+}
+
 // PrevName 是对比期在页面上的叫法。
 func (r Range) PrevName() string {
+	if r.Compare == CompareWeek {
+		return "上周同日"
+	}
 	if r.Compare == CompareYoY {
 		return "去年同期"
 	}
@@ -117,6 +144,7 @@ func Resolve(key string, now time.Time, loc *time.Location) Range {
 	case "yesterday":
 		y := today.AddDate(0, 0, -1)
 		r.Label, r.Start, r.End, r.Days, r.Hourly = "昨天", y, y, 1, true
+		r.Compare = CompareWeek
 	case "d7", "d28", "d90":
 		n := map[string]int{"d7": 7, "d28": 28, "d90": 90}[key]
 		r.Label = fmt.Sprintf("%d 天", n)
@@ -224,6 +252,9 @@ func MD(t time.Time) string { return fmt.Sprintf("%d月%d日", int(t.Month()), t
 
 // Describe 返回页面上那行“11月2日 – 11月8日 · 对比 10月26日 – 11月1日”。
 func (r Range) Describe() string {
+	if r.Compare == CompareWeek {
+		return fmt.Sprintf("%s · 对比上周同日 %s", MD(r.Start), MD(r.PrevStart))
+	}
 	switch r.Key {
 	case "today":
 		return fmt.Sprintf("今天 00:00 – %02d:00 · 对比昨天同一时段", r.NowHour+1)

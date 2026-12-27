@@ -5,13 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
 	"pingoo/internal/mail"
+	"pingoo/internal/metrics"
 	"pingoo/internal/period"
+	"pingoo/internal/signals"
 	"pingoo/internal/store"
 )
 
@@ -21,137 +21,199 @@ type digestSite struct {
 	store.DigestStats
 }
 
-func count(n int) string {
-	s := strconv.Itoa(n)
-	for i := len(s) - 3; i > 0; i -= 3 {
-		s = s[:i] + "," + s[i:]
-	}
-	return s
-}
-
-func value(n *int) string {
-	if n == nil {
-		return "—"
-	}
-	return count(*n)
-}
-
-func signed(n int) string {
-	if n < 0 {
-		return "−" + count(-n)
-	}
-	if n > 0 {
-		return "+" + count(n)
-	}
-	return "0"
-}
-
-func changePercent(cur, prev int) string {
-	if prev == 0 {
-		return ""
-	}
-	return fmt.Sprintf("（%+.1f%%）", 100*float64(cur-prev)/float64(prev))
-}
-
-func movement(delta int) string {
-	if delta < 0 {
-		return "减少 " + count(-delta)
-	}
-	return "增加 " + count(delta)
-}
-
-func (d digestSite) row(reportDay time.Time) mail.DigestRow {
-	row := mail.DigestRow{Name: d.site.Name, Visitors: value(d.Visitors), Views: value(d.Views), Search: value(d.Clicks), Delta: "—"}
-	if period.D(d.day) != period.D(reportDay) {
-		row.Date = "（" + period.MD(d.day) + "）"
-	}
-	if d.Visitors != nil && d.PreviousVisitors != nil {
-		row.Delta = signed(*d.Visitors - *d.PreviousVisitors)
-	}
-	if d.SearchDay != nil && period.D(*d.SearchDay) != period.D(d.day) {
-		row.Search += "（" + period.MD(*d.SearchDay) + "）"
-	}
-	return row
-}
-
-// 每一类选绝对变化最大的一站；同时设量级和相对变化下限，避免小基数翻倍占满主题。
 func changeSize(now, prev *int, floor int) int {
 	if now == nil || prev == nil {
 		return 0
 	}
-	diff := *now - *prev
-	if diff < 0 {
-		diff = -diff
-	}
-	if diff < floor || float64(diff) < 0.10*float64(*prev) {
+	diff := int(math.Abs(float64(*now - *prev)))
+	if diff < floor || float64(diff) < 0.1*float64(*prev) {
 		return 0
 	}
 	return diff
 }
 
-func siteLink(base string, id int64, day time.Time) string {
+func (d digestSite) link(base string, day time.Time, section, label string) mail.DigestLink {
 	if base == "" {
+		return mail.DigestLink{}
+	}
+	return mail.DigestLink{Label: "查看" + d.site.Name + "的" + label,
+		URL: fmt.Sprintf("%s/sites/%d?range=%s&cmp=%s#%s", base, d.site.ID, period.CustomKey(day, day), period.CompareWeek, section)}
+}
+
+func changeWords(cur, prev int) string {
+	verb := "多了"
+	diff := cur - prev
+	if diff < 0 {
+		verb, diff = "少了", -diff
+	}
+	if prev == 0 {
+		return fmt.Sprintf("从零增加到 %d", cur)
+	}
+	if prev < 10 && cur > prev {
+		return fmt.Sprintf("从 %d 增加到 %d", prev, cur)
+	}
+	ratio := float64(diff) / float64(prev)
+	if ratio >= 1 {
+		return fmt.Sprintf("%s约 %.1f 倍", verb, ratio)
+	}
+	if ratio >= 0.63 && ratio <= 0.70 {
+		return verb + "近三分之二"
+	}
+	if ratio >= 0.37 && ratio < 0.45 {
+		return verb + "四成"
+	}
+	return fmt.Sprintf("%s约 %.0f%%", verb, ratio*100)
+}
+
+func (d digestSite) visitorLine(reportDay time.Time) string {
+	if changeSize(d.Visitors, d.PreviousVisitors, 30) == 0 {
 		return ""
 	}
-	return fmt.Sprintf("%s/sites/%d?range=%s", base, id, period.CustomKey(day, day))
+	date := "昨天"
+	if period.D(d.day) != period.D(reportDay) {
+		date = period.MD(d.day)
+	}
+	return date + "，" + d.site.Name + "的访客比上周同一天" + changeWords(*d.Visitors, *d.PreviousVisitors) + "。"
+}
+
+func (d digestSite) searchLine() string {
+	day := *d.SearchDay
+	date := ""
+	if period.D(day) != period.D(d.day) {
+		date = period.MD(day) + "的搜索数据较上周同日显示，"
+	}
+	line := date + "Google 搜索点击" + changeWords(*d.Clicks, *d.PreviousClicks) + "。"
+	if d.Impressions == nil || d.PreviousImpressions == nil || *d.Impressions == 0 || *d.PreviousImpressions == 0 {
+		return line + "先看哪些页面的搜索点击变化最大。"
+	}
+	prev := 100 * float64(*d.PreviousClicks) / float64(*d.PreviousImpressions)
+	cur := 100 * float64(*d.Clicks) / float64(*d.Impressions)
+	if *d.Impressions < *d.PreviousImpressions && math.Round(cur) > math.Round(prev) && *d.Clicks < *d.PreviousClicks {
+		return fmt.Sprintf("%s网站在 Google 搜索结果里出现的次数%s，但点击率从 %.0f%% 升到了 %.0f%%。先看哪些页面损失了最多曝光，再查这些页面的排名有没有下降。", date, changeWords(*d.Impressions, *d.PreviousImpressions), prev, cur)
+	}
+	if *d.Impressions < *d.PreviousImpressions && *d.Clicks < *d.PreviousClicks {
+		return line + "搜索曝光也在减少。先查哪些页面的曝光和排名下降了。"
+	}
+	if *d.Clicks < *d.PreviousClicks {
+		return line + "先看哪些页面的点击率下降了，再核对排名和搜索结果里的标题。"
+	}
+	return line + "可以看看哪些页面和搜索词带来了更多点击。"
 }
 
 func (s *Scheduler) trafficItem(ctx context.Context, d digestSite, base string) (mail.DigestItem, error) {
-	change := *d.Views - *d.PreviousViews
-	item := mail.DigestItem{Title: fmt.Sprintf("%s 浏览量%s 次", d.site.Name, movement(change))}
-	var b strings.Builder
-	fmt.Fprintf(&b, "%s对比%s，浏览量从 %s 变为 %s%s，访客从 %s 变为 %s%s。", period.MD(d.day), period.MD(d.day.AddDate(0, 0, -7)), value(d.PreviousViews), value(d.Views), changePercent(*d.Views, *d.PreviousViews), value(d.PreviousVisitors), value(d.Visitors), changePercent(*d.Visitors, *d.PreviousVisitors))
-	pages, err := s.Store.DigestPages(ctx, d.site, d.day, change > 0)
-	if err != nil {
-		return item, err
+	item := mail.DigestItem{Title: d.site.Name + "的增长来自哪里？", Link: d.link(base, d.day, "sources", "流量来源")}
+	delta := *d.Visitors - *d.PreviousVisitors
+	if delta >= 1000 {
+		delta = (delta + 50) / 100 * 100
 	}
-	var total int
-	for _, p := range pages {
-		total += p.Views - p.Previous
-	}
-	// 净变化可能小于个别页面变化（其他页面在抵消），这时不把贡献写成占比。
-	share := 100 * float64(total) / float64(change)
-	if len(pages) > 0 && share >= 1 && share <= 100 {
-		paths := make([]string, 0, len(pages))
-		for _, p := range pages {
-			paths = append(paths, p.Path)
+	item.Detail = fmt.Sprintf("比上周同一天多了约 %s 位访客。", metrics.Thousands(float64(delta)))
+	if d.Views != nil && d.PreviousViews != nil && *d.Views > *d.PreviousViews {
+		if *d.PreviousViews > 0 && *d.PreviousVisitors > 0 && float64(*d.Views)/float64(*d.PreviousViews) > float64(*d.Visitors)/float64(*d.PreviousVisitors) {
+			item.Detail = strings.TrimSuffix(item.Detail, "。") + "，浏览量涨得更快。"
 		}
-		label := strings.Join(paths, " 和 ")
-		if len([]rune(label)) > 32 {
-			label = fmt.Sprintf("%d 个页面", len(pages))
+		pages, err := s.Store.DigestPages(ctx, d.site, d.day, true)
+		if err != nil {
+			return item, err
 		}
-		item.Title += fmt.Sprintf("，其中约 %.0f%% 来自 %s", share, label)
-	}
-	for _, p := range pages {
-		fmt.Fprintf(&b, "\n%s　%s → %s 次（%s）", p.Path, count(p.Previous), count(p.Views), signed(p.Views-p.Previous))
-		if base != "" {
-			u := fmt.Sprintf("%s/sites/%d/page?range=%s&path=%s", base, d.site.ID, period.CustomKey(d.day, d.day), url.QueryEscape(p.Path))
-			item.Links = append(item.Links, mail.DigestLink{Label: "查看 " + p.Path + " 的来源与访问情况", URL: u})
+		var total int
+		var names []string
+		for _, page := range pages {
+			total += page.Views - page.Previous
+			name := page.Path
+			switch name {
+			case "/":
+				name = "首页"
+			case "/search":
+				name = "站内搜索页"
+			}
+			names = append(names, name)
+		}
+		share := float64(total) / float64(*d.Views-*d.PreviousViews)
+		if share >= 0.3 && share <= 1 {
+			label := strings.Join(names, "和")
+			if len([]rune(label)) > 32 {
+				label = fmt.Sprintf("这 %d 个主要页面", len(names))
+			}
+			if share >= 0.57 && share < 0.65 {
+				item.Detail += "新增浏览里，六成来自" + label + "。"
+			} else {
+				item.Detail += fmt.Sprintf("新增浏览里，约 %.0f%% 来自%s。", share*100, label)
+			}
 		}
 	}
-	if len(pages) == 0 && base != "" {
-		item.Links = append(item.Links, mail.DigestLink{Label: "查看网站数据", URL: siteLink(base, d.site.ID, d.day)})
-	}
-	item.Detail = b.String()
+	item.Detail += "想知道这批访客从哪里来，可以先看哪些渠道带来的访问增加了。"
 	return item, nil
 }
 
-func searchItem(d digestSite, base string) mail.DigestItem {
-	day := *d.SearchDay
-	item := mail.DigestItem{Title: fmt.Sprintf("%s 的 Google 搜索点击%s 次", d.site.Name, movement(*d.Clicks-*d.PreviousClicks))}
-	item.Detail = fmt.Sprintf("%s对比%s，点击从 %s 变为 %s，曝光从 %s 变为 %s。", period.MD(day), period.MD(day.AddDate(0, 0, -7)), value(d.PreviousClicks), value(d.Clicks), value(d.PreviousImpressions), value(d.Impressions))
-	if *d.Impressions > 0 && *d.PreviousImpressions > 0 {
-		prev := 100 * float64(*d.PreviousClicks) / float64(*d.PreviousImpressions)
-		cur := 100 * float64(*d.Clicks) / float64(*d.Impressions)
-		item.Detail += fmt.Sprintf("点击率 %.2f%% → %.2f%%。", prev, cur)
-		if prev > 0 && math.Abs(cur-prev) <= prev*0.05 && (*d.Impressions > *d.PreviousImpressions) == (*d.Clicks > *d.PreviousClicks) {
-			item.Detail += "点击率接近上周，可以先看哪些页面和搜索词的曝光变了。"
+// 同站访客与搜索同时下滑时优先排查，增长单独挑出影响最大的站。
+type digestHighlights struct {
+	loss, gain, search              digestSite
+	lossScore, gainSize, searchSize int
+}
+
+func (h *digestHighlights) consider(d digestSite) {
+	visits := changeSize(d.Visitors, d.PreviousVisitors, 30)
+	clicks := changeSize(d.Clicks, d.PreviousClicks, 10)
+	if visits > 0 && *d.Visitors > *d.PreviousVisitors && visits > h.gainSize {
+		h.gain, h.gainSize = d, visits
+	}
+	if clicks > 0 && *d.Clicks < *d.PreviousClicks && clicks > h.searchSize {
+		h.search, h.searchSize = d, clicks
+	}
+	if visits > 0 && *d.Visitors < *d.PreviousVisitors {
+		score := visits
+		if clicks > 0 && *d.Clicks < *d.PreviousClicks && period.D(*d.SearchDay) == period.D(d.day) {
+			score += clicks
+		}
+		if score > h.lossScore {
+			h.loss, h.lossScore = d, score
 		}
 	}
-	if base != "" {
-		item.Links = []mail.DigestLink{{Label: "查看页面和搜索词", URL: siteLink(base, d.site.ID, day) + "#search"}}
+}
+
+func (h digestHighlights) focus() digestSite {
+	if h.lossScore == 0 {
+		return h.search
 	}
-	return item
+	return h.loss
+}
+
+func (h digestHighlights) items(ctx context.Context, s *Scheduler, reportDay time.Time, base string, d *mail.Digest) error {
+	loss := h.focus()
+	if loss.site.ID != 0 {
+		d.Intro = loss.visitorLine(reportDay)
+		item := mail.DigestItem{Title: "今天先查" + loss.site.Name}
+		if changeSize(loss.Clicks, loss.PreviousClicks, 10) > 0 && *loss.Clicks < *loss.PreviousClicks {
+			item.Detail = loss.searchLine()
+			item.Link = loss.link(base, *loss.SearchDay, "search", "搜索表现")
+			if d.Intro != "" && *loss.Visitors < *loss.PreviousVisitors && period.D(*loss.SearchDay) == period.D(loss.day) {
+				item.Detail += "搜索变化能解释多少访客流失，还要对照流量来源。"
+			}
+		} else {
+			item.Detail = "先看哪些渠道带来的访问减少了，再核对相关入口页。"
+			item.Link = loss.link(base, loss.day, "sources", "流量来源")
+		}
+		if d.Intro == "" {
+			d.Intro = period.MD(*loss.SearchDay) + "，" + loss.site.Name + "的搜索点击比上周同日" + changeWords(*loss.Clicks, *loss.PreviousClicks) + "。"
+		}
+		d.Findings = append(d.Findings, item)
+	}
+	if (h.gainSize == 0 || h.gain.site.ID == loss.site.ID) && h.searchSize > 0 && h.search.site.ID != loss.site.ID {
+		d.Findings = append(d.Findings, mail.DigestItem{Title: h.search.site.Name + "的搜索表现", Detail: h.search.searchLine(), Link: h.search.link(base, *h.search.SearchDay, "search", "搜索表现")})
+	}
+	if h.gainSize > 0 && h.gain.site.ID != loss.site.ID {
+		item, err := s.trafficItem(ctx, h.gain, base)
+		if err != nil {
+			return err
+		}
+		growth := h.gain.visitorLine(reportDay)
+		if loss.visitorLine(reportDay) != "" && period.D(h.gain.day) == period.D(loss.day) {
+			growth = h.gain.site.Name + "的访客则" + changeWords(*h.gain.Visitors, *h.gain.PreviousVisitors) + "。"
+		}
+		d.Intro += growth
+		d.Findings = append(d.Findings, item)
+	}
+	return nil
 }
 
 func (s *Scheduler) digest(ctx context.Context, u store.User, now time.Time) (mail.Msg, bool) {
@@ -182,8 +244,8 @@ func (s *Scheduler) buildDigest(ctx context.Context, u store.User, now time.Time
 		}
 	}
 	d := new(mail.Digest)
-	var traffic, search digestSite
-	var maxTraffic, maxSearch, gaCount, searchCount int
+	var highlights digestHighlights
+	var missing []string
 	var hasData bool
 	eligible := map[int64]time.Time{}
 	for _, site := range sites {
@@ -201,39 +263,32 @@ func (s *Scheduler) buildDigest(ctx context.Context, u store.User, now time.Time
 		}
 		entry := digestSite{site, day, stats}
 		eligible[site.ID] = day
-		d.Sites = append(d.Sites, entry.row(reportDay))
-		if stats.Visitors != nil {
-			gaCount++
-		}
-		if stats.SearchDay != nil && period.D(*stats.SearchDay) == period.D(day) {
-			searchCount++
-		}
 		hasData = hasData || stats.Visitors != nil || stats.SearchDay != nil
-		if size := changeSize(stats.Views, stats.PreviousViews, 30); size > maxTraffic {
-			maxTraffic, traffic = size, entry
+		highlights.consider(entry)
+		date := "昨天"
+		if period.D(day) != period.D(reportDay) {
+			date = period.MD(day)
 		}
-		if size := changeSize(stats.Clicks, stats.PreviousClicks, 10); size > maxSearch {
-			maxSearch, search = size, entry
+		if stats.Visitors == nil && (site.GAProperty != "" || site.GSCSite == "") {
+			missing = append(missing, site.Name+"暂无"+date+"的访客记录")
+		}
+		if (stats.SearchDay == nil || period.D(*stats.SearchDay) != period.D(day)) && (site.GSCSite != "" || site.GAProperty == "") {
+			missing = append(missing, site.Name+"暂无"+date+"的搜索记录")
 		}
 	}
 	if !hasData {
 		return mail.Msg{}, false
 	}
-	intro := fmt.Sprintf("按各站当地日期统计昨天（%s，跨时区的网站另标日期）。", period.MD(reportDay))
+	if len(missing) > 0 {
+		d.DataNote = strings.Join(missing, "，") + "。Google 搜索数据后续可能补记。"
+	}
+	d.Period = fmt.Sprintf("昨天的数据按各站当地日期统计，对比 %s。", period.MD(reportDay.AddDate(0, 0, -7)))
 	if demo {
-		intro = fmt.Sprintf("演示数据统计至 %s，搜索数据另标实际日期。", period.MD(reportDay))
+		d.Period = "演示数据统计至 " + period.MD(reportDay) + "，对比上周同一天。"
 	}
-	d.Intro = intro + fmt.Sprintf("%d 个网站中，%d 个有当天的访客与浏览量，%d 个有当天的 Google 搜索数据。", len(d.Sites), gaCount, searchCount)
-	if maxTraffic > 0 {
-		item, err := s.trafficItem(ctx, traffic, base)
-		if err != nil {
-			s.Log.Warn("读取早报页面明细失败", "site", traffic.site.ID, "err", err)
-			return mail.Msg{}, false
-		}
-		d.Findings = append(d.Findings, item)
-	}
-	if maxSearch > 0 {
-		d.Findings = append(d.Findings, searchItem(search, base))
+	if err := highlights.items(ctx, s, reportDay, base, d); err != nil {
+		s.Log.Warn("读取早报页面明细失败", "err", err)
+		return mail.Msg{}, false
 	}
 	// 各站的昨日可能与报告时区差一天，先读并集，再按网站日期筛选。
 	alerts, err := s.Store.OpenSignalsAt(ctx, 0, 3, reportDay.AddDate(0, 0, 1))
@@ -242,18 +297,48 @@ func (s *Scheduler) buildDigest(ctx context.Context, u store.User, now time.Time
 		return mail.Msg{}, false
 	}
 	var critical string
+	var surge []string
+	growthIndex := len(d.Findings) - 1
+	direct := true
 	for _, a := range alerts {
 		day, ok := eligible[a.SiteID]
 		if !ok || period.D(a.EventDate) > period.D(day) || period.D(a.EventDate) < period.D(day.AddDate(0, 0, -1)) {
 			continue
 		}
-		label := fmt.Sprintf("%s · %s · %s", period.MD(a.EventDate), a.SiteName, a.Title)
-		d.Alerts = append(d.Alerts, mail.DigestLink{Label: label, URL: siteLink(base, a.SiteID, a.EventDate)})
-		if a.Severity == "critical" && critical == "" {
-			critical = a.SiteName + " · " + a.Title
+		if a.Kind == "page_surge" && a.SiteID == highlights.gain.site.ID && a.SiteID != highlights.focus().site.ID {
+			name, _, found := strings.Cut(a.Title, "近 7 天浏览")
+			if !found {
+				continue
+			}
+			if title, _, ok := strings.Cut(name, "》"); ok {
+				name = title + "》"
+			}
+			if len(surge) < 2 && len([]rune(name)) <= 40 {
+				surge = append(surge, name)
+				direct = direct && strings.Contains(a.Title, "主要来自 直接访问")
+			}
+			continue
 		}
-		if len(d.Alerts) == 3 {
+		if a.Severity != "critical" && (len(d.Findings) >= 2 || a.Severity != "warn" || a.SiteID == highlights.focus().site.ID || a.SiteID == highlights.gain.site.ID) {
+			continue
+		}
+		item := mail.DigestItem{Title: "今天先查" + a.SiteName, Detail: a.Title}
+		if base != "" {
+			item.Link = mail.DigestLink{Label: "查看" + a.SiteName + "的相关数据", URL: base + signals.DataURL(a)}
+		}
+		if a.Severity == "critical" {
+			critical = a.SiteName + "有紧急提醒"
+			d.Findings = append([]mail.DigestItem{item}, d.Findings...)
+			growthIndex++
 			break
+		}
+		d.Findings = append(d.Findings, item)
+	}
+	if len(surge) > 0 && len(d.Findings) > 0 {
+		item := &d.Findings[growthIndex]
+		item.Extra = "另外，" + strings.Join(surge, "和") + "近一周的浏览量明显增加。"
+		if direct {
+			item.Extra += "这些页面的访问大多被归为「直接访问」。"
 		}
 	}
 	reps, _ := s.Store.Reports(ctx, -1, "", 10)
@@ -277,19 +362,35 @@ func (s *Scheduler) buildDigest(ctx context.Context, u store.User, now time.Time
 	if demo {
 		title = fmt.Sprintf("每日早报 · %s 演示数据", period.MD(reportDay))
 	}
-	subject := title + fmt.Sprintf(" · %d 个网站的数据概览", len(d.Sites))
+	subject := "每日早报 · " + period.MD(reportDay)
 	if critical != "" {
 		subject = critical
+		d.Intro = critical + "。" + d.Intro
 	} else if len(d.Findings) > 0 {
 		subject = d.Findings[0].Title
-	} else if len(d.Alerts) > 0 {
-		subject = d.Alerts[0].Label
-	} else if gaCount < len(d.Sites) {
-		subject = fmt.Sprintf("%d 个网站中有 %d 个缺少昨日访客数据", len(d.Sites), len(d.Sites)-gaCount)
+		focus := highlights.focus()
+		if changeSize(focus.Clicks, focus.PreviousClicks, 10) > 0 && *focus.Clicks < *focus.PreviousClicks &&
+			changeSize(focus.Impressions, focus.PreviousImpressions, 10) > 0 && *focus.Impressions < *focus.PreviousImpressions {
+			subject = focus.site.Name + "搜索曝光明显减少，今天先查这个站"
+		}
 	}
-	msg := mail.Msg{Kind: "digest", To: u.Email, UserID: u.ID, Subject: "Pingoo · " + subject, Title: title, Digest: d}
+	if d.Intro == "" {
+		d.Intro = "昨天没有发现明显的流量变化。"
+		if len(d.Findings) > 0 {
+			d.Intro = d.Findings[0].Title + "。"
+		} else if len(missing) > 0 {
+			d.Intro = "部分网站的数据还没到，暂时无法判断所有网站的变化。"
+		}
+	}
+	d.Preview = d.Intro
+	if len(d.Findings) > 0 {
+		d.Preview += d.Findings[0].Detail
+		if runes := []rune(d.Preview); len(runes) > 85 {
+			d.Preview = string(runes[:85]) + "…"
+		}
+	}
 	if base != "" {
-		msg.Action, msg.ActionURL = "打开 Pingoo 看详情", base+"/overview"
+		d.Overview = mail.DigestLink{Label: fmt.Sprintf("查看全部 %d 个网站的数据", len(eligible)), URL: base + "/overview"}
 	}
-	return msg, true
+	return mail.Msg{Kind: "digest", To: u.Email, UserID: u.ID, Subject: "Pingoo｜" + subject, Title: title, Digest: d}, true
 }
