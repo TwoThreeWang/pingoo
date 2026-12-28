@@ -12,11 +12,11 @@ import (
 	"log/slog"
 	"mime"
 	"net"
-	"net/mail"
 	"net/smtp"
 	"strings"
 	"time"
 
+	"pingoo/internal/account"
 	"pingoo/internal/store"
 )
 
@@ -64,50 +64,57 @@ type Msg struct {
 var (
 	ErrNotConfigured = errors.New("还没有配置发信服务（SMTP）")
 	ErrUndeliverable = errors.New("该邮箱域名无法接收邮件，请检查是否拼写错误")
-	ErrDailyLimit    = errors.New("今天的发信额度已经用完，请明天再试")
+	ErrDailyLimit    = store.ErrMailDailyLimit
+	ErrIPLimit       = store.ErrMailIPLimit
 )
 
 // ValidAddress 检查邮箱格式（只接受纯地址，不接受“名字 <地址>”这种写法）。
 func ValidAddress(email string) bool {
-	if len(email) > 254 || strings.ContainsAny(email, " \t\r\n<>\"") {
-		return false
-	}
-	a, err := mail.ParseAddress(email)
-	return err == nil && a.Address == email && Domain(email) != ""
+	return account.ValidAddress(email) && Domain(email) != ""
 }
 
 func isBatchKind(kind string) bool {
 	return kind == "digest" || kind == "plan_expiring" || kind == "plan_expired"
 }
 
-// Send 发一封邮件。所有邮件都走这里：先兜底检查收件域名（收不了信的跳过并记日志），再记一条发信记录，最后发送。
-// 发信记录在发送前写，所以限额按“尝试次数”算，发送失败也计数（防止有人靠失败反复触发）。
-// 批量邮件（每日简报、到期提醒）会为注册、找回密码、验证码预留额度，避免免费简报挤占核心认证邮件。
+// Send 统一检查收件地址和额度，先记账再投递。
 func (m *Mailer) Send(ctx context.Context, msg Msg) error {
+	return m.send(ctx, msg, "")
+}
+
+// SendInitialPassword 只在成功预留发信额度时创建账号或更新初始密码。
+func (m *Mailer) SendInitialPassword(ctx context.Context, msg Msg, passwordHash string) error {
+	return m.send(ctx, msg, passwordHash)
+}
+
+func (m *Mailer) send(ctx context.Context, msg Msg, passwordHash string) error {
+	if !account.IsGmail(msg.To) || (msg.ReplyTo != "" && !account.IsGmail(msg.ReplyTo)) {
+		return account.ErrGmailOnly
+	}
+	if msg.IP == "" && !isBatchKind(msg.Kind) {
+		return errors.New("缺少发信来源")
+	}
 	cfg := m.Config(ctx)
 	if !cfg.Enabled() {
 		return ErrNotConfigured
-	}
-	limit := m.Store.MailLimit(ctx)
-	if isBatchKind(msg.Kind) && limit > 4 {
-		limit -= min(50, max(limit/4, 1))
-	}
-	since := time.Now().Add(-24 * time.Hour)
-	if m.Store.MailCount(ctx, "", "", "", 0, since) >= limit {
-		m.Log.Error("已达到 24 小时发信上限，邮件没有发出", "kind", msg.Kind, "limit", limit)
-		return ErrDailyLimit
 	}
 	if m.MX != nil && !m.MX.CanReceive(ctx, msg.To) {
 		m.Log.Warn("收件域名无法接收邮件，跳过", "kind", msg.Kind, "domain", Domain(msg.To))
 		return ErrUndeliverable
 	}
-	id, ok, err := m.Store.ReserveMail(ctx, msg.Kind, msg.To, msg.IP, msg.UserID, since, limit)
-	if err != nil {
-		return err
+	limit := m.Store.MailLimit(ctx)
+	if isBatchKind(msg.Kind) && limit > 4 {
+		limit -= min(50, max(limit/4, 1))
 	}
-	if !ok {
-		m.Log.Error("已达到 24 小时发信上限，邮件没有发出", "kind", msg.Kind, "limit", limit)
-		return ErrDailyLimit
+	id, err := m.Store.ReserveMail(ctx, store.MailReservation{
+		Kind: msg.Kind, Email: msg.To, IP: msg.IP, UserID: msg.UserID, Limit: limit,
+		InitialPasswordHash: passwordHash,
+	})
+	if err != nil {
+		if errors.Is(err, ErrDailyLimit) {
+			m.Log.Error("已达到 24 小时发信上限，邮件没有发出", "kind", msg.Kind, "limit", limit)
+		}
+		return err
 	}
 	if m.Sent != nil {
 		m.Sent(msg)

@@ -52,7 +52,7 @@ type e2e struct {
 	mails   []mail.Msg
 }
 
-const adminEmail, adminPass = "admin@pingoo.test", "correct-horse-battery"
+const adminEmail, adminPass = "admin@gmail.com", "correct-horse-battery"
 
 func newE2E(t *testing.T) *e2e {
 	pool := testdb.Open(t)
@@ -97,9 +97,6 @@ func newE2E(t *testing.T) *e2e {
 	det := &signals.Detector{M: m}
 	mailer := &mail.Mailer{DryRun: true, Store: e.st, Log: log,
 		MX: &mail.MX{Lookup: func(ctx context.Context, d string) ([]*net.MX, error) {
-			if d == "nomx.test" {
-				return nil, &net.DNSError{Err: "no such host", Name: d, IsNotFound: true}
-			}
 			return []*net.MX{{Host: "mx." + d + ".", Pref: 10}}, nil
 		}},
 		Sent: func(m mail.Msg) { e.mu.Lock(); e.mails = append(e.mails, m); e.mu.Unlock() }}
@@ -543,7 +540,7 @@ func TestE2EIsolation(t *testing.T) {
 		t.Fatalf("准备数据失败: sig=%d diag=%d rep=%d conv=%d msg=%d todo=%d", len(sig), diag, rep, conv, msg, todo)
 	}
 
-	bID := e.newUser("b@example.com")
+	bID := e.newUser("b@gmail.com")
 	secrets := []string{"甲的秘密网站", "a-secret.example", "甲的提醒", "甲的诊断", "甲的对话", "甲问的问题", "甲的待办"}
 	gets := []string{"/", "/reports", "/chat", "/settings",
 		fmt.Sprintf("/sites/%d", aSite), fmt.Sprintf("/sites/%d/page?path=/", aSite), fmt.Sprintf("/settings/sites/%d", aSite),
@@ -603,6 +600,47 @@ func TestE2EIsolation(t *testing.T) {
 }
 
 // TestE2ERegisterResetEmail：注册、重复注册、限额、找回密码、改邮箱。
+func TestE2EGmailOnly(t *testing.T) {
+	e := newE2E(t)
+	ctx := context.Background()
+	const legacy = "old@example.com"
+	e.login()
+	user, err := e.st.UserByEmail(ctx, adminEmail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/settings/email/code", "/settings/email"} {
+		form := url.Values{"email": {legacy}, "password": {adminPass}, "code": {e.srv.emailCode(user.ID, legacy, time.Now())}}
+		rec := e.do("POST", path, form)
+		if !strings.Contains(rec.Header().Get("HX-Trigger"), "Gmail") {
+			t.Errorf("%s 应拒绝非 Gmail：%d", path, rec.Code)
+		}
+	}
+	if e.count("SELECT count(*) FROM users WHERE email=$1", adminEmail) != 1 {
+		t.Error("原邮箱被修改")
+	}
+	// 模拟升级前的账号、有效会话和已签发的重置链接。
+	e.exec("UPDATE users SET email=$1 WHERE id=$2", legacy, user.ID)
+	token := e.srv.resetToken(user, time.Now().Add(time.Minute))
+	if _, ok := e.srv.checkResetToken(ctx, token); ok {
+		t.Error("旧重置链接仍有效")
+	}
+	if rec := e.do("GET", "/settings", nil); !strings.HasPrefix(rec.Header().Get("Location"), "/login") {
+		t.Errorf("旧会话应跳转到登录页：%d", rec.Code)
+	}
+	e.cookie = nil
+	for _, scope := range []string{"login", "register", "forgot"} {
+		form := e.withPow(scope, url.Values{"email": {legacy}, "password": {adminPass}})
+		rec := e.do("POST", "/"+scope, form)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "Gmail") {
+			t.Errorf("%s 应拒绝非 Gmail：%d", scope, rec.Code)
+		}
+	}
+	if n := e.count("SELECT count(*) FROM mail_log"); n != 0 {
+		t.Errorf("拒绝的操作不应占用发信额度：%d", n)
+	}
+}
+
 func TestE2ERegisterResetEmail(t *testing.T) {
 	e := newE2E(t)
 	ctx := context.Background()
@@ -614,66 +652,72 @@ func TestE2ERegisterResetEmail(t *testing.T) {
 		}
 		return e.do("POST", "/register", f)
 	}
-	if rec := reg("someone@nomx.test"); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "无法接收邮件") {
+	mx := e.srv.Mail.MX
+	e.srv.Mail.MX = &mail.MX{Lookup: func(ctx context.Context, d string) ([]*net.MX, error) {
+		return nil, &net.DNSError{Err: "no such host", Name: d, IsNotFound: true}
+	}}
+	if rec := reg("someone@gmail.com"); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "无法接收邮件") {
 		t.Errorf("收不了信的域名应该当场提示: %d", rec.Code)
 	}
+	e.srv.Mail.MX = mx
 	if rec := reg("not-an-email"); rec.Code != http.StatusBadRequest {
 		t.Errorf("格式不对的邮箱应该拒绝: %d", rec.Code)
 	}
-	if rec := reg("bot@example.com", trapField, "x"); rec.Code != http.StatusBadRequest {
+	if rec := reg("bot@gmail.com", trapField, "x"); rec.Code != http.StatusBadRequest {
 		t.Errorf("填了陷阱字段应该拒绝: %d", rec.Code)
 	}
-	if e.count(`SELECT count(*) FROM mail_log`) != 0 || e.count(`SELECT count(*) FROM users WHERE email LIKE '%nomx%' OR email='bot@example.com'`) != 0 {
+	if e.count(`SELECT count(*) FROM mail_log`) != 0 || e.count(`SELECT count(*) FROM users WHERE email IN ('someone@gmail.com','bot@gmail.com')`) != 0 {
 		t.Error("被拒绝的注册不应该建用户、不应该占发信额度")
 	}
 
 	// 新注册：记录登录时间
-	uid := e.newUser("new@example.com")
+	uid := e.newUser("new@gmail.com")
 	if u, _ := e.st.User(ctx, uid); u.LastLoginAt == nil {
 		t.Errorf("新用户登录时间已记录: %+v", u)
 	}
 	// 已经登录过的邮箱再注册：响应和正常一样，邮件是“已经注册过”的提醒
-	rec := reg("new@example.com")
-	m, n := e.lastMail("new@example.com")
+	rec := reg("new@gmail.com")
+	m, n := e.lastMail("new@gmail.com")
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "初始密码已经发出") || n != 2 || !strings.Contains(m.Subject, "已经注册过") {
 		t.Errorf("重复注册：响应应该一样、只发提醒: code=%d mails=%d subject=%q", rec.Code, n, m.Subject)
 	}
 	// 同一邮箱每天最多 3 封
-	reg("new@example.com")
-	if rec := reg("new@example.com"); rec.Code != http.StatusTooManyRequests {
+	reg("new@gmail.com")
+	if rec := reg("new@gmail.com"); rec.Code != http.StatusTooManyRequests {
 		t.Errorf("同一邮箱第 4 封应该被拦住: %d", rec.Code)
 	}
 
 	// 注册了但没登录过：再注册一次换一个新密码，旧的作废
-	reg("fresh@example.com")
-	m1, _ := e.lastMail("fresh@example.com")
-	reg("fresh@example.com")
-	m2, _ := e.lastMail("fresh@example.com")
+	reg("fresh@gmail.com")
+	m1, _ := e.lastMail("fresh@gmail.com")
+	reg("fresh@gmail.com")
+	m2, _ := e.lastMail("fresh@gmail.com")
 	pw := regexp.MustCompile(`初始密码：(\S+)`)
 	p1, p2 := pw.FindStringSubmatch(m1.Body)[1], pw.FindStringSubmatch(m2.Body)[1]
 	if p1 == p2 {
 		t.Fatal("没登录过的账号再次注册应该换新密码")
 	}
 	e.cookie = nil
-	if rec := e.do("POST", "/login", e.withPow("login", url.Values{"email": {"fresh@example.com"}, "password": {p1}})); rec.Code != http.StatusUnauthorized {
+	if rec := e.do("POST", "/login", e.withPow("login", url.Values{"email": {"fresh@gmail.com"}, "password": {p1}})); rec.Code != http.StatusUnauthorized {
 		t.Errorf("旧的初始密码应该作废: %d", rec.Code)
 	}
-	e.loginAs("fresh@example.com", p2)
+	e.loginAs("fresh@gmail.com", p2)
 
 	// 找回密码：不存在的邮箱和存在的邮箱响应一样，都计数
+	e.ip = "192.0.2.10:1000"
 	e.cookie = nil
-	ghost := e.do("POST", "/forgot", e.withPow("forgot", url.Values{"email": {"ghost@example.com"}}))
-	real := e.do("POST", "/forgot", e.withPow("forgot", url.Values{"email": {"new@example.com"}}))
-	if ghost.Code != 200 || real.Code != 200 || !strings.Contains(ghost.Body.String(), "如果 ghost@example.com 注册过") {
+	ghost := e.do("POST", "/forgot", e.withPow("forgot", url.Values{"email": {"ghost@gmail.com"}}))
+	real := e.do("POST", "/forgot", e.withPow("forgot", url.Values{"email": {"new@gmail.com"}}))
+	if ghost.Code != 200 || real.Code != 200 || !strings.Contains(ghost.Body.String(), "如果 ghost@gmail.com 注册过") {
 		t.Errorf("找回密码不应该暴露邮箱是否存在: %d %d", ghost.Code, real.Code)
 	}
-	if _, n := e.lastMail("ghost@example.com"); n != 0 || e.count(`SELECT count(*) FROM mail_log WHERE kind='reset' AND email='ghost@example.com'`) != 1 {
+	if _, n := e.lastMail("ghost@gmail.com"); n != 0 || e.count(`SELECT count(*) FROM mail_log WHERE kind='reset' AND email='ghost@gmail.com'`) != 1 {
 		t.Error("不存在的邮箱不发信，但要计数")
 	}
-	if rec := e.do("POST", "/forgot", e.withPow("forgot", url.Values{"email": {"ghost@example.com"}})); rec.Code != http.StatusTooManyRequests {
+	if rec := e.do("POST", "/forgot", e.withPow("forgot", url.Values{"email": {"ghost@gmail.com"}})); rec.Code != http.StatusTooManyRequests {
 		t.Errorf("同一邮箱 1 分钟内第二次应该被拦住（不管存不存在）: %d", rec.Code)
 	}
-	m, _ = e.lastMail("new@example.com")
+	m, _ = e.lastMail("new@gmail.com")
 	link := regexp.MustCompile(`http://pingoo\.test(/reset\?t=\S+)`).FindStringSubmatch(m.ActionURL)
 	if link == nil {
 		t.Fatalf("重置邮件里没有链接: %q", m.Text())
@@ -691,24 +735,24 @@ func TestE2ERegisterResetEmail(t *testing.T) {
 	if body := e.do("POST", "/reset", url.Values{"t": {tok}, "password": {"another-pass"}, "password2": {"another-pass"}}).Body.String(); !strings.Contains(body, "已经失效") {
 		t.Error("重置链接只能用一次")
 	}
-	e.loginAs("new@example.com", "brand-new-pass")
+	e.loginAs("new@gmail.com", "brand-new-pass")
 
 	// 改登录邮箱：要原密码，验证码发到新邮箱，旧邮箱收到通知
-	if rec := e.do("POST", "/settings/email/code", url.Values{"email": {"renamed@example.com"}, "password": {"wrong"}}); !strings.Contains(rec.Header().Get("HX-Trigger"), asciiJSON("密码不对")) {
+	if rec := e.do("POST", "/settings/email/code", url.Values{"email": {"renamed@gmail.com"}, "password": {"wrong"}}); !strings.Contains(rec.Header().Get("HX-Trigger"), asciiJSON("密码不对")) {
 		t.Error("没有原密码不能发验证码")
 	}
-	e.do("POST", "/settings/email/code", url.Values{"email": {"renamed@example.com"}, "password": {"brand-new-pass"}})
-	cm, _ := e.lastMail("renamed@example.com")
+	e.do("POST", "/settings/email/code", url.Values{"email": {"renamed@gmail.com"}, "password": {"brand-new-pass"}})
+	cm, _ := e.lastMail("renamed@gmail.com")
 	code := regexp.MustCompile(`\b(\d{6})\b`).FindStringSubmatch(cm.Body)
 	if code == nil {
 		t.Fatalf("验证码邮件里没有 6 位数字: %q", cm.Body)
 	}
-	if rec := e.do("POST", "/settings/email/code", url.Values{"email": {"renamed@example.com"}, "password": {"brand-new-pass"}}); !strings.Contains(rec.Header().Get("HX-Trigger"), asciiJSON("1 分钟")) {
+	if rec := e.do("POST", "/settings/email/code", url.Values{"email": {"renamed@gmail.com"}, "password": {"brand-new-pass"}}); !strings.Contains(rec.Header().Get("HX-Trigger"), asciiJSON("1 分钟")) {
 		t.Error("1 分钟内第二次发验证码应该被拦住")
 	}
-	e.do("POST", "/settings/email", url.Values{"email": {"renamed@example.com"}, "code": {"000000"}})
-	e.do("POST", "/settings/email", url.Values{"email": {"renamed@example.com"}, "code": {code[1]}})
-	if u, _ := e.st.User(ctx, uid); u.Email != "renamed@example.com" {
+	e.do("POST", "/settings/email", url.Values{"email": {"renamed@gmail.com"}, "code": {"000000"}})
+	e.do("POST", "/settings/email", url.Values{"email": {"renamed@gmail.com"}, "code": {code[1]}})
+	if u, _ := e.st.User(ctx, uid); u.Email != "renamed@gmail.com" {
 		t.Errorf("邮箱没有改成功: %s", u.Email)
 	}
 }
@@ -717,7 +761,7 @@ func TestE2ERegisterResetEmail(t *testing.T) {
 func TestE2EQuotaAndPlans(t *testing.T) {
 	e := newE2E(t)
 	ctx := context.Background()
-	uid := e.newUser("payer@example.com")
+	uid := e.newUser("payer@gmail.com")
 	if _, err := e.st.CreateSite(store.WithUser(ctx, uid), store.Site{Name: "配额测试", Timezone: "UTC"}); err != nil {
 		t.Fatal(err)
 	}
@@ -864,7 +908,8 @@ func TestE2EFeedback(t *testing.T) {
 	if rec := e.do("POST", "/feedback", url.Values{"topic": {"使用问题"}, "text": {"没登录也想反馈"}}); rec.Code != http.StatusSeeOther {
 		t.Errorf("没登录不能提交反馈: %d", rec.Code)
 	}
-	uid := e.newUser("fb@example.com")
+	uid := e.newUser("fb@gmail.com")
+	e.ip = "192.0.2.11:1000"
 	if body := e.do("GET", "/help", nil).Body.String(); !strings.Contains(body, `hx-post="/feedback"`) {
 		t.Fatal("登录后帮助页应该有反馈表单")
 	}
@@ -873,7 +918,7 @@ func TestE2EFeedback(t *testing.T) {
 	}
 	rec := e.do("POST", "/feedback", url.Values{"topic": {"<script>"}, "text": {"导入网站时 Search Console 没配上"}})
 	m, n := e.lastMail(adminEmail)
-	if rec.Code != 200 || n != 1 || m.Kind != "feedback" || m.ReplyTo != "fb@example.com" || !strings.Contains(m.Body, "导入网站时") ||
+	if rec.Code != 200 || n != 1 || m.Kind != "feedback" || m.ReplyTo != "fb@gmail.com" || !strings.Contains(m.Body, "导入网站时") ||
 		!strings.Contains(m.Subject, "其他") || m.UserID != uid {
 		t.Fatalf("反馈应该发到管理员邮箱、回复地址是用户、未知类型归到“其他”: code=%d n=%d %+v", rec.Code, n, m)
 	}
@@ -914,7 +959,7 @@ func TestE2EErrorPages(t *testing.T) {
 		t.Error("登录后的 404 页应该能回到概览")
 	}
 
-	e.newUser("other@example.com")
+	e.newUser("other@gmail.com")
 	pages := map[string]*httptest.ResponseRecorder{
 		"后台":     e.do("GET", "/admin", nil),
 		"别人的网站":  e.do("GET", fmt.Sprintf("/sites/%d", adminSite), nil),
@@ -945,6 +990,41 @@ func TestE2EErrorPages(t *testing.T) {
 	}
 }
 
+func TestE2EMailIPLimit(t *testing.T) {
+	e := newE2E(t)
+	ctx := context.Background()
+	const email = "pending@gmail.com"
+	register := func(addr string) int {
+		return e.do("POST", "/register", e.withPow("register", url.Values{"email": {addr}})).Code
+	}
+	if register(email) != http.StatusOK {
+		t.Fatal("首次注册失败")
+	}
+	before, err := e.st.UserByEmail(ctx, email)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.login()
+	for i := 0; i < 4; i++ {
+		e.do("POST", "/admin/mail/test", url.Values{})
+	}
+	if register(email) != http.StatusTooManyRequests || register("blocked@gmail.com") != http.StatusTooManyRequests {
+		t.Error("同一来源第 6 封起应拒绝注册邮件")
+	}
+	after, err := e.st.UserByEmail(ctx, email)
+	if err != nil || after.PassHash != before.PassHash || e.count("SELECT count(*) FROM users WHERE email='blocked@gmail.com'") != 0 {
+		t.Error("限流时不能新建账号或更新初始密码")
+	}
+	if n := e.count("SELECT count(*) FROM mail_log"); n != 5 {
+		t.Errorf("应只有 5 条发信记录，实际 %d", n)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.mails) != 5 {
+		t.Errorf("实际模拟投递 %d 封", len(e.mails))
+	}
+}
+
 // TestE2EAbuseLimits：会造成损失的刷量入口都有上限。
 func TestE2EAbuseLimits(t *testing.T) {
 	e := newE2E(t)
@@ -954,31 +1034,49 @@ func TestE2EAbuseLimits(t *testing.T) {
 	// 找回密码：同一来源换着邮箱填，每天最多 10 次（不然能给所有用户发信、耗光发信额度）
 	e.ip = "203.0.113.9:1000"
 	for i := 0; i < resetPerIPDay; i++ {
-		e.do("POST", "/forgot", e.withPow("forgot", url.Values{"email": {fmt.Sprintf("r%d@example.com", i)}}))
+		if i == store.MailPerIP10Minutes {
+			e.exec("UPDATE mail_log SET created_at=now()-interval '11 minutes' WHERE kind='reset'")
+		}
+		if rec := e.do("POST", "/forgot", e.withPow("forgot", url.Values{"email": {fmt.Sprintf("r%d@gmail.com", i)}})); rec.Code != 200 {
+			t.Fatalf("找回密码第 %d 次请求：%d", i+1, rec.Code)
+		}
 	}
-	if rec := e.do("POST", "/forgot", e.withPow("forgot", url.Values{"email": {"r99@example.com"}})); rec.Code != http.StatusTooManyRequests {
+	if rec := e.do("POST", "/forgot", e.withPow("forgot", url.Values{"email": {"r99@gmail.com"}})); rec.Code != http.StatusTooManyRequests {
 		t.Errorf("同一来源第 11 次找回密码应该被拒绝: %d", rec.Code)
 	}
 
 	// IPv6：同一个 /64 里换地址不能绕过按 IP 的注册限额
-	for i := 0; i < registerPerIPDay; i++ {
+	for i := 0; i < store.MailPerIP10Minutes; i++ {
 		e.ip = fmt.Sprintf("[2001:db8:1:2::%x]:1000", i+1)
-		e.do("POST", "/register", e.withPow("register", url.Values{"email": {fmt.Sprintf("v6-%d@example.com", i)}}))
+		rec := e.do("POST", "/register", e.withPow("register", url.Values{"email": {fmt.Sprintf("v6.%d@gmail.com", i)}}))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("同一 /64 的第 %d 次注册应成功：%d", i+1, rec.Code)
+		}
 	}
 	e.ip = "[2001:db8:1:2:ffff:ffff:ffff:ffff]:1000"
-	if rec := e.do("POST", "/register", e.withPow("register", url.Values{"email": {"v6-last@example.com"}})); rec.Code != http.StatusTooManyRequests {
+	if rec := e.do("POST", "/register", e.withPow("register", url.Values{"email": {"v6.last@gmail.com"}})); rec.Code != http.StatusTooManyRequests {
+		t.Errorf("同一个 /64 的第 6 次注册应该被拒绝: %d", rec.Code)
+	}
+	e.exec("UPDATE mail_log SET created_at=now()-interval '11 minutes' WHERE kind='register'")
+	for i := store.MailPerIP10Minutes; i < registerPerIPDay; i++ {
+		if rec := e.do("POST", "/register", e.withPow("register", url.Values{"email": {fmt.Sprintf("v6.%d@gmail.com", i)}})); rec.Code != 200 {
+			t.Fatalf("第二个时间窗口的注册请求：%d", rec.Code)
+		}
+	}
+	e.exec("UPDATE mail_log SET created_at=now()-interval '11 minutes' WHERE kind='register'")
+	if rec := e.do("POST", "/register", e.withPow("register", url.Values{"email": {"v6.last@gmail.com"}})); rec.Code != http.StatusTooManyRequests {
 		t.Errorf("同一个 /64 的第 11 次注册应该被拒绝: %d", rec.Code)
 	}
 	e.ip = "[2001:db8:1:3::1]:1000"
-	if rec := e.do("POST", "/register", e.withPow("register", url.Values{"email": {"v6-other@example.com"}})); rec.Code != 200 {
+	if rec := e.do("POST", "/register", e.withPow("register", url.Values{"email": {"v6.other@gmail.com"}})); rec.Code != 200 {
 		t.Errorf("别的 /64 不受影响: %d", rec.Code)
 	}
 	e.ip = ""
 
 	// 改邮箱验证码：同一个新邮箱每天最多收 3 封（多个账号轮流轰炸同一个邮箱也不行）
 	e.login()
-	e.exec(`INSERT INTO mail_log(kind,email,ip,user_id) SELECT 'email_code','victim@example.com','x',NULL FROM generate_series(1,$1)`, codePerEmailDay)
-	rec := e.do("POST", "/settings/email/code", url.Values{"email": {"victim@example.com"}, "password": {adminPass}})
+	e.exec(`INSERT INTO mail_log(kind,email,ip,user_id) SELECT 'email_code','victim@gmail.com','x',NULL FROM generate_series(1,$1)`, codePerEmailDay)
+	rec := e.do("POST", "/settings/email/code", url.Values{"email": {"victim@gmail.com"}, "password": {adminPass}})
 	if !strings.Contains(rec.Header().Get("HX-Trigger"), asciiJSON("收过好几次")) {
 		t.Errorf("同一个邮箱收验证码有上限: %q", rec.Header().Get("HX-Trigger"))
 	}
@@ -1130,7 +1228,7 @@ func TestE2EPlans(t *testing.T) {
 	if body := e.do("GET", "/help", nil).Body.String(); !strings.Contains(body, `action="/demo" class="nav-demo"`) {
 		t.Error("有演示数据时，没登录的访客在顶栏能看到“看演示”")
 	}
-	uid := e.newUser("plan@example.com")
+	uid := e.newUser("plan@gmail.com")
 	userCookie := e.cookie
 	uctx := store.WithUser(ctx, uid)
 	if _, err := e.st.CreateSite(uctx, store.Site{Name: "一号", Timezone: "UTC"}); err != nil {
@@ -1262,7 +1360,7 @@ func TestE2EInsightRegenShowsProgress(t *testing.T) {
 	}
 
 	// 开始不了：普通用户本月次数用完时弹出原因
-	u2 := e.newUser("quota-empty@example.com")
+	u2 := e.newUser("quota.empty@gmail.com")
 	freeLimit := e.st.Plans(uctx).Get(store.PlanFree).MonthlyCalls
 	for i := 0; i < freeLimit; i++ {
 		e.exec(`INSERT INTO ledger(user_id,kind,model) VALUES($1,'insight','假模型')`, u2)
@@ -1396,7 +1494,7 @@ func TestE2ESEO(t *testing.T) {
 			t.Errorf("含参数的页面不应加载第三方统计: %s", path)
 		}
 	}
-	e.newUser("seo@example.com")
+	e.newUser("seo@gmail.com")
 	if strings.Contains(e.do("GET", "/help", nil).Body.String(), "googletagmanager") {
 		t.Error("已登录用户的帮助页面不应加载第三方统计")
 	}
@@ -1413,8 +1511,8 @@ func TestE2ESEO(t *testing.T) {
 // TestE2EAdminActivity：后台概况的使用情况——不算管理员和演示账号，按 24 小时 / 7 天 / 30 天滚动；结果缓存几分钟。
 func TestE2EAdminActivity(t *testing.T) {
 	e := newE2E(t)
-	a := e.newUser("act-a@example.com") // 刚注册并登录：24 小时内活跃
-	b := e.newUser("act-b@example.com")
+	a := e.newUser("act.a@gmail.com") // 刚注册并登录：24 小时内活跃
+	b := e.newUser("act.b@gmail.com")
 	// b 是 10 天前注册、10 天前最后一次访问的老用户，有一个有效的付费套餐
 	e.exec(`UPDATE users SET created_at=now()-interval '40 days', last_login_at=now()-interval '10 days', plan='pro', plan_expires_at=now()+interval '5 days' WHERE id=$1`, b)
 	e.exec(`UPDATE sessions SET last_seen_at=now()-interval '10 days' WHERE user_id=$1`, b)
@@ -1474,7 +1572,7 @@ func TestE2EAdminActivity(t *testing.T) {
 // A local metric works through the same composer and POST route with zero credits.
 func TestE2EChatLocalMetric(t *testing.T) {
 	e := newE2E(t)
-	uid := e.newUser("local-metric@example.test")
+	uid := e.newUser("local.metric@gmail.com")
 	ctx := store.WithUser(context.Background(), uid)
 	id, err := e.st.CreateSite(ctx, store.Site{Name: "本站", Timezone: "UTC"})
 	if err != nil {

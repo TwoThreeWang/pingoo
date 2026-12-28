@@ -12,9 +12,9 @@
     <form class="form" method="post" action="/register" data-pow>
       {{template "pow-fields" $d}}
       <h2>{{if .SelfHosted}}创建实例账号{{else}}免费注册{{end}}</h2><p>登录后可按<a class="tlink" href="/guide">图文教程</a>连接已有的 GA4 或 Search Console，也可以<a class="tlink" href="/tour">先练习导入</a>。</p>
-      <p>只需要一个邮箱。我们会把<b>初始密码</b>发到这个邮箱，请填写你能收到邮件的真实地址。</p>
-      <div class="field"><label for="em">邮箱</label>
-        <input class="input{{if $d.Error}} invalid{{end}}" id="em" name="email" type="email" autocomplete="email" value="{{$d.Email}}" autofocus required></div>
+      <p>只需要一个 Gmail 邮箱。我们会把<b>初始密码</b>发到这个邮箱，请填写你能收到邮件的真实地址。</p>
+      <div class="field"><label for="em">Gmail 邮箱</label>
+        <input class="input{{if $d.Error}} invalid{{end}}" id="em" name="email" type="email" pattern=".+@[gG][mM][aA][iI][lL]\.[cC][oO][mM]" title="请使用 @gmail.com 邮箱" autocomplete="email" value="{{$d.Email}}" autofocus required></div>
       {{if $d.Error}}<div class="err-msg" role="alert">{{$d.Error}}</div>{{end}}
       <button class="btn dark" type="submit">注册并发送初始密码</button>
       <div class="forgot">注册即表示同意<a class="tlink" href="/terms">服务条款</a>和<a class="tlink" href="/privacy">隐私政策</a>。已经有账号？<a class="tlink" href="/login">登录</a></div>

@@ -6,10 +6,10 @@
       <input type="hidden" name="next" value="{{$d.Next}}">
       {{template "pow-fields" $d}}
       <h2>登录</h2>{{if .SelfHosted}}<p>首次登录使用部署时设置的管理员邮箱和密码。其他账号请联系实例管理员。</p>{{else}}<p>首次登录请使用注册邮件中的初始密码。</p>{{end}}
-      {{if .SignupOpen}}<p>还没有账号？<a class="tlink" href="/register">{{if .SelfHosted}}创建账号{{else}}免费注册{{end}}</a>，只需要一个邮箱。</p>{{end}}
+      {{if .SignupOpen}}<p>还没有账号？<a class="tlink" href="/register">{{if .SelfHosted}}创建账号{{else}}免费注册{{end}}</a>，只需要一个 Gmail 邮箱。</p>{{end}}
       {{if $d.Notice}}<div class="ok-msg" role="status">{{$d.Notice}}</div>{{end}}
-      <div class="field"><label for="em">邮箱</label>
-        <input class="input" id="em" name="email" type="email" autocomplete="username" value="{{$d.Email}}" {{if not $d.Email}}autofocus{{end}} required></div>
+      <div class="field"><label for="em">Gmail 邮箱</label>
+        <input class="input" id="em" name="email" type="email" pattern=".+@[gG][mM][aA][iI][lL]\.[cC][oO][mM]" title="请使用 @gmail.com 邮箱" autocomplete="username" value="{{$d.Email}}" {{if not $d.Email}}autofocus{{end}} required></div>
       <div class="field">
         <label for="pw">密码</label>
         <div class="pw">

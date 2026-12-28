@@ -34,10 +34,10 @@ func testServer(t *testing.T, proxies string) (*Server, http.Handler) {
 	}
 	s := &Server{Cfg: &config.Config{TrustedProxies: tp}, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Pow: pow.NewWithKey([]byte("test-key-0123456789abcdef0123456"))}
-	// 没有数据库：只有一个用户 a@pingoo.test，密码 correct-horse
+	// 没有数据库：只有一个用户 a@gmail.com，密码 correct-horse
 	hash := secret.HashPassword("correct-horse")
 	s.lookupUser = func(ctx context.Context, email string) (store.User, error) {
-		if email == "a@pingoo.test" {
+		if email == "a@gmail.com" {
 			return store.User{ID: 1, Email: email, PassHash: hash}, nil
 		}
 		return store.User{}, store.ErrNotFound
@@ -65,7 +65,7 @@ func powForm(scope string, form url.Values) url.Values {
 
 // login 发一次登录请求。密码正确时后面要写会话，测试里没有数据库会走到 500，所以只用它测“被拦住”和“密码不对”的情况。
 func login(h http.Handler, remote, xff, pw string) (int, string) {
-	form := powForm("login", url.Values{"email": {"a@pingoo.test"}, "password": {pw}})
+	form := powForm("login", url.Values{"email": {"a@gmail.com"}, "password": {pw}})
 	req := httptest.NewRequest("POST", "http://pingoo.test/login", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Origin", "http://pingoo.test")
@@ -245,7 +245,7 @@ func TestSecurityHeadersAndBodyLimit(t *testing.T) {
 		}
 	}
 	// 超过 1MB 的登录请求：表单读不出来，人机校验那一步就拒绝，不会把整个请求体读进内存
-	body := powForm("login", url.Values{"email": {"a@pingoo.test"}, "password": {"correct-horse"}}).Encode() + "&pad=" + strings.Repeat("a", 2<<20)
+	body := powForm("login", url.Values{"email": {"a@gmail.com"}, "password": {"correct-horse"}}).Encode() + "&pad=" + strings.Repeat("a", 2<<20)
 	req := httptest.NewRequest("POST", "http://pingoo.test/login", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Origin", "http://pingoo.test")
@@ -364,7 +364,7 @@ func TestLoginPowAndTrap(t *testing.T) {
 		h.ServeHTTP(rec, req)
 		return rec.Code
 	}
-	base := func() url.Values { return url.Values{"email": {"a@pingoo.test"}, "password": {"wrong"}} }
+	base := func() url.Values { return url.Values{"email": {"a@gmail.com"}, "password": {"wrong"}} }
 	if code := post(base()); code != http.StatusBadRequest {
 		t.Errorf("没有工作量证明应该 400，得到 %d", code)
 	}
@@ -404,7 +404,7 @@ func TestLoginPageHasChallenge(t *testing.T) {
 		}
 	}
 	_, body = login(h, "198.51.100.9:1000", "", "wrong")
-	if !strings.Contains(body, `name="pow_token" value="login.`) || !strings.Contains(body, `value="a@pingoo.test"`) {
+	if !strings.Contains(body, `name="pow_token" value="login.`) || !strings.Contains(body, `value="a@gmail.com"`) {
 		t.Error("出错重新渲染时要签发新挑战，并保留已填的邮箱")
 	}
 }

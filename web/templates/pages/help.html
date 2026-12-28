@@ -125,7 +125,7 @@
         <tr><td class="l">数据保留</td><td class="l why">{{if $d.SelfHosted}}{{with $d.Plans.Get "pro"}}明细保留 {{.DetailDays}} 天，每日总数保留 {{.TotalDays}} 天。{{end}}{{else}}页面、来源、搜索词、地区、设备等按天的明细：{{range $i, $p := $d.Plans.List}}{{if $i}}，{{end}}{{$p.Name}} {{keepText $p.DetailDays}}{{end}}。每天的访客、点击等总数：{{range $i, $p := $d.Plans.List}}{{if $i}}，{{end}}{{$p.Name}} {{keepText $p.TotalDays}}{{end}}。{{end}}过期的数据每天自动彻底删除；删除网站或注销账号时立即删除。</td></tr>
         <tr><td class="l">AI</td><td class="l why">{{if $d.SelfHosted}}自部署模式不限制每月次数。{{else}}按当前套餐每月 AI 次数使用，每月 1 日重置。{{end}}{{if $d.DailyCap}}为了防止异常消耗，全站每天的 AI 用量有上限，到了之后当天暂停 AI，第二天自动恢复。{{end}}</td></tr>
         <tr><td class="l">Google 配额</td><td class="l why">GA 对每个网站每天、每小时的查询次数有限制（Google 规定的，免费）。Pingoo 已经尽量少查，正常使用碰不到；超了要等配额恢复。</td></tr>
-        <tr><td class="l">邮件</td><td class="l why">注册邮件同一邮箱每天 3 封；找回密码同一邮箱每分钟 1 封、每天 5 封；改邮箱验证码每分钟 1 封、每天 5 封。</td></tr>
+        <tr><td class="l">邮件</td><td class="l why">同一 IP 触发的邮件合计每 10 分钟最多 5 封、每 24 小时最多 20 封。注册邮件同一邮箱每天 3 封；找回密码同一邮箱每分钟 1 封、每天 5 封；改邮箱验证码每分钟 1 封、每天 5 封。</td></tr>
         <tr><td class="l">登录</td><td class="l why">连续输错密码 5 次会锁定 15 分钟。注册、登录时浏览器会自动做 1～2 秒的安全校验，不用输验证码。</td></tr>
         <tr><td class="l">问答</td><td class="l why">每个问题最多 2000 字。追问会沿用相关的站点、对象和时间范围，按当前问题取数。</td></tr>
         <tr><td class="l">卡密</td><td class="l why">1 小时内输错 10 次后，要等 1 小时再试。</td></tr>

@@ -559,7 +559,6 @@ func TestDeleteSiteClearsConversationsAndOverviewInsights(t *testing.T) {
 func TestReserveMailConcurrentCap(t *testing.T) {
 	s := newStore(t)
 	ctx := context.Background()
-	since := time.Now().Add(-24 * time.Hour)
 	const limit = 6
 	const workers = 12
 
@@ -570,16 +569,17 @@ func TestReserveMailConcurrentCap(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, ok, err := s.ReserveMail(ctx, "digest", fmt.Sprintf("u%d@example.com", i), "127.0.0.1", 0, since, limit)
+			_, err := s.ReserveMail(ctx, MailReservation{Kind: "digest", Email: fmt.Sprintf("u%d@gmail.com", i), Limit: limit})
+			if errors.Is(err, ErrMailDailyLimit) {
+				return
+			}
 			if err != nil {
 				t.Errorf("ReserveMail err: %v", err)
 				return
 			}
-			if ok {
-				mu.Lock()
-				allowed++
-				mu.Unlock()
-			}
+			mu.Lock()
+			allowed++
+			mu.Unlock()
 		}(i)
 	}
 	wg.Wait()
@@ -588,5 +588,45 @@ func TestReserveMailConcurrentCap(t *testing.T) {
 	}
 	if n := count(t, s, `SELECT count(*) FROM mail_log`); n != limit {
 		t.Fatalf("并发发信写入行数必须为 %d，实际 %d", limit, n)
+	}
+}
+
+func TestReserveMailIPLimit(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	req := MailReservation{Kind: "feedback", Email: "admin@gmail.com", IP: "192.0.2.1", Limit: 200}
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := s.ReserveMail(ctx, req); err != nil && !errors.Is(err, ErrMailIPLimit) {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if n := count(t, s, "SELECT count(*) FROM mail_log"); n != 5 {
+		t.Fatalf("并发预留应只放行 5 封，实际 %d", n)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := s.Pool.Exec(ctx, "UPDATE mail_log SET created_at=now()-interval '11 minutes', ok=false"); err != nil {
+			t.Fatal(err)
+		}
+		for j := 0; j < 5; j++ {
+			if _, err := s.ReserveMail(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := s.Pool.Exec(ctx, "UPDATE mail_log SET created_at=now()-interval '11 minutes'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReserveMail(ctx, req); !errors.Is(err, ErrMailIPLimit) {
+		t.Fatalf("24 小时内第 21 封应被拒绝：%v", err)
+	}
+	req.IP = "192.0.2.2"
+	if _, err := s.ReserveMail(ctx, req); err != nil {
+		t.Fatal(err)
 	}
 }

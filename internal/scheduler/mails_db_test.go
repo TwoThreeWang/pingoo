@@ -49,8 +49,8 @@ func TestDigestAndReminders(t *testing.T) {
 	if tz == "" {
 		t.Skip("找不到合适的时区")
 	}
-	paid := testdb.User(t, pool, "paid@example.com")
-	free := testdb.User(t, pool, "free@example.com")
+	paid := testdb.User(t, pool, "paid@gmail.com")
+	free := testdb.User(t, pool, "free@gmail.com")
 	for _, uid := range []int64{paid, free} {
 		uctx := store.WithUser(ctx, uid)
 		_ = st.SetSetting(uctx, store.KeyReportTZ, tz)
@@ -70,14 +70,14 @@ func TestDigestAndReminders(t *testing.T) {
 	}
 	s.mails(ctx)
 	s.mails(ctx)
-	n, m := byKind("digest", "paid@example.com")
+	n, m := byKind("digest", "paid@gmail.com")
 	if n != 1 || !strings.HasPrefix(m.Subject, "Pingoo｜") || !strings.Contains(m.Text(), "流量下滑了") {
 		t.Fatalf("付费用户应该收到一封简报: n=%d\n%s", n, m.Text())
 	}
-	if n, _ := byKind("digest", "free@example.com"); n != 1 {
+	if n, _ := byKind("digest", "free@gmail.com"); n != 1 {
 		t.Errorf("免费用户也应该收到每日纯统计简报: n=%d", n)
 	}
-	if n, m := byKind("plan_expiring", "paid@example.com"); n != 1 || !strings.Contains(m.Body, "快到期") && !strings.Contains(m.Subject, "快到期") {
+	if n, m := byKind("plan_expiring", "paid@gmail.com"); n != 1 || !strings.Contains(m.Body, "快到期") && !strings.Contains(m.Subject, "快到期") {
 		t.Errorf("到期前应该提醒一次: n=%d %q", n, m.Subject)
 	}
 	// 关掉简报：明天也不会再发（这里把今天的发信记录挪到昨天来模拟）
@@ -86,7 +86,7 @@ func TestDigestAndReminders(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.mails(ctx)
-	if n, _ := byKind("digest", "paid@example.com"); n != 1 {
+	if n, _ := byKind("digest", "paid@gmail.com"); n != 1 {
 		t.Error("关掉简报后不应该再发")
 	}
 }
@@ -96,7 +96,7 @@ func TestDigestEvidence(t *testing.T) {
 	pool := testdb.Open(t)
 	ctx := context.Background()
 	st := store.New(pool, secret.New("0123456789abcdef0123456789abcdef"))
-	uid := testdb.User(t, pool, "owner@example.com")
+	uid := testdb.User(t, pool, "owner@gmail.com")
 	ctx = store.WithUser(ctx, uid)
 	if err := st.SetPlan(ctx, uid, store.PlanPro, 30); err != nil {
 		t.Fatal(err)
@@ -157,7 +157,7 @@ func TestDigestEvidence(t *testing.T) {
 
 func TestDigestMorningBrief(t *testing.T) {
 	pool := testdb.Open(t)
-	ctx := store.WithUser(context.Background(), testdb.User(t, pool, "brief@example.com"))
+	ctx := store.WithUser(context.Background(), testdb.User(t, pool, "brief@gmail.com"))
 	st := store.New(pool, secret.New("0123456789abcdef0123456789abcdef"))
 	if err := st.SetPlan(ctx, store.UserID(ctx), store.PlanPro, 30); err != nil {
 		t.Fatal(err)

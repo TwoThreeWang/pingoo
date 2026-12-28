@@ -7,12 +7,13 @@ if [ -e .env ] || [ -L .env ]; then
   echo '已有 .env，未做修改。升级请保留原配置，参阅 docs/upgrade.md。' >&2
   exit 1
 fi
-printf '管理员邮箱 (Admin email): '
+printf '管理员 Gmail 邮箱 (Admin Gmail): '
 IFS= read -r email
+email=$(printf '%s' "$email" | LC_ALL=C tr 'A-Z' 'a-z')
 case "$email" in
-  *@*@*|@*|*@|*[!a-zA-Z0-9._+@-]*) echo '请填写有效的管理员邮箱。' >&2; exit 1 ;;
-  ?*@?*) ;;
-  *) echo '请填写有效的管理员邮箱。' >&2; exit 1 ;;
+  *@*@*|*[!a-z0-9._+@-]*) echo '请填写有效的管理员 Gmail 邮箱（@gmail.com）。' >&2; exit 1 ;;
+  ?*@gmail.com) ;;
+  *) echo '请填写有效的管理员 Gmail 邮箱（@gmail.com）。' >&2; exit 1 ;;
 esac
 admin=$(openssl rand -hex 16)
 secret=$(openssl rand -hex 32)

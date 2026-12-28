@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"pingoo/internal/account"
 	"pingoo/internal/agent"
 	"pingoo/internal/config"
 	"pingoo/internal/mail"
@@ -369,7 +370,7 @@ func (s *Server) auth(next http.Handler) http.Handler {
 		if c, err := r.Cookie(cookieName); err == nil && c.Value != "" {
 			id := hashToken(c.Value)
 			if uid, renewed, _ := s.Store.TouchSession(ctx, id); uid > 0 {
-				if u, err := s.Store.User(ctx, uid); err == nil && !u.Disabled {
+				if u, err := s.Store.User(ctx, uid); err == nil && !u.Disabled && (u.Demo || account.IsGmail(u.Email)) {
 					// 切换到个人账号时按访客处理，避免对共享演示账号执行任何账号操作。
 					if u.Demo && (p == "/login" || p == "/register" || p == "/forgot" || p == "/reset") {
 						if r.Method == http.MethodPost {

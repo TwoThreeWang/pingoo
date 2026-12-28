@@ -4,7 +4,7 @@ import "testing"
 
 func TestLoadSelfHosted(t *testing.T) {
 	t.Chdir(t.TempDir())
-	t.Setenv("ADMIN_EMAIL", "admin@example.com")
+	t.Setenv("ADMIN_EMAIL", "admin@gmail.com")
 	t.Setenv("ADMIN_PASSWORD", "12345678")
 	t.Setenv("APP_SECRET", "0123456789abcdef0123456789abcdef")
 

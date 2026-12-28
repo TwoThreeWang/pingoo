@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"pingoo/internal/account"
 	"pingoo/internal/llm"
 	"pingoo/internal/secret"
 )
@@ -64,7 +65,7 @@ func scanUser(r pgx.Row, extra ...func(*User) any) (User, error) {
 	return u, notFound(err)
 }
 
-func NormEmail(e string) string { return strings.ToLower(strings.TrimSpace(e)) }
+func NormEmail(e string) string { return account.Normalize(e) }
 
 func (s *Store) User(ctx context.Context, id int64) (User, error) {
 	return scanUser(s.Pool.QueryRow(ctx, `SELECT `+userCols+` FROM users WHERE id=$1`, id))
@@ -76,6 +77,9 @@ func (s *Store) UserByEmail(ctx context.Context, email string) (User, error) {
 
 // CreateUser 新建用户。
 func (s *Store) CreateUser(ctx context.Context, email, passHash string) (int64, error) {
+	if !account.IsGmail(email) {
+		return 0, account.ErrGmailOnly
+	}
 	var id int64
 	err := s.Pool.QueryRow(ctx, `INSERT INTO users(email,pass_hash) VALUES($1,$2) RETURNING id`, NormEmail(email), passHash).Scan(&id)
 	return id, err
@@ -91,6 +95,9 @@ func (s *Store) MarkLogin(ctx context.Context, uid int64) {
 }
 
 func (s *Store) SetEmail(ctx context.Context, uid int64, email string) error {
+	if !account.IsGmail(email) {
+		return account.ErrGmailOnly
+	}
 	_, err := s.Pool.Exec(ctx, `UPDATE users SET email=$2 WHERE id=$1`, uid, NormEmail(email))
 	return err
 }
@@ -124,6 +131,9 @@ func (s *Store) DeleteUser(ctx context.Context, uid int64) error {
 // EnsureAdmin 在启动时确保有管理员：一个都没有（第一次启动）就用 ADMIN_EMAIL / ADMIN_PASSWORD 建一个。
 // 已经有管理员就什么都不做，之后改密码、改邮箱都在网页里。
 func (s *Store) EnsureAdmin(ctx context.Context, email, password string) error {
+	if !account.IsGmail(email) {
+		return account.ErrGmailOnly
+	}
 	var has bool
 	if err := s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM users WHERE is_admin)`).Scan(&has); err != nil || has {
 		return err
@@ -437,9 +447,24 @@ func (s *Store) UsageSince(ctx context.Context, since time.Time) ([]UsageRow, er
 
 // AdminEmail 返回接收用户反馈的邮箱（最早的那个管理员）。
 func (s *Store) AdminEmail(ctx context.Context) (string, error) {
-	var e string
-	err := s.Pool.QueryRow(ctx, `SELECT email FROM users WHERE is_admin AND NOT disabled ORDER BY id LIMIT 1`).Scan(&e)
-	return e, notFound(err)
+	rows, err := s.Pool.Query(ctx, `SELECT email FROM users WHERE is_admin AND NOT disabled ORDER BY id`)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var email string
+		if err := rows.Scan(&email); err != nil {
+			return "", err
+		}
+		if account.IsGmail(email) {
+			return email, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	return "", ErrNotFound
 }
 
 // UsageByModel 是后台用的：所有用户按模型统计实际 token 与估算成本（含失败调用产生的实际消耗）。
@@ -563,42 +588,68 @@ func (s *Store) DeleteUnusedCodes(ctx context.Context, batch string) (int64, err
 
 const mailLockKey int64 = 7010942
 
-// ReserveMail 在同一事务锁内校验 since 之后的发信数量未达上限并写入一条待发送记录，防止并发请求突破上限。
-func (s *Store) ReserveMail(ctx context.Context, kind, email, ip string, uid int64, since time.Time, limit int) (id int64, ok bool, err error) {
+const (
+	MailPerIP10Minutes = 5
+	MailPerIPDay       = 20
+)
+
+var (
+	ErrMailIPLimit    = errors.New("当前网络发信过于频繁，请稍后再试")
+	ErrMailDailyLimit = errors.New("今天的发信额度已经用完，请明天再试")
+)
+
+type MailReservation struct {
+	Kind, Email, IP string
+	UserID          int64
+	Limit           int
+	// 只有发送初始密码时填写，账号写入与发信记录一起提交。
+	InitialPasswordHash string
+}
+
+// ReserveMail 在同一事务锁内检查全站和来源额度。只统计已预留的尝试，投递失败也计数。
+func (s *Store) ReserveMail(ctx context.Context, req MailReservation) (int64, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
-		return 0, false, err
+		return 0, err
 	}
 	defer tx.Rollback(ctx)
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, mailLockKey); err != nil {
-		return 0, false, err
+		return 0, err
 	}
-	var count int
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM mail_log WHERE created_at >= $1`, since).Scan(&count); err != nil {
-		return 0, false, err
+	var total, ipDay, ipRecent int
+	err = tx.QueryRow(ctx, `SELECT count(*),
+		count(*) FILTER (WHERE ip=$1),
+		count(*) FILTER (WHERE ip=$1 AND created_at >= statement_timestamp() - interval '10 minutes')
+		FROM mail_log WHERE created_at >= statement_timestamp() - interval '24 hours'`, req.IP).Scan(&total, &ipDay, &ipRecent)
+	if err != nil {
+		return 0, err
 	}
-	if count >= limit {
-		return 0, false, nil
+	if req.IP != "" && (ipRecent >= MailPerIP10Minutes || ipDay >= MailPerIPDay) {
+		return 0, ErrMailIPLimit
 	}
-	var u *int64
-	if uid > 0 {
-		u = &uid
+	if total >= req.Limit {
+		return 0, ErrMailDailyLimit
 	}
-	if err := tx.QueryRow(ctx, `INSERT INTO mail_log(kind,email,ip,user_id) VALUES($1,$2,$3,$4) RETURNING id`,
-		kind, NormEmail(email), ip, u).Scan(&id); err != nil {
-		return 0, false, err
+	if req.InitialPasswordHash != "" {
+		if !account.IsGmail(req.Email) {
+			return 0, account.ErrGmailOnly
+		}
+		// 仅允许给尚未登录的原账号重发初始密码，避免覆盖并发登录或换绑后的密码。
+		err = tx.QueryRow(ctx, `INSERT INTO users(email,pass_hash) VALUES($1,$2)
+			ON CONFLICT (email) DO UPDATE SET pass_hash=EXCLUDED.pass_hash
+			WHERE users.id=$3 AND users.last_login_at IS NULL AND NOT users.disabled AND NOT users.demo
+			RETURNING id`, NormEmail(req.Email), req.InitialPasswordHash, req.UserID).Scan(&req.UserID)
+		if err != nil {
+			return 0, err
+		}
 	}
-	return id, true, tx.Commit(ctx)
-}
-
-// LogMail 在发信前记一条（先记再发，限额按尝试次数算，同时发来的请求也不能一起挤过限额）。
-func (s *Store) LogMail(ctx context.Context, kind, email, ip string, uid int64) (id int64) {
-	var u *int64
-	if uid > 0 {
-		u = &uid
+	var id int64
+	err = tx.QueryRow(ctx, `INSERT INTO mail_log(kind,email,ip,user_id) VALUES($1,$2,$3,NULLIF($4,0)) RETURNING id`,
+		req.Kind, NormEmail(req.Email), req.IP, req.UserID).Scan(&id)
+	if err != nil {
+		return 0, err
 	}
-	_ = s.Pool.QueryRow(ctx, `INSERT INTO mail_log(kind,email,ip,user_id) VALUES($1,$2,$3,$4) RETURNING id`, kind, NormEmail(email), ip, u).Scan(&id)
-	return id
+	return id, tx.Commit(ctx)
 }
 
 func (s *Store) MailFailed(ctx context.Context, id int64, errMsg string) {

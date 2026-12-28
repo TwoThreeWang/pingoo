@@ -19,7 +19,7 @@ import (
 
 func siteFixture(t *testing.T) (*e2e, context.Context, period.Range) {
 	e := newE2E(t)
-	uid := e.newUser("audit@example.test")
+	uid := e.newUser("audit@gmail.com")
 	ctx := store.WithUser(context.Background(), uid)
 	if err := e.st.SetSetting(ctx, store.KeyDefaultTZ, "UTC"); err != nil {
 		t.Fatal(err)
@@ -289,7 +289,7 @@ func TestOverviewReportLink(t *testing.T) {
 	if !strings.Contains(overview(), `href="`+newLink+`"`) {
 		t.Fatal("expected the newest completed report for the same dates")
 	}
-	e.newUser("other@example.test")
+	e.newUser("other@gmail.com")
 	if rec := e.do("POST", generate, url.Values{}); rec.Code != http.StatusNotFound {
 		t.Fatalf("another user accessed the insight: %d", rec.Code)
 	}
@@ -331,7 +331,7 @@ func TestOverviewFollowUpAndSync(t *testing.T) {
 	if body := e.do("POST", path, url.Values{}).Body.String(); strings.Contains(body, "checked") || !strings.Contains(body, "核对入口页") {
 		t.Fatal("undo did not reopen todo")
 	}
-	e.newUser("other-overview@example.test")
+	e.newUser("other.overview@gmail.com")
 	if strings.Contains(get("/overview"), "核对入口页") {
 		t.Fatal("another user saw this todo")
 	}

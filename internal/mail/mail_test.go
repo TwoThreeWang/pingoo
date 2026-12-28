@@ -9,7 +9,21 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"pingoo/internal/account"
 )
+
+func TestSendRequiresGmail(t *testing.T) {
+	m := &Mailer{DryRun: true}
+	for _, msg := range []Msg{
+		{Kind: "digest", To: "old@example.com"},
+		{Kind: "feedback", To: "admin@gmail.com", ReplyTo: "old@example.com"},
+	} {
+		if err := m.Send(context.Background(), msg); err != account.ErrGmailOnly {
+			t.Errorf("应在读配置和记账前拒绝非 Gmail：%v", err)
+		}
+	}
+}
 
 func TestCanReceive(t *testing.T) {
 	var calls atomic.Int32

@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"pingoo/internal/account"
 	"pingoo/internal/config"
 	"pingoo/internal/mail"
 	"pingoo/internal/secret"
@@ -224,6 +225,10 @@ func (s *Server) loginPost(w http.ResponseWriter, r *http.Request) {
 		reject(http.StatusBadRequest, errHuman)
 		return
 	}
+	if !account.IsGmail(email) {
+		reject(http.StatusBadRequest, account.ErrGmailOnly.Error())
+		return
+	}
 	verdict, wait, lastTry := s.loginBegin(key, time.Now())
 	switch verdict {
 	case loginLocked:
@@ -395,8 +400,8 @@ func (s *Server) registerPost(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusBadRequest, errHuman)
 		return
 	}
-	if !mail.ValidAddress(email) {
-		fail(http.StatusBadRequest, "邮箱格式不对，请检查一下。")
+	if !account.IsGmail(email) {
+		fail(http.StatusBadRequest, account.ErrGmailOnly.Error())
 		return
 	}
 	// 当场提示收不了信的域名（放在发信计数之前：拼错的邮箱不该占用限额）
@@ -405,12 +410,6 @@ func (s *Server) registerPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	day := time.Now().Add(-24 * time.Hour)
-	// 只有达到发信服务的硬上限才真正暂停注册（全站熔断只是提高人机校验难度，不拒绝任何人）
-	if limit := s.Store.MailLimit(ctx); s.Store.MailCount(ctx, "", "", "", 0, day) >= limit {
-		s.Log.Error("已达到发信服务的 24 小时上限，暂停注册", "limit", limit)
-		fail(http.StatusServiceUnavailable, "今天注册的人太多，邮件额度用完了，请明天再来。")
-		return
-	}
 	if s.Store.MailCount(ctx, "register", email, "", 0, day) >= registerPerEmailDay {
 		fail(http.StatusTooManyRequests, "这个邮箱今天已经发过好几封了，请先查收（包括垃圾邮件），或者明天再试。")
 		return
@@ -421,40 +420,34 @@ func (s *Server) registerPost(w http.ResponseWriter, r *http.Request) {
 	}
 	msg := mail.Msg{Kind: "register", To: email, IP: ip}
 	u, err := s.Store.UserByEmail(ctx, email)
+	var sendErr error
 	switch {
-	case errors.Is(err, store.ErrNotFound):
+	case errors.Is(err, store.ErrNotFound), err == nil && !u.Disabled && !u.Demo && u.LastLoginAt == nil:
 		pw := secret.RandomPassword()
-		id, err := s.Store.CreateUser(ctx, email, secret.HashPassword(pw))
-		if err != nil {
-			s.fail(w, r, err)
-			return
-		}
-		msg.UserID = id
+		msg.UserID = u.ID
 		s.passwordMail(ctx, &msg, email, pw)
+		sendErr = s.Mail.SendInitialPassword(ctx, msg, secret.HashPassword(pw))
 	case err != nil:
 		s.fail(w, r, err)
 		return
 	case u.Demo || u.Disabled:
-		s.Store.LogMail(ctx, "register", email, ip, u.ID) // 不发信，但照样计数，响应和正常注册一样
-		s.registerSent(w, r, email)
-		return
-	case u.LastLoginAt == nil:
-		// 注册过但还没登录过：初始密码大概没收到，换一个新的再发一次
-		pw := secret.RandomPassword()
-		if err := s.Store.SetPassword(ctx, u.ID, secret.HashPassword(pw)); err != nil {
-			s.fail(w, r, err)
-			return
-		}
-		msg.UserID = u.ID
-		s.passwordMail(ctx, &msg, email, pw)
+		// 仅记一次尝试，保持与正常注册相同的响应。
+		_, sendErr = s.Store.ReserveMail(ctx, store.MailReservation{
+			Kind: msg.Kind, Email: email, IP: ip, UserID: u.ID, Limit: s.Store.MailLimit(ctx),
+		})
 	default:
 		msg.UserID, msg.Subject, msg.Title = u.ID, "这个邮箱已经注册过 Pingoo", "这个邮箱已经注册过"
 		msg.Body = fmt.Sprintf("刚才有人用这个邮箱（%s）在 Pingoo 注册。这个邮箱已经有账号了，不需要再注册，直接登录就行；忘记密码可以点下面的链接重新设置。"+
 			"如非本人操作，请忽略此邮件，你的账号不受影响。", email)
 		msg.Action, msg.ActionURL = "重新设置密码", s.siteURL(ctx)+"/forgot"
+		sendErr = s.Mail.Send(ctx, msg)
 	}
-	if err := s.Mail.Send(ctx, msg); err != nil {
-		fail(http.StatusServiceUnavailable, "邮件没能发出去："+err.Error()+"。请稍后再试。")
+	if errors.Is(sendErr, mail.ErrIPLimit) {
+		fail(http.StatusTooManyRequests, sendErr.Error())
+		return
+	}
+	if sendErr != nil {
+		fail(http.StatusServiceUnavailable, "邮件没能发出去："+sendErr.Error()+"。")
 		return
 	}
 	s.registerSent(w, r, email)
@@ -493,8 +486,8 @@ func (s *Server) forgotPost(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusBadRequest, errHuman)
 		return
 	}
-	if !mail.ValidAddress(email) {
-		fail(http.StatusBadRequest, "邮箱格式不对，请检查一下。")
+	if !account.IsGmail(email) {
+		fail(http.StatusBadRequest, account.ErrGmailOnly.Error())
 		return
 	}
 	// 限额在查库之前判断：不管邮箱存不存在，计数都一样，别人没法借此判断邮箱有没有注册
@@ -512,13 +505,21 @@ func (s *Server) forgotPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u, err := s.Store.UserByEmail(ctx, email)
+	var sendErr error
 	if err == nil && !u.Demo && !u.Disabled {
 		link := s.siteURL(ctx) + "/reset?t=" + s.resetToken(u, time.Now().Add(30*time.Minute))
-		_ = s.Mail.Send(ctx, mail.Msg{Kind: "reset", To: email, IP: ip, UserID: u.ID, Subject: "重新设置 Pingoo 密码", Title: "重新设置密码",
+		sendErr = s.Mail.Send(ctx, mail.Msg{Kind: "reset", To: email, IP: ip, UserID: u.ID, Subject: "重新设置 Pingoo 密码", Title: "重新设置密码",
 			Body:   "你申请了重新设置密码，请点下面的链接完成操作。链接 30 分钟内有效，只能用一次。如非本人操作，请忽略此邮件，原来的密码仍然有效。",
 			Action: "重新设置密码", ActionURL: link})
 	} else {
-		s.Store.LogMail(ctx, "reset", email, ip, 0) // 没有账号也记一次，计数和有账号时一样
+		// 没有账号也按同样的额度记一次，避免从响应推断账号是否存在。
+		_, sendErr = s.Store.ReserveMail(ctx, store.MailReservation{
+			Kind: "reset", Email: email, IP: ip, Limit: s.Store.MailLimit(ctx),
+		})
+	}
+	if errors.Is(sendErr, mail.ErrIPLimit) {
+		fail(http.StatusTooManyRequests, sendErr.Error())
+		return
 	}
 	s.page(w, r, "notice", "查收邮件", "", map[string]any{
 		"Title": "请查收邮件",
@@ -550,7 +551,7 @@ func (s *Server) checkResetToken(ctx context.Context, t string) (store.User, boo
 		return store.User{}, false
 	}
 	u, err := s.Store.User(ctx, uid)
-	if err != nil || u.Disabled || u.Demo || secret.Hash(u.PassHash)[:16] != parts[2] {
+	if err != nil || u.Disabled || u.Demo || !account.IsGmail(u.Email) || secret.Hash(u.PassHash)[:16] != parts[2] {
 		return store.User{}, false
 	}
 	return u, true
@@ -646,8 +647,8 @@ func (s *Server) emailCodeRequest(w http.ResponseWriter, r *http.Request) {
 		say("当前密码不对")
 		return
 	}
-	if !mail.ValidAddress(email) {
-		say("新邮箱格式不对")
+	if !account.IsGmail(email) {
+		say(account.ErrGmailOnly.Error())
 		return
 	}
 	if email == u.Email {
@@ -715,6 +716,10 @@ func (s *Server) emailChange(w http.ResponseWriter, r *http.Request) {
 	email := store.NormEmail(r.FormValue("email"))
 	code := strings.TrimSpace(r.FormValue("code"))
 	say := func(msg string) { toast(w, msg); w.WriteHeader(http.StatusNoContent) }
+	if !account.IsGmail(email) {
+		say(account.ErrGmailOnly.Error())
+		return
+	}
 	if tooManyCodeTries(u.ID) {
 		say("验证码输错太多次了，请 10 分钟后重新获取")
 		return
@@ -730,10 +735,11 @@ func (s *Server) emailChange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 通知旧邮箱：万一不是本人改的，至少原来的主人知道
+	ip := rateKey(s.clientIP(r))
 	go func(old string) {
 		cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		_ = s.Mail.Send(cctx, mail.Msg{Kind: "notice", To: old, UserID: u.ID, Subject: "你的 Pingoo 登录邮箱已修改", Title: "登录邮箱已修改",
+		_ = s.Mail.Send(cctx, mail.Msg{Kind: "notice", To: old, IP: ip, UserID: u.ID, Subject: "你的 Pingoo 登录邮箱已修改", Title: "登录邮箱已修改",
 			Body: "你的 Pingoo 账号的登录邮箱刚刚从 " + old + " 改成了 " + email + "。如非本人操作，请尽快联系管理员。"})
 	}(u.Email)
 	toast(w, "登录邮箱已改为 "+email)

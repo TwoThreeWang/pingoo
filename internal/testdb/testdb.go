@@ -49,7 +49,7 @@ func dsn(t *testing.T) string {
 	}
 	defer os.Chdir(wd)
 	if os.Getenv("ADMIN_EMAIL") == "" {
-		os.Setenv("ADMIN_EMAIL", "admin@pingoo.test") // 测试只需要数据库连接，管理员邮箱随便填一个
+		os.Setenv("ADMIN_EMAIL", "admin@gmail.com") // 测试只需要数据库连接，管理员邮箱随便填一个
 	}
 	cfg, err := config.Load()
 	if err != nil {

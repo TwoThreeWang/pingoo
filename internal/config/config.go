@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"os"
 	"strings"
+
+	"pingoo/internal/account"
 )
 
 // Config 只放程序启动前就要用到、或者保护数据库本身的配置。站点地址、时区、发信这些能在运行中修改的，
@@ -35,7 +37,7 @@ func Load() (*Config, error) {
 		ListenAddr:    getenv("LISTEN_ADDR", ""),
 		DatabaseURL:   os.Getenv("DATABASE_URL"),
 		AppSecret:     os.Getenv("APP_SECRET"),
-		AdminEmail:    strings.ToLower(strings.TrimSpace(os.Getenv("ADMIN_EMAIL"))),
+		AdminEmail:    account.Normalize(os.Getenv("ADMIN_EMAIL")),
 		AdminPassword: os.Getenv("ADMIN_PASSWORD"),
 		MailDryRun:    getenv("MAIL_DRYRUN", "false") == "true",
 		SelfHosted:    getenv("SELF_HOSTED", "false") == "true",
@@ -47,8 +49,8 @@ func Load() (*Config, error) {
 		c.DatabaseURL = buildDSN()
 	}
 	var errs []string
-	if c.AdminEmail == "" || !strings.Contains(c.AdminEmail, "@") {
-		errs = append(errs, "ADMIN_EMAIL 不能为空：填站长（管理员）的邮箱，首次启动时会用它和 ADMIN_PASSWORD 建管理员账号")
+	if !account.IsGmail(c.AdminEmail) {
+		errs = append(errs, "ADMIN_EMAIL 必须是管理员的 Gmail 邮箱（@gmail.com）")
 	}
 	tp, err := ParseProxies(os.Getenv("TRUSTED_PROXIES"))
 	if err != nil {

@@ -115,12 +115,12 @@
           <p style="color:var(--ink-2);font-size:13.5px;margin:0 0 14px">现在的登录邮箱：<b class="mono">{{$d.Email}}</b></p>
           <details class="howto"><summary>修改登录邮箱</summary>
             <form class="two" hx-post="/settings/email/code" hx-swap="none" style="margin-top:12px">
-              <div class="field"><label for="ne">新邮箱</label><input class="input" id="ne" name="email" type="email" autocomplete="email" required></div>
+              <div class="field"><label for="ne">新 Gmail 邮箱</label><input class="input" id="ne" name="email" type="email" pattern=".+@[gG][mM][aA][iI][lL]\.[cC][oO][mM]" title="请使用 @gmail.com 邮箱" autocomplete="email" required></div>
               <div class="field"><label for="nep">当前密码</label><input class="input" id="nep" name="password" type="password" autocomplete="current-password" required></div>
               <div><button class="btn" type="submit">发送验证码到新邮箱</button></div>
             </form>
             <form class="two" hx-post="/settings/email" hx-swap="none" style="margin-top:14px">
-              <div class="field"><label for="ne2">新邮箱</label><input class="input" id="ne2" name="email" type="email" required></div>
+              <div class="field"><label for="ne2">新 Gmail 邮箱</label><input class="input" id="ne2" name="email" type="email" pattern=".+@[gG][mM][aA][iI][lL]\.[cC][oO][mM]" title="请使用 @gmail.com 邮箱" required></div>
               <div class="field"><label for="nec">验证码</label><input class="input mono" id="nec" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required></div>
               <div><button class="btn dark" type="submit">确认修改</button></div>
             </form>

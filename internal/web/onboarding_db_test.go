@@ -101,7 +101,7 @@ func TestOnboardingAndDemoSwitch(t *testing.T) {
 	if e.do("GET", "/setup", nil).Header().Get("Location") != "/tour" {
 		t.Fatal("demo should practice without access to settings")
 	}
-	if r := e.do("POST", "/register", e.withPow("register", url.Values{"email": {"demo-switch@example.test"}})); r.Code != 200 || e.count("SELECT count(*) FROM users") != before+1 {
+	if r := e.do("POST", "/register", e.withPow("register", url.Values{"email": {"demo.switch@gmail.com"}})); r.Code != 200 || e.count("SELECT count(*) FROM users") != before+1 {
 		t.Fatalf("demo registration failed %d", r.Code)
 	}
 	if e.do("GET", "/overview", nil).Code != http.StatusSeeOther {
